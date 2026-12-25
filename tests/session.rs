@@ -406,3 +406,229 @@ fn giant_record_is_rejected_and_protocol_stays_open() {
         "first\n"
     );
 }
+
+#[test]
+fn context_tracks_edits_and_rejects_escapes() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let path = dir.join("api.rs");
+    fs::write(
+        &path,
+        "pub fn process_payment() { send(); }\nfn send() {}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/api.rs"),
+        "#[test]\nfn pays() { process_payment(); }\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.join("target")).unwrap();
+    fs::write(dir.join("target/bogus.rs"), "pub fn process_payment() {}").unwrap();
+    symlink("api.rs", dir.join("alias.rs")).unwrap();
+    let mut c = Client::new(dir, &[]);
+    let q = json!([["understand", ".", "payment processing"]]);
+    let first = c.read(q.clone());
+    let ctx = &first[0]["context"];
+    assert_eq!(ctx["index"]["parsed"], 2, "{first}");
+    assert_eq!(ctx["definitions"][0]["name"], "process_payment");
+    assert_eq!(ctx["callers"][0]["caller"], "pays");
+    assert_eq!(ctx["dependencies"][0]["name"], "send");
+    assert_eq!(ctx["tests"], json!(["tests/api.rs"]));
+    assert_eq!(c.read(q.clone())[0]["context"]["index"]["parsed"], 0);
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(
+        &path,
+        "pub fn process_payment() { post(); }\nfn post() {}\n",
+    )
+    .unwrap();
+    fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
+    let next = c.read(q);
+    assert_eq!(next[0]["context"]["index"]["parsed"], 1);
+    assert_eq!(next[0]["context"]["dependencies"][0]["name"], "post");
+    fs::write(
+        dir.join("replacement"),
+        "pub fn process_payment() { push(); }\nfn push() {}\n",
+    )
+    .unwrap();
+    fs::rename(dir.join("replacement"), &path).unwrap();
+    let atomic = c.read(json!([["understand", ".", "process_payment"]]));
+    assert_eq!(atomic[0]["context"]["index"]["parsed"], 1);
+    assert_eq!(atomic[0]["context"]["dependencies"][0]["name"], "push");
+    let blocked = c.read(json!([
+        ["understand", "..", "post"],
+        ["understand", "alias.rs", "post"],
+        ["git", "impact", "."]
+    ]));
+    assert!(blocked.as_array().unwrap().iter().all(|r| r["status"] == 2));
+}
+
+#[test]
+fn many_literals_match_a_single_ripgrep_pass() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/s"),
+        "unmatched\nneedle511 needle001\nneedle005\r\nλ needle011",
+    )
+    .unwrap();
+    let mut c = Client::new(dir, &[]);
+    let mut command = vec!["index".to_string(), "many".to_string(), "src".to_string()];
+    let mut rg = Command::new("rg");
+    rg.current_dir(dir).args([
+        "--no-config",
+        "--no-ignore",
+        "--hidden",
+        "-nFH",
+        "--sort",
+        "path",
+    ]);
+    for i in 0..512 {
+        let key = format!("needle{i:03}");
+        rg.arg("-e").arg(&key);
+        command.push(key);
+    }
+    let control = rg.arg("src").output().unwrap();
+    assert!(control.status.success());
+    for _ in 0..2 {
+        let rows = c.read(json!([command]));
+        assert_eq!(rows[0]["status"], 0);
+        assert_eq!(rows[0]["out"].as_str().unwrap().as_bytes(), control.stdout);
+    }
+    fs::write(dir.join("src/s"), "nothing\n").unwrap();
+    assert_eq!(c.read(json!([command]))[0]["status"], 1);
+    command.push("another".to_string());
+    assert_eq!(c.send(json!({"reads":[command]}))["status"], 2);
+}
+
+#[test]
+fn mcp_understand_returns_structured_context_without_git() {
+    let tmp = fixture();
+    fs::write(
+        tmp.path().join("service.py"),
+        "def payment():\n    return 42\n",
+    )
+    .unwrap();
+    let mut c = Client::new(tmp.path(), &["--mcp"]);
+    let request = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":"q","method":method,"params":params});
+    c.send(request(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25"}),
+    ));
+    c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let tools = c.send(request("tools/list", json!({})));
+    assert_eq!(tools["result"]["tools"][1]["name"], "jutils_understand");
+    let call = |args: Value| {
+        request(
+            "tools/call",
+            json!({"name":"jutils_understand","arguments":args}),
+        )
+    };
+    assert_eq!(
+        c.send(call(json!({"query":"payment","git":true})))["error"]["code"],
+        -32602
+    );
+    let result = c.send(call(json!({"query":"payment","full":true})));
+    assert_eq!(result["result"]["isError"], false);
+    let ctx: Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ctx["definitions"][0]["path"], "service.py");
+    assert_eq!(ctx["definitions"][0]["line"], 1);
+}
+
+#[test]
+fn impact_handles_spaces_untracked_files_and_deletions() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    fs::write(
+        dir.join("my api.rs"),
+        "fn kept() {}\nfn compute() { run(1); }\n",
+    )
+    .unwrap();
+    fs::write(dir.join("del.rs"), "fn deleted() {}\n").unwrap();
+    fs::write(dir.join("test_api.py"), "def test_call():\n    compute()\n").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    let mut c = Client::new(dir, &["--git", "/usr/bin/git"]);
+    let req = json!([["git", "impact", "."]]);
+    assert_eq!(c.read(req.clone())[0]["context"]["changes"], json!([]));
+    fs::write(
+        dir.join("my api.rs"),
+        "fn kept() {}\nfn compute() { run(2); }\n",
+    )
+    .unwrap();
+    git(&["add", "my api.rs"]);
+    fs::remove_file(dir.join("del.rs")).unwrap();
+    fs::write(dir.join("new.js"), "function added() { return 1; }").unwrap();
+    let first = c.read(req.clone());
+    let ctx = &first[0]["context"];
+    assert_eq!(ctx["changes"].as_array().map(Vec::len), Some(3), "{first}");
+    assert_eq!(ctx["changes"][0]["kind"], "D");
+    assert_eq!(ctx["changes"][1]["path"], "my api.rs");
+    assert_eq!(ctx["changes"][1]["ranges"], json!([[2, 2]]));
+    assert_eq!(ctx["changes"][2]["kind"], "?");
+    assert!(
+        ctx["tests"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("test_api.py"))
+    );
+    assert!(
+        !ctx["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "kept")
+    );
+    fs::write(
+        dir.join("my api.rs"),
+        "fn kept() {}\nfn compute() { run(3); }\n",
+    )
+    .unwrap();
+    let next = c.read(req);
+    assert!(
+        next[0]["context"]["definitions"]
+            .to_string()
+            .contains("run(3)")
+    );
+}
+
+#[test]
+fn never_round_request_ids() {
+    let tmp = fixture();
+    let mut raw = Client::new(tmp.path(), &[]);
+    raw.write(r#"{"id":18446744073709551616,"reads":[["cat","test file"]]}"#);
+    let error = raw.receive();
+    assert_eq!(error["status"], 2);
+    assert!(error.get("results").is_none());
+    let id = "18446744073709551616";
+    let next = raw.send(json!({"id":id,"reads":[["cat","test file"]]}));
+    assert_eq!(next["id"], id);
+    let mut mcp = Client::new(tmp.path(), &["--mcp"]);
+    mcp.write(r#"{"jsonrpc":"2.0","id":18446744073709551617,"method":"ping"}"#);
+    let error = mcp.receive();
+    assert!(error["id"].is_null());
+    assert_eq!(error["error"]["code"], -32600);
+}

@@ -15,6 +15,9 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
+       jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
+       jutils impact --git /path/to/git [--root DIR] [--full] [QUERY]
+       jutils search-many [--root DIR] TEXT ...
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
        jutils pipe grep -aF TEXT FILE :: wc -l
@@ -82,6 +85,9 @@ fn main() -> ExitCode {
                 _ => "/usr/bin/git",
             };
             return exec(git.as_ref(), &args);
+        }
+        "understand" | "impact" | "search-many" if !gnu => {
+            return jcore::context::command(tool, &args);
         }
         "pipe" | "batch" if !gnu => String::new(),
         _ => {

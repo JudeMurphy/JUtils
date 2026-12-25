@@ -87,6 +87,63 @@ fn setup(
         "pub fn entry_127() { /* changed */ }\n",
     )
     .unwrap();
+    if env::var("CORE_ONLY").as_deref() == Ok("1") {
+        fs::write(
+            root.join("src/test_checkout.rs"),
+            "#[test]\nfn test_checkout() { entry_000(); entry_127(); }\n",
+        )
+        .unwrap();
+        keys.extend((0..128).map(|i| format!("missing_{i:03}")));
+        let mut flags = vec![
+            rg,
+            "--no-config",
+            "--no-heading",
+            "--color=never",
+            "--no-ignore",
+            "--hidden",
+            "--sort",
+            "path",
+            "-nFH",
+        ];
+        let mut cli_search = vec![cli, "search-many", "--root", "src", "--"];
+        let mut search = vec!["index", "many", "src"];
+        for key in &keys {
+            flags.extend(["-e", key]);
+            cli_search.push(key);
+            search.push(key);
+        }
+        flags.push("src");
+        return vec![
+            (
+                "many",
+                vec![
+                    plan("rg", vec![flags]),
+                    plan("cli", vec![cli_search]),
+                    worker(agent, git, &[search]),
+                ],
+            ),
+            (
+                "understand",
+                vec![
+                    plan(
+                        "cli",
+                        vec![vec![cli, "understand", "--root", "src", "entry_000"]],
+                    ),
+                    worker(agent, git, &[vec!["understand", "src", "entry_000"]]),
+                ],
+            ),
+            (
+                "impact",
+                vec![
+                    plan(
+                        "cli",
+                        vec![vec![cli, "impact", "--git", git, "--root", "src"]],
+                    ),
+                    worker(agent, git, &[vec!["git", "impact", "src"]]),
+                ],
+            ),
+        ];
+    }
     let path = paths[0].as_str();
     let simple = vec![
         vec!["head", "-n", "3", path],
@@ -290,7 +347,12 @@ fn query(child: &mut Child, rx: &mut impl BufRead, req: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     for entry in reply["results"].as_array().unwrap() {
         assert_eq!(entry["status"], 0, "{entry}");
-        out.extend_from_slice(entry["out"].as_str().unwrap().as_bytes());
+        if let Some(context) = entry.get("context") {
+            serde_json::to_writer(&mut out, context).unwrap();
+            out.push(b'\n');
+        } else {
+            out.extend_from_slice(entry["out"].as_str().unwrap().as_bytes());
+        }
     }
     out
 }
@@ -319,7 +381,21 @@ fn lane(root: &Path, plan: &Plan, reference: &[u8], loops: usize, gate: &Barrier
             Some((c, r)) => query(c, r, &plan.input),
             None => native(root, plan, &mut usage),
         };
-        assert!(data == reference, "output mismatch: {}", plan.name);
+        if data != reference {
+            // A retained session reports how many files needed a new parse.
+            let context = |bytes: &[u8]| {
+                let mut value: Value = serde_json::from_slice(bytes).unwrap();
+                assert!(value["index"]["parsed"].is_u64());
+                value["index"]["parsed"] = Value::Null;
+                value
+            };
+            assert!(
+                plan.session && data.starts_with(b"{"),
+                "output mismatch: {}",
+                plan.name
+            );
+            assert_eq!(context(&data), context(reference));
+        }
     };
     run();
     let first = Instant::now();

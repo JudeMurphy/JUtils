@@ -1,5 +1,7 @@
-//! One permission domain per stdio session. No socket, shell, native fallback or shared cache.
+//! One permission domain per stdio session. No socket, shell or native fallback.
 const SESSION: bool = true;
+mod bridge;
+pub mod context;
 mod diff;
 mod excerpts;
 mod files;
@@ -11,6 +13,7 @@ mod ps;
 #[allow(dead_code)] // The worker never starts a fallback pipeline.
 mod records;
 mod session_git;
+mod symbols;
 
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +44,11 @@ impl Write for Buffer {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+// serde_json rounds out-of-range JSON integers to floats. Never echo a lossy ID.
+fn valid_id(id: &Value) -> bool {
+    id.is_null() || id.is_string() || id.is_u64() || id.is_i64()
 }
 
 fn failure(message: impl ToString) -> Value {
@@ -74,12 +82,39 @@ struct Session {
 }
 
 impl Session {
+    fn new(jobs: Option<usize>, git: Option<session_git::Git>) -> Self {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        Self {
+            index: index::Index::default(),
+            git,
+            jobs: jobs.unwrap_or_else(|| (cores / 2).clamp(1, 4)).min(cores),
+        }
+    }
+    fn request(&self, req: &Value, scratch: &mut Buffer) -> Value {
+        if !valid_id(&req["id"]) {
+            return failure("expected a string, 64-bit integer or null id");
+        }
+        let mut reply = match self.reads(&req["reads"], scratch) {
+            Ok(rows) => {
+                let mut object = json!({});
+                object["results"] = Value::Array(rows);
+                object
+            }
+            Err(msg) => failure(msg),
+        };
+        reply["id"] = req["id"].clone();
+        reply
+    }
     fn one(&self, command: &[&str], out: &mut Buffer) -> Value {
         let Some((&tool, args)) = command.split_first() else {
             return failure("empty read");
         };
         out.0.clear();
         let read = match tool {
+            "understand" => return self.context_row(args, false).unwrap_or_else(failure),
+            "git" if args.first() == Some(&"impact") => {
+                return self.context_row(&args[1..], true).unwrap_or_else(failure);
+            }
             "git" => {
                 return match &self.git {
                     Some(git) => git.read(args).unwrap_or_else(failure),
@@ -109,7 +144,12 @@ impl Session {
         for row in list {
             let words = row
                 .as_array()
-                .filter(|a| (1..=64).contains(&a.len()))
+                .filter(|a| {
+                    (1..=64).contains(&a.len())
+                        || (a.len() <= 515
+                            && a.first().and_then(Value::as_str) == Some("index")
+                            && a.get(1).and_then(Value::as_str) == Some("many"))
+                })
                 .ok_or("expected argv arrays with 1..64 words")?;
             let argv = words
                 .iter()
@@ -217,13 +257,14 @@ impl Session {
         // Enforce a total response budget before expanding repeated large reads.
         let mut left = 2usize << 20;
         for &i in &positions {
-            let size = rows[i]
+            let size: usize = rows[i]
                 .as_object()
                 .unwrap()
                 .values()
                 .filter_map(Value::as_str)
                 .map(str::len)
                 .sum();
+            let size = size + rows[i].get("context").map_or(0, |v| v.to_string().len());
             left = left
                 .checked_sub(size)
                 .ok_or("combined output exceeds 2 MiB, split the read set")?;
@@ -268,18 +309,7 @@ fn serve(session: &Session, protocol: bool) -> io::Result<()> {
                 };
                 response
             }
-            Some(req) => {
-                let mut reply = match session.reads(&req["reads"], &mut scratch) {
-                    Ok(rows) => {
-                        let mut object = json!({});
-                        object["results"] = Value::Array(rows);
-                        object
-                    }
-                    Err(msg) => failure(msg),
-                };
-                reply["id"] = req["id"].clone();
-                reply
-            }
+            Some(req) => session.request(&req, &mut scratch),
         };
         answer.clear();
         serde_json::to_writer(&mut answer, &response)?;
@@ -339,16 +369,11 @@ fn start() -> io::Result<()> {
     if env::var_os("COMMAND_MODE").is_some() {
         return Err(io::Error::other("COMMAND_MODE must be unset"));
     }
-    let cores = thread::available_parallelism().map_or(1, usize::from);
-    let session = Session {
-        index: index::Index::default(),
-        git,
-        jobs: jobs.unwrap_or_else(|| (cores / 2).clamp(1, 4)).min(cores),
-    };
+    let session = Session::new(jobs, git);
     serve(&session, mcp)
 }
 
-fn main() -> ExitCode {
+pub fn worker() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

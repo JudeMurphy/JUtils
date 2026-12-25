@@ -5,6 +5,7 @@
 <p align="center">
   <a href="#build-and-use">Get started</a> ·
   <a href="#agent-sessions">Agent sessions</a> ·
+  <a href="#code-context">Code context</a> ·
   <a href="#inspect-a-checkout">Inspect files</a> ·
   <a href="#deduplicate-a-path-list">Deduplicate paths</a> ·
   <a href="#git-and-agents">Agent skill</a> ·
@@ -13,7 +14,7 @@
   <a href="#verification">Verify</a>
 </p>
 
-**JUtils packs 26 command-line tools into one Rust binary for Intel and Apple Silicon Macs.** Check a file’s size, preview its contents and count its lines in one process with [`batch`](#inspect-a-checkout). Extract a numbered excerpt from a large log with [`pipe`](#pipeline-grammar). The [command guide](docs/agent-commands.md) shows when to use each with Codex and Claude Code.
+**JUtils combines 26 command-line tools with code search and change analysis for Intel and Apple Silicon Macs.** Check a file’s size, preview its contents and count its lines in one process with [`batch`](#inspect-a-checkout). Extract a numbered excerpt from a large log with [`pipe`](#pipeline-grammar). The [command guide](docs/agent-commands.md) shows when to use each with Codex and Claude Code.
 
 | M4 MacBook Air | JUtils | Relative throughput |
 | --- | ---: | --- |
@@ -26,13 +27,13 @@
 | [Seven file reads, 30 jobs](#agent-workflows) | **2,180.8 runs/s** | 19.86× macOS utilities |
 | [Inspect files and Git, 30 jobs](#agent-workflows) | **249.4 runs/s** | 3.63× macOS tools and Apple Git |
 
-The first four rows use one job. The last four show total throughput across 30 jobs. Both `sort -u` tests use the same paths in different orders.
+The first four rows use one job. The last four show total throughput across 30 jobs. Both `sort -u` tests use the same paths in different orders. These CLI results use the [recorded utility build](bench/m4-SHA256SUMS) from the [CLI benchmark revision](https://github.com/JudeMurphy/JUtils/tree/70553c66e6840ee3e208ae05b28b3d1e607946c5). The [session results](#session-throughput) cover the [JCore build](bench/m4-core-SHA256SUMS).
 
 The [six-read review](#file-and-process-commands) combines a comparison, a process check and four file reads. For a single `ps`, `mkdir`, `cp` or `rm`, the macOS executable won at one job.
 
 ## Agent sessions
 
-For repeated reads, keep one [`jutils-agent`](docs/worker.md) running in the approved project. It groups identical reads within a call and reads a small file once for compatible previews, counts and searches. Each new request checks the filesystem again. [Configure Codex or Claude Code](docs/worker.md#codex-and-claude-code) for the optional read-only MCP tool, or send JSON lines directly.
+For repeated reads, keep one [`jutils-agent`](docs/worker.md) running in the approved project. It groups identical reads within a call and reads a small file once for compatible previews, counts and searches. Each new request checks the filesystem again. [Configure Codex or Claude Code](docs/worker.md#codex-and-claude-code) for the optional read-only MCP tools, or send JSON lines directly.
 
 ```sh
 ./dist/jutils-agent <<'READS'
@@ -43,6 +44,27 @@ READS
 
 Every read has its own status. Combine only independent reads that share the same approvals, working directory and sandbox. The worker accepts relative paths to physical files and rejects symlinks, writes and shell programs. Its literal index includes hidden and ignored files and excludes `.git`. Use ripgrep for ignore-aware searches. Close stdin to release the session.
 
+### Code context
+
+Start with a function name or keywords. One call returns definitions, snippets of directly called functions, references, callers, imports and candidate tests. The worker reopens source files on each request and reuses parses only after checking the contents. Rust, Python, JavaScript, JSX, TypeScript and TSX are supported.
+
+```sh
+./dist/jutils understand --root src context_row
+./dist/jutils search-many --root src -- 'fn request' 'fn serve' 'fn worker'
+# Use only in an approved checkout with trusted Git configuration and helpers.
+./dist/jutils impact --git /usr/bin/git --root src
+```
+
+In Codex or Claude Code, call `jutils_understand` with `{"root":"src","query":"context_row"}`. For many literal searches, send `{"reads":[["index","many","src","fn request","fn worker"]]}` to `jutils_read`. One pass handles up to 512 patterns.
+
+Treat [syntax matches and test suggestions](docs/worker.md#code-context) as leads. Check `parse_errors`, `truncated` and `omitted`. Use `--full` or `"full":true` when needed. Verify the source and run the required tests. Git impact compares with `HEAD` and includes non-ignored untracked paths. Only the CLI and an explicitly Git-enabled raw session can request it.
+
+[JBash sessions](https://github.com/JudeMurphy/JBash/blob/main/docs/session.md) and [JTerm background jobs](https://github.com/JudeMurphy/JTerm/tree/main/Tools/Jobs) can load the same [JCore library](docs/worker.md#embed-jcore) for in-process reads. Hosts may share indexes within one process and permission scope. No system service is installed.
+
+### What changed for a coding agent?
+
+In [four live Codex tasks](docs/tasks.md), both modes proposed the correct edit every time. Asking Codex to use context lookup took **47.038 s** total against **37.407 s** with shell reads, **25.7% longer**. The five-file fixture favored direct reads. One trial per task includes model and service latency. Use context when an unfamiliar code path would otherwise require following several references. A faster local read does not guarantee a faster agent turn.
+
 ### Session throughput
 
 ![JUtils reviews with 100 simultaneous workers compared with JUtils batch and macOS utilities. See the rates and ratios below.](bench/sessions.svg)
@@ -51,19 +73,22 @@ Requests per second on the M4, including startup and shutdown. The last column c
 
 | Task | 1 | 8 | 16 | 30 | 100 | Ratio at 100 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| First three lines | 7,047.3 | 9,193.3 | 11,621.6 | 14,949.0 | 15,021.7 | 2.56× macOS head |
-| Five file reads | 7,156.9 | 11,479.0 | 12,866.5 | 13,883.4 | 14,559.6 | 3.99× JUtils batch |
-| List 128 paths | 6,131.5 | 7,285.8 | 11,095.5 | 12,739.4 | 11,071.3 | 3.88× ripgrep |
-| One literal | 847.8 | 1,109.7 | 1,111.5 | 1,115.5 | 1,145.5 | 1.07× ripgrep |
-| Eight literals | 766.7 | 1,048.1 | 1,104.7 | 1,139.2 | 1,147.9 | 1.08× ripgrep |
-| Check eight objects | 180.8 | 828.0 | 954.8 | 951.6 | 944.5 | 0.93× Git batch |
-| Five reads + status + diff | 134.6 | 330.2 | 327.5 | 319.5 | 324.0 | 1.24× macOS + Git |
+| First three lines | 6,589.9 | 10,206.8 | 12,743.9 | 13,040.9 | 13,133.1 | 2.38× macOS head |
+| Five file reads | 6,933.8 | 11,215.2 | 11,961.3 | 13,423.3 | 13,236.1 | 3.83× JUtils batch |
+| List 128 paths | 6,490.5 | 10,348.8 | 11,343.9 | 11,936.4 | 12,561.0 | 4.34× ripgrep |
+| One literal | 870.0 | 1,110.9 | 1,081.1 | 1,118.7 | 1,124.0 | 1.09× ripgrep |
+| Eight literals | 785.8 | 1,107.9 | 1,086.5 | 1,109.4 | 1,112.3 | 1.12× ripgrep |
+| 256 literals | 557.4 | 1,018.5 | 1,093.7 | 1,109.4 | 1,122.1 | 1.32× ripgrep |
+| Code context | 493.1 | 805.2 | 842.8 | 873.5 | 919.2 | 2.08× fresh JUtils |
+| Git impact | 74.8 | 284.1 | 307.3 | 313.2 | 322.0 | 1.42× fresh JUtils |
+| Check eight objects | 180.0 | 796.7 | 924.6 | 926.6 | 920.7 | 0.92× Git batch |
+| Five reads + status + diff | 114.5 | 319.6 | 319.9 | 308.3 | 317.1 | 1.24× macOS + Git |
 
-A review runs `head`, `wc -l`, `grep -Fn`, `tail` and `sed` on one 4 KiB file. At **100 sessions** the worker delivered **13.50×** the throughput of the five macOS commands (1,078.3 reviews/s). Warm p95 was 7.28 ms for the worker, 49.54 ms for a JUtils batch and 155.54 ms for macOS.
+A review runs `head`, `wc -l`, `grep -Fn`, `tail` and `sed` on one 4 KiB file. At **100 sessions** the worker delivered **13.15×** the throughput of the five macOS commands (1,006.2 reviews/s). Warm p95 was 8.22 ms for the worker, 52.27 ms for a JUtils batch and 170.16 ms for macOS.
 
-With **one session**, median review latency was 1.38 ms on the worker’s first request and **24.13 µs** on repeat requests. The warm medians were 1.47 ms for JUtils batch and 4.79 ms for macOS. The **198.57×** warm latency ratio against macOS applies only to this repeated read set. Launching a new worker for every request loses the reuse benefit.
+With **one session**, median review latency was 1.38 ms on the worker’s first request and **23.58 µs** on repeat requests. The warm medians were 1.55 ms for JUtils batch and 4.74 ms for macOS. The **201.17×** warm latency ratio against macOS applies only to this repeated read set. Launching a new worker for every request loses the reuse benefit.
 
-At 100 sessions, a single literal had a slower warm median than ripgrep (52.09 versus 45.88 ms). For the checkout workflow, first-request p95 reached 960 ms versus 622 ms with macOS tools and Git. Prefer Git’s own batch mode for object checks. See [all timings and memory](bench/m4-sessions.csv) and [how to reproduce them](#how-to-reproduce).
+For **code context**, warm p95 at 100 sessions was 114.21 ms versus 382.81 ms for a fresh CLI. Git’s own batch check had higher throughput for eight objects. For the checkout workflow, first-request p95 reached 1,060 ms versus 710 ms for macOS tools and Git. Check [worker timings](bench/m4-sessions.csv), [search and context timings](bench/m4-core.csv) and [how to reproduce them](#how-to-reproduce) before choosing a route.
 
 ## Build and use
 
@@ -99,13 +124,13 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 | File | Architecture | Validation |
 | --- | --- | --- |
-| `dist/jutils` · `dist/jutils-agent` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
-| `dist/jutils-aarch64` · `dist/jutils-agent-aarch64` | Apple Silicon | Executed on M4. |
-| `dist/jutils-x86_64` · `dist/jutils-agent-x86_64` | Intel | Cross-built and signature checked. Intel execution pending. |
+| `dist/jutils` · `dist/jutils-agent` · `dist/libjcore.dylib` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
+| `dist/jutils-aarch64` · `dist/jutils-agent-aarch64` · `dist/libjcore-aarch64.dylib` | Apple Silicon | Executed on M4. |
+| `dist/jutils-x86_64` · `dist/jutils-agent-x86_64` · `dist/libjcore-x86_64.dylib` | Intel | Cross-built and signature checked. Intel execution pending. |
 
-Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26.6.2 on an M4 MacBook Air. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified.
+The CLI, worker and library each embed the syntax grammars. Each universal file occupies about 11 MiB. Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26.6.2 on an M4 MacBook Air. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified.
 
-The [release script](scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. Two build directories on the same toolchain produced identical [hashes](bench/m4-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
+The [release script](scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. Two build directories on the same toolchain produced identical [hashes for all nine files](bench/m4-core-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
 
 </details>
 
@@ -612,11 +637,15 @@ To reproduce the [session benchmark](examples/sessions.rs), use ripgrep 16.0.0 a
 cargo build --release --locked --example sessions
 RG="$(command -v rg)" GIT_BIN="$(command -v git)" REPEATS=3 \
   target/release/examples/sessions 1 8 16 30 100 >target/m4-sessions.csv
+CORE_ONLY=1 RG="$(command -v rg)" GIT_BIN="$(command -v git)" REPEATS=3 \
+  target/release/examples/sessions 1 8 16 30 100 >target/m4-core.csv
 ```
 
 The fixture holds 128 generated Rust files and a tracked edit. Each lane starts one worker and sends one initial request plus `max(3, ceil(12 / lanes))` repeat requests. Each comparison uses fresh commands on the same data, including one multi-pattern ripgrep command for the eight distinct literals. Ripgrep includes hidden and ignored paths and sorts by path. Three batches rotate the order. The runner checks success and concatenated bytes on every request. Wall time includes launch, replies, JSON decoding, shutdown and reaping. The first request includes process startup with normal OS caches. The CSV reports first and warm median and p95, mean CPU milliseconds per request, average busy cores and peak single-child RSS using `wait4`. CPU and memory exclude the driver.
 
-For a benchmark refresh, provide `gdiff` and `rg` for the opening comparisons, replace the sixteen report CSVs in `bench/` together, update machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the opening comparisons, workflow summary, [session results](#session-throughput) and the chart and tables under [Measurements](#measurements). Review the surrounding prose after refreshing. `cargo test --locked --example benchmark` checks them against the CSVs.
+The [code context tests](bench/m4-core.csv) add one untracked test file. Each 256-pattern search combines 128 present and 128 absent literals in a single invocation. Context looks up one function. Impact checks both the tracked edit and untracked test against fresh Git output. The comparison for those two tasks is the same JUtils query in a new process. The driver compares the complete JSON answers except for `index.parsed`, which measures cache reuse. The [live Codex test](docs/tasks.md) is separate and opt-in.
+
+For a benchmark refresh, provide `gdiff` and `rg` for the opening comparisons, refresh the report CSVs in `bench/` for the measured build, update machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the opening comparisons, workflow summary, [session results](#session-throughput) and the chart and tables under [Measurements](#measurements). Review the surrounding prose after refreshing. `cargo test --locked --example benchmark` checks them against the CSVs.
 
 <details>
 <summary>Inputs, timing and competitor versions</summary>

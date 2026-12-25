@@ -29,7 +29,7 @@ impl Git {
         }
     }
 
-    pub fn read(&self, args: &[&str]) -> io::Result<Value> {
+    fn command(&self) -> Command {
         let mut cmd = Command::new(&self.path);
         cmd.args(["--no-pager", "--no-optional-locks"])
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -38,6 +38,100 @@ impl Git {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn capture(
+        mut cmd: Command,
+        input: Vec<u8>,
+    ) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let captured = thread::scope(|scope| -> io::Result<_> {
+            // Drain both pipes while feeding object names so full pipe buffers cannot deadlock.
+            let diagnostics = thread::Builder::new()
+                .spawn_scoped(scope, move || read(stderr))
+                .inspect_err(|_| {
+                    let _ = child.kill();
+                })?;
+            let sender = stdin
+                .map(|mut pipe| {
+                    thread::Builder::new().spawn_scoped(scope, move || pipe.write_all(&input))
+                })
+                .transpose()
+                .inspect_err(|_| {
+                    let _ = child.kill();
+                })?;
+            let out = read(stdout);
+            if out.is_err() {
+                let _ = child.kill();
+            }
+            Ok((
+                out,
+                diagnostics.join().unwrap(),
+                sender.map(|w| w.join().unwrap()),
+            ))
+        });
+        let exit = child.wait()?;
+        let (out, err, sent) = captured?;
+        let (out, err) = (out?, err?);
+        if let Some(sent) = sent
+            && exit.success()
+        {
+            sent?
+        }
+        Ok((exit, out, err))
+    }
+
+    fn inspect(&self, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
+        let mut cmd = self.command();
+        cmd.arg("--literal-pathspecs").args(args);
+        let (exit, out, err) = Self::capture(cmd, Vec::new())?;
+        warnings.push_str(std::str::from_utf8(&err).map_err(io::Error::other)?);
+        if !exit.success() {
+            return Err(io::Error::other(format!("git {exit}: {warnings}")));
+        }
+        Ok(out)
+    }
+
+    pub fn impact(&self, root: &str) -> io::Result<Impact> {
+        let mut warnings = String::new();
+        let patch = self.inspect(
+            &[
+                "diff",
+                "--relative",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--unified=0",
+                "--patch",
+                "--raw",
+                "-z",
+                "HEAD",
+                "--",
+                root,
+            ],
+            &mut warnings,
+        )?;
+        let other = self.inspect(
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                root,
+            ],
+            &mut warnings,
+        )?;
+        Impact::parse(&patch, &other, warnings)
+    }
+
+    pub fn read(&self, args: &[&str]) -> io::Result<Value> {
+        let mut cmd = self.command();
         let mut input = Vec::new();
         match args {
             ["status" | "changes"] => {
@@ -75,38 +169,7 @@ impl Git {
                 ));
             }
         }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let captured = thread::scope(|scope| -> io::Result<_> {
-            // Drain both pipes while feeding object names so full pipe buffers cannot deadlock.
-            let diagnostics = thread::Builder::new()
-                .spawn_scoped(scope, move || read(stderr))
-                .inspect_err(|_| {
-                    let _ = child.kill();
-                })?;
-            let sender = stdin
-                .map(|mut pipe| {
-                    thread::Builder::new().spawn_scoped(scope, move || pipe.write_all(&input))
-                })
-                .transpose()
-                .inspect_err(|_| {
-                    let _ = child.kill();
-                })?;
-            let out = read(stdout);
-            if out.is_err() {
-                let _ = child.kill();
-            }
-            Ok((
-                out,
-                diagnostics.join().unwrap(),
-                sender.map(|w| w.join().unwrap()),
-            ))
-        });
-        let exit = child.wait()?;
-        let (out, err, sent) = captured?;
-        let (out, err) = (out?, err?);
+        let (exit, out, err) = Self::capture(cmd, input)?;
         let mut result = json!({"status":exit.code().unwrap_or(2)});
         if !err.is_empty() {
             bytes(&mut result, "stderr", &err);
@@ -117,9 +180,6 @@ impl Git {
                 result["error"] = Value::from(exit.to_string());
             }
             return Ok(result);
-        }
-        if let Some(sent) = sent {
-            sent?;
         }
         if args == ["changes"] {
             let mut last = self.status.lock().unwrap();
@@ -143,4 +203,93 @@ impl Git {
 
 fn entries(data: &[u8]) -> BTreeSet<&[u8]> {
     data.split_inclusive(|&c| c == 0).collect()
+}
+
+pub struct Impact {
+    pub ranges: Vec<(String, usize, usize)>,
+    pub summary: Value,
+    pub warnings: String,
+}
+
+impl Impact {
+    // Raw NUL names keep tabs, line breaks, quoting and non-ASCII paths unambiguous.
+    fn parse(mut patch: &[u8], other: &[u8], warnings: String) -> io::Result<Self> {
+        let bad = || {
+            io::Error::other(
+                "unrecognized Git patch or unresolved merge, inspect git diff separately",
+            )
+        };
+        let path = |data: &[u8]| {
+            std::str::from_utf8(data)
+                .map(str::to_owned)
+                .map_err(io::Error::other)
+        };
+        let mut tracked = Vec::new();
+        while patch.starts_with(b":") {
+            let (header, rest) = patch.split_at(memchr::memchr(0, patch).ok_or_else(bad)?);
+            let status = *header.last().ok_or_else(bad)?;
+            if !matches!(status, b'A' | b'M' | b'D' | b'T') {
+                return Err(bad());
+            }
+            let name = &rest[1..];
+            let end = memchr::memchr(0, name).ok_or_else(bad)?;
+            tracked.push((path(&name[..end])?, status));
+            patch = &name[end + 1..];
+        }
+        let mut summary = Vec::new();
+        let mut ranges = Vec::new();
+        if !tracked.is_empty() {
+            patch = patch.strip_prefix(b"\0").ok_or_else(bad)?;
+        }
+        let mut sections = Vec::<Vec<(usize, usize)>>::new();
+        for line in patch.split(|&b| b == b'\n') {
+            if line.starts_with(b"diff --git ") {
+                sections.push(Vec::new());
+            } else if line.starts_with(b"@@ ") {
+                let plus = line
+                    .split(|&b| b == b' ')
+                    .nth(2)
+                    .and_then(|v| v.strip_prefix(b"+"))
+                    .ok_or_else(bad)?;
+                let plus = std::str::from_utf8(plus).map_err(|_| bad())?;
+                let (start, count) = plus.split_once(',').unwrap_or((plus, "1"));
+                let first = start.parse::<usize>().map_err(|_| bad())?;
+                let count = count.parse::<usize>().map_err(|_| bad())?;
+                // A pure deletion is anchored between two surviving lines.
+                let end = first
+                    .checked_add(if count == 0 { 1 } else { count - 1 })
+                    .ok_or_else(bad)?;
+                sections
+                    .last_mut()
+                    .ok_or_else(bad)?
+                    .push((first.max(1), end));
+            }
+        }
+        if sections.len() != tracked.len() {
+            return Err(bad());
+        }
+        for ((name, kind), mut spans) in tracked.into_iter().zip(sections) {
+            if kind == b'D' {
+                spans = vec![(0, 0)]
+            }
+            if spans.is_empty() {
+                ranges.push((name.clone(), 1, usize::MAX))
+            } else {
+                for &(a, b) in &spans {
+                    ranges.push((name.clone(), a, b))
+                }
+            }
+            summary.push(json!({"path":name,"kind":kind as char,"ranges":spans}));
+        }
+        for raw in other.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let name = path(raw)?;
+            ranges.push((name.clone(), 1, usize::MAX));
+            summary.push(json!({"path":name,"kind":"?","ranges":[]}));
+        }
+        Ok(Impact {
+            ranges,
+            summary: Value::Array(summary),
+            warnings,
+        })
+    }
 }

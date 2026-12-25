@@ -13,9 +13,9 @@ fi
 # Keep paths with spaces intact when forwarding individual flags to rustc.
 sep=$(printf '\037')
 export CARGO_ENCODED_RUSTFLAGS="-C${sep}link-arg=-Wl,-no_adhoc_codesign${sep}--remap-path-prefix=$PWD=.${sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-cargo build --locked --release --bins --target aarch64-apple-darwin --target x86_64-apple-darwin
+cargo build --locked --release --lib --bins --target aarch64-apple-darwin --target x86_64-apple-darwin
 mkdir -p dist
-binaries="jutils jutils-aarch64 jutils-x86_64 jutils-agent jutils-agent-aarch64 jutils-agent-x86_64"
+binaries="jutils jutils-aarch64 jutils-x86_64 jutils-agent jutils-agent-aarch64 jutils-agent-x86_64 libjcore.dylib libjcore-aarch64.dylib libjcore-x86_64.dylib"
 for file in $binaries SHA256SUMS; do
     if [ -d "dist/$file" ]; then
         echo "dist/$file is a directory" >&2
@@ -24,15 +24,17 @@ for file in $binaries SHA256SUMS; do
 done
 work=$(mktemp -d "$PWD/dist/.release.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-for name in jutils jutils-agent; do
+for name in jutils jutils-agent libjcore; do
+    ext=""
+    if [ "$name" = libjcore ]; then ext=.dylib; fi
     for arch in aarch64 x86_64; do
         target="$arch-apple-darwin"
-        cp "$target_dir/$target/release/$name" "$work/$name-$arch"
-        "$helper" "$work/$name-$arch"
-        codesign --force --sign - --timestamp=none --identifier "local.$name" "$work/$name-$arch"
+        cp "$target_dir/$target/release/$name$ext" "$work/$name-$arch$ext"
+        "$helper" "$work/$name-$arch$ext"
+        codesign --force --sign - --timestamp=none --identifier "local.$name" "$work/$name-$arch$ext"
     done
-    lipo -create "$work/$name-aarch64" "$work/$name-x86_64" -output "$work/$name"
-    lipo "$work/$name" -verify_arch arm64 x86_64
+    lipo -create "$work/$name-aarch64$ext" "$work/$name-x86_64$ext" -output "$work/$name$ext"
+    lipo "$work/$name$ext" -verify_arch arm64 x86_64
 done
 cd "$work"
 for bin in $binaries; do

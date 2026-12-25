@@ -1,0 +1,9 @@
+task,mode,wall_ms,input_tokens,cached_input_tokens,output_tokens,tool_calls,understand_successes,correct
+find_bug,assisted,11242,38212,34147,125,1,1,true
+find_bug,baseline,8215,25190,16156,109,1,0,true
+implement_feature,baseline,9602,38111,34020,166,2,0,true
+implement_feature,assisted,11373,51549,47204,181,2,1,true
+review_diff,assisted,12524,38290,28913,153,2,1,true
+review_diff,baseline,8141,25180,21410,100,1,0,true
+fix_test,baseline,11449,38100,34025,166,2,0,true
+fix_test,assisted,11899,51704,47063,157,2,2,true

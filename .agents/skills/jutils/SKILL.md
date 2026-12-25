@@ -1,6 +1,6 @@
 ---
 name: jutils
-description: Use JUtils on macOS for project file searches, numbered excerpts, comparisons, counts and grouped reads. Choose between the jutils_read MCP tool, a persistent jutils-agent worker and the CLI in projects that use JUtils.
+description: Use JUtils on macOS to locate definitions, callers and candidate tests, inspect edits, search many literals, or batch file reads. Choose jutils_understand, jutils_read, a persistent worker or the CLI in projects that use JUtils.
 ---
 
 # JUtils
@@ -9,6 +9,8 @@ description: Use JUtils on macOS for project file searches, numbered excerpts, c
 
 | Need | Use |
 | --- | --- |
+| Locate a symbol, callers, imports or candidate tests | Use the approved `jutils_understand` tool with `{"root":"src","query":"parse_config"}` or `jutils understand --root src parse_config`. |
+| Many literals, one result per matching line | Send `["index","many","src","warning","error"]` as one read or run `jutils search-many --root src -- warning error`. Up to 512 terms. |
 | Independent reads, separate outputs or repeated inspection after edits | Use the approved `jutils_read` tool if exposed. A host with persistent pipes can reuse `jutils-agent` instead. |
 | Several short reads that should stop on failure | `jutils batch` with `:::` between commands. Output is concatenated without separators. |
 | Numbered excerpts or literal search followed by a count | `jutils pipe` with `::` between supported stages. |
@@ -16,6 +18,12 @@ description: Use JUtils on macOS for project file searches, numbered excerpts, c
 | Shell control flow, redirection or individual pipeline statuses | Use JBash if adopted or the specified interpreter. Use JTerm for a requested visible session. |
 
 Preserve project search rules. Use native `rg` for ignore-aware discovery, `git ls-files` for tracked paths and syntax-aware tools for code structure. Keep each operation within the caller's sandbox, project and approvals. Do not install or configure anything merely to use this skill.
+
+## Check the context before editing
+
+For known files and tiny checkouts, prefer a direct read. When following an unfamiliar call chain, start with an exact symbol or a few keywords. Check `callees` for direct implementations before issuing another query. Tree-sitter covers Rust, Python, JavaScript, TypeScript, JSX and TSX. Select the narrowest authorized directory. Hidden and ignored source can be included. Inspect `index.excluded_dirs`, `index.binary_skipped`, `parse_errors`, `truncated` and `omitted`. Request `"full":true` or CLI `--full` for full bodies within 256 KiB. A worker read such as `["understand","src","parse_config"]` returns a `context` object.
+
+After edits, use `jutils impact --git /usr/bin/git --root src` only with separate Git authorization in a trusted checkout. A Git-enabled worker accepts `["git","impact","src"]`. Review the diff and test suggestions. Name matches can collide and miss dynamic calls. Run required verification even when suggestions are empty. Use JBash for approved dependent steps and JTerm’s `jterm-jobs` for background events and log slices. An in-process JCore library must be trusted and explicitly selected by the host.
 
 ## Ask for just the files and lines you need
 
@@ -27,7 +35,7 @@ Send one tool call with independent reads that may share an approval and a view 
 
 - Use relative physical paths. No absolute operands, `..`, symlink traversal, shell, writes, stdin data or native fallback. MCP cannot run Git.
 - Index searches include hidden and ignored files and skip symlinks and `.git`. The optional final path filter is a case-sensitive substring. `index lines` skips NUL-bearing files. Narrow the directory or filter first. Use a second call for ranges that depend on the hits.
-- MCP returns an ordered JSON array as text. Check each row even when another fails. Status 0 means success, 1 a miss or difference, 2 an error. Preserve `out` or decode `out_hex` as bytes. Check top-level errors too.
+- `jutils_read` returns an ordered JSON array as text. Check each row even when another fails. Status 0 means success, 1 a miss or difference, 2 an error. Preserve `out` or decode `out_hex` as bytes. Check top-level errors too.
 - Group compatible reads of one small file. Duplicate reads can share a result. Issue a fresh request after edits. There is no atomic view across files.
 
 ## Use a persistent worker only when the runner supports it

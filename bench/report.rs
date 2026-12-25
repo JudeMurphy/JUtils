@@ -505,9 +505,11 @@ fn chart(
     svg
 }
 
-fn sessions(readme: &mut String, csv: &str) -> io::Result<String> {
+fn sessions(readme: &mut String, root: &Path) -> io::Result<String> {
     let mut rates = HashMap::new();
-    for line in csv.lines().skip(1) {
+    let sessions = fs::read_to_string(root.join("bench/m4-sessions.csv"))?;
+    let core = fs::read_to_string(root.join("bench/m4-core.csv"))?;
+    for line in sessions.lines().skip(1).chain(core.lines().skip(1)) {
         let invalid = || io::Error::other(format!("invalid session measurement {line}"));
         let cols: Vec<_> = line.split(',').collect();
         if cols.len() != 14 {
@@ -536,6 +538,9 @@ fn sessions(readme: &mut String, csv: &str) -> io::Result<String> {
         ("files", "List 128 paths", "rg", "ripgrep"),
         ("search", "One literal", "rg", "ripgrep"),
         ("symbols", "Eight literals", "rg", "ripgrep"),
+        ("many", "256 literals", "rg", "ripgrep"),
+        ("understand", "Code context", "cli", "fresh JUtils"),
+        ("impact", "Git impact", "cli", "fresh JUtils"),
         ("objects", "Check eight objects", "git-batch", "Git batch"),
         (
             "checkout",
@@ -603,10 +608,7 @@ fn sessions(readme: &mut String, csv: &str) -> io::Result<String> {
 pub fn render(root: &Path) -> io::Result<()> {
     let path = root.join("README.md");
     let (mut doc, svg) = generate(root, fs::read_to_string(&path)?)?;
-    let agent = sessions(
-        &mut doc,
-        &fs::read_to_string(root.join("bench/m4-sessions.csv"))?,
-    )?;
+    let agent = sessions(&mut doc, root)?;
     fs::write(root.join("bench/sessions.svg"), agent)?;
     fs::write(root.join("bench/counts.svg"), svg)?;
     fs::write(path, doc)
@@ -617,11 +619,7 @@ fn published_results_match_csv() {
     let root = Path::new(crate::ROOT);
     let doc = fs::read_to_string(root.join("README.md")).unwrap();
     let (mut rendered, svg) = generate(root, doc.clone()).unwrap();
-    let agent = sessions(
-        &mut rendered,
-        &fs::read_to_string(root.join("bench/m4-sessions.csv")).unwrap(),
-    )
-    .unwrap();
+    let agent = sessions(&mut rendered, root).unwrap();
     assert_eq!(
         agent,
         fs::read_to_string(root.join("bench/sessions.svg")).unwrap()

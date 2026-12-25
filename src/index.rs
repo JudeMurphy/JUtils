@@ -1,4 +1,5 @@
 //! Session-local, physical repository reads. The cache is private to one worker.
+use crate::symbols;
 use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
 use std::{
     ffi::OsStr,
@@ -21,13 +22,14 @@ const CHANGED: &str = "index input changed while reading, retry the query";
 const LIMIT: &str = "index limit exceeded, select a narrower directory or path filter";
 
 #[derive(Default)]
-pub struct Index(Mutex<Tree>);
+pub struct Index(Mutex<Tree>, Mutex<Tree>);
 
 #[derive(Default)]
 struct Tree {
     root: PathBuf,
     dirs: Vec<(PathBuf, Metadata)>,
     files: Vec<Document>,
+    automaton: Option<(Vec<String>, aho_corasick::AhoCorasick)>,
     terms: Vec<Finder<'static>>,
     watch: Option<Watch>,
     scratch: Vec<u8>,
@@ -41,10 +43,154 @@ struct Document {
     // requires a real match, including after the file's contents change.
     misses: u128,
     binary: bool,
+    symbols: Option<Box<symbols::Symbols>>,
+}
+
+const EXCLUDED: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".build",
+    "__pycache__",
+    ".venv",
+    "graphify-out",
+    ".next",
+    "dist",
+];
+
+pub fn validate_root(root: &str) -> io::Result<()> {
+    if root != "."
+        && root
+            .split('/')
+            .any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
+    {
+        return Err(io::Error::other(
+            "expected a physical relative index directory",
+        ));
+    }
+    Ok(())
 }
 
 impl Index {
+    fn tree(&self, root: &str, source: bool) -> io::Result<std::sync::MutexGuard<'_, Tree>> {
+        validate_root(root)?;
+        let mutex = if source { &self.1 } else { &self.0 };
+        let mut tree = mutex
+            .lock()
+            .map_err(|_| io::Error::other("index unavailable"))?;
+        let path = Path::new(root);
+        if tree.root != path || tree.coarse_clock() || !tree.current()? {
+            let previous = std::mem::take(&mut *tree);
+            *tree = Tree::load(path, source)?;
+            if source && previous.root == path {
+                // Editors often replace a single file via rename. Keep parses for matching
+                // paths only until verify() reopens each one and compares every byte.
+                let mut prior = previous.files.into_iter().peekable();
+                for doc in &mut tree.files {
+                    while prior
+                        .peek()
+                        .is_some_and(|p| p.path.as_os_str() < doc.path.as_os_str())
+                    {
+                        prior.next();
+                    }
+                    if prior.peek().is_some_and(|p| p.path == doc.path) {
+                        *doc = prior.next().unwrap();
+                    }
+                }
+            }
+        }
+        Ok(tree)
+    }
+
+    pub fn context(
+        &self,
+        root: &str,
+        text: &str,
+        changes: &[(String, usize, usize)],
+        full: bool,
+    ) -> io::Result<serde_json::Value> {
+        if text.len() > 4096 {
+            return Err(io::Error::other("query exceeds 4096 bytes"));
+        }
+        let mut tree = self.tree(root, true)?;
+        tree.verify(&Finder::new(""))?;
+        let mut remaining = 32usize << 20;
+        for s in tree.files.iter().filter_map(|d| d.symbols.as_ref()) {
+            remaining = remaining.saturating_sub(s.weight());
+        }
+        let mut parsed = 0;
+        let mut inputs = Vec::with_capacity(tree.files.len());
+        let mut binary = 0;
+        for doc in &mut tree.files {
+            if doc.binary {
+                binary += 1;
+                continue;
+            }
+            let path = doc
+                .path
+                .to_str()
+                .ok_or_else(|| io::Error::other("non UTF-8 source path"))?;
+            if doc.symbols.is_none() {
+                let s = symbols::parse(path, &doc.data)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+                remaining = remaining.checked_sub(s.weight()).ok_or_else(|| {
+                    io::Error::other("symbol cache exceeds 32 MiB, select a narrower directory")
+                })?;
+                doc.symbols = Some(Box::new(s));
+                parsed += 1;
+            }
+            let symbols = doc.symbols.as_deref().unwrap();
+
+            inputs.push(symbols::Source {
+                path,
+                data: &doc.data,
+                symbols,
+            });
+        }
+        let mut answer = symbols::query(&inputs, text, changes, full)?;
+        answer["index"] = serde_json::json!({"sources":inputs.len(),"parsed":parsed,"binary_skipped":binary,"root":root,"excluded_dirs":EXCLUDED});
+        Ok(answer)
+    }
+
+    fn many(&self, root: &str, keys: &[&str], out: &mut impl Write) -> io::Result<u8> {
+        if keys.is_empty()
+            || keys.len() > 512
+            || keys
+                .iter()
+                .any(|k| k.is_empty() || k.contains(['\n', '\0']) || k.len() > 4096)
+            || keys.iter().map(|k| k.len()).sum::<usize>() > 65536
+        {
+            return Err(io::Error::other(
+                "expected 1..512 nonempty single-line literals, up to 4096 bytes each and 64 KiB total",
+            ));
+        }
+        let mut tree = self.tree(root, false)?;
+        tree.verify(&Finder::new(""))?;
+        if tree
+            .automaton
+            .as_ref()
+            .is_none_or(|(patterns, _)| patterns != keys)
+        {
+            let machine = aho_corasick::AhoCorasick::builder()
+                .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+                .build(keys)
+                .map_err(io::Error::other)?;
+            tree.automaton = Some((keys.iter().map(|s| s.to_string()).collect(), machine));
+        }
+        let machine = &tree.automaton.as_ref().unwrap().1;
+        let mut matched = false;
+        for doc in &tree.files {
+            if !doc.binary {
+                matched |= doc.matching_lines(|s| machine.find(s).map(|hit| hit.start()), out)?;
+            }
+        }
+        Ok(u8::from(!matched))
+    }
+
     pub fn run(&self, args: &[&str], out: &mut impl Write) -> io::Result<u8> {
+        if let ["many", root, terms @ ..] = args {
+            return self.many(root, terms, out);
+        }
         self.run_many(&[args], &mut [out]).map(|codes| codes[0])
     }
 
@@ -58,13 +204,7 @@ impl Index {
         let Some([mode, root, ..]) = queries.first().copied() else {
             return Err(invalid());
         };
-        if queries.len() > MAX_QUERIES
-            || queries.len() != outputs.len()
-            || *root != "."
-                && root
-                    .split('/')
-                    .any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
-        {
+        if queries.len() > MAX_QUERIES || queries.len() != outputs.len() {
             return Err(invalid());
         }
         let lines = *mode == "lines";
@@ -96,15 +236,7 @@ impl Index {
         if keys.iter().any(|s| s.len() > 4096) || filter.len() > 4096 {
             return Err(invalid());
         }
-        let mut tree = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("index unavailable"))?;
-        let root = Path::new(root);
-        if tree.root != root || tree.coarse_clock() || !tree.current()? {
-            *tree = Tree::default();
-            *tree = Tree::load(root)?;
-        }
+        let mut tree = self.tree(root, false)?;
         let mut codes = vec![u8::from(lines); queries.len()];
         if !lines {
             for (key, out) in keys.into_iter().zip(outputs) {
@@ -120,10 +252,7 @@ impl Index {
         }
 
         let name = Finder::new(filter);
-        if let Err(error) = tree.refresh(&name) {
-            *tree = Tree::default();
-            return Err(error);
-        }
+        tree.verify(&name)?;
         let ids = tree.intern(&keys);
         let Tree { files, terms, .. } = &mut *tree;
         for doc in files {
@@ -133,7 +262,7 @@ impl Index {
             for ((&id, out), code) in ids.iter().zip(&mut *outputs).zip(&mut codes) {
                 let bit = 1u128 << id;
                 if doc.misses & bit == 0 {
-                    if doc.matches(&terms[id], out)? {
+                    if doc.matching_lines(|s| terms[id].find(s), out)? {
                         *code = 0;
                     } else {
                         doc.misses |= bit;
@@ -176,7 +305,7 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 }
 
 impl Tree {
-    fn load(root: &Path) -> io::Result<Self> {
+    fn load(root: &Path, source: bool) -> io::Result<Self> {
         let mut tree = Self {
             root: root.to_owned(),
             watch: Watch::new(),
@@ -196,7 +325,19 @@ impl Tree {
                 &path
             };
             entries(dir, |name, kind| {
+                if source && kind == libc::DT_DIR && EXCLUDED.iter().any(|d| name == OsStr::new(d))
+                {
+                    return Ok(());
+                }
                 let child = base.join(name);
+                if source && kind != libc::DT_DIR {
+                    let path = child
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("non UTF-8 path in source tree"))?;
+                    if !symbols::supported(path) {
+                        return Ok(());
+                    }
+                }
                 path_bytes += child.as_os_str().len();
                 if path_bytes > 16 << 20 {
                     return Err(io::Error::other(LIMIT));
@@ -249,6 +390,14 @@ impl Tree {
         Ok(true)
     }
 
+    fn verify(&mut self, name: &Finder<'_>) -> io::Result<()> {
+        if let Err(err) = self.refresh(name) {
+            *self = Self::default();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, name: &Finder<'_>) -> io::Result<()> {
         let mut remaining = MAX_TEXT;
         for doc in &mut self.files {
@@ -290,6 +439,7 @@ impl Tree {
                 return Err(io::Error::other(CHANGED));
             }
             if changed {
+                doc.symbols = None;
                 doc.binary = memchr(0, &doc.data).is_some();
                 doc.misses = 0;
             }
@@ -339,10 +489,14 @@ impl Document {
         Ok(path)
     }
 
-    fn matches(&self, finder: &Finder<'_>, out: &mut impl Write) -> io::Result<bool> {
+    fn matching_lines(
+        &self,
+        find: impl Fn(&[u8]) -> Option<usize>,
+        out: &mut impl Write,
+    ) -> io::Result<bool> {
         let mut rest = self.data.as_slice();
         let mut number = 0;
-        while let Some(i) = finder.find(rest) {
+        while let Some(i) = find(rest) {
             let start = memrchr(b'\n', &rest[..i]).map_or(0, |n| n + 1);
             let end = memchr(b'\n', &rest[i..]).map_or(rest.len(), |n| i + n);
             number += 1 + memchr_iter(b'\n', &rest[..start]).count();

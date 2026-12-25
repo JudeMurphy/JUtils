@@ -30,15 +30,15 @@ For [Claude Code](https://code.claude.com/docs/en/mcp), add this server to the p
 }
 ```
 
-Use the normal workspace trust and tool approval prompts. Check `claude mcp get jutils` or inspect the server in Codex after restarting the client. The server exposes one tool, `jutils_read`. After the host connects, request an approved call with the arguments below. To roll back, remove that server entry and close the session. Neither setup needs a shell alias, globally trusted command or background service.
+Use the normal workspace trust and tool approval prompts. Check `claude mcp get jutils` or inspect the server in Codex after restarting the client. The server exposes `jutils_read` and `jutils_understand`. After the host connects, request an approved `jutils_read` call with the arguments below. To roll back, remove that server entry and close the session. Neither setup needs a shell alias, globally trusted command or background service.
 
 ```json
 {"reads":[["index","files","src",".rs"],["index","lines","src","fn main",".rs"],["head","-n","5","README.md"]]}
 ```
 
-The local Codex 0.180.0 app server discovered the tool and verified two consecutive requests against an isolated project. Claude Code 2.1.356 parsed the server definition and deferred the connection pending workspace trust. The [protocol tests](../tests/session.rs) check initialization, ordered reads and rejected operations. Live Claude Code calls remain unverified.
+Codex CLI 0.180.0 discovered both tools, checked reads and repeated code queries in two isolated projects, and rejected parent traversal. Claude Code 2.1.356 reported a connected stdio server and discovered the skills. A live Claude model call remains unverified. The [protocol tests](../tests/session.rs) check initialization, ordered reads and rejected operations.
 
-A client should only enable this integration if the worker process runs with the intended filesystem restrictions. MCP tool permissions and permissions on shell commands can differ. The [MCP implementation](../src/mcp.rs) supports the stdio initialize handshake, ping, tool discovery and calls. The tool returns a compact JSON array as text. It has no shell execution fallback, resource subscriptions, prompts or remote transports.
+A client should only enable this integration if the worker process runs with the intended filesystem restrictions. MCP tool permissions and permissions on shell commands can differ. The [MCP implementation](../src/mcp.rs) supports the stdio initialize handshake, ping, tool discovery and calls. `jutils_read` returns an ordered JSON array as text. `jutils_understand` returns one JSON object as text. Check `isError` before decoding. It has no shell execution fallback, resource subscriptions, prompts or remote transports.
 
 ## Native runner protocol
 
@@ -51,7 +51,7 @@ Start `dist/jutils-agent` with private stdin and stdout pipes and keep stderr se
 READS
 ```
 
-Each reply repeats the caller’s `id`. The `results` array matches the order of the reads. A request containing `["basename","src/main.rs"]` would return the following.
+Use a string or signed or unsigned 64-bit integer for `id`. Larger numbers can lose precision in JSON clients, so prefer strings. Each valid reply repeats the caller’s `id`. The `results` array matches the order of the reads. A request containing `["basename","src/main.rs"]` would return the following.
 
 ```json
 {"id":3,"results":[{"status":0,"out":"main.rs\n"}]}
@@ -62,12 +62,13 @@ Each reply repeats the caller’s `id`. The `results` array matches the order of
 | `status: 0` | Success. `out` preserves the result, including final newlines. |
 | `status: 1` | A search missed or two files differ. Inspect the output. Other reads still run. |
 | `status: 2` with `error` | A read was unavailable or exceeded a limit. Check the path, request and approvals before invoking a native command separately. A malformed frame has a top-level error. |
+| `context` | Structured syntax results from `understand` or `git impact`. |
 | `out_hex` | The complete output was not UTF-8. Decode the hexadecimal bytes. |
 | `stderr` or `stderr_hex` | Diagnostics from Git, including warnings on success. Check its native status. |
 
 Queries in one request must be independent. Duplicate argv vectors share a result, compatible reads of the same file up to 256 KiB share an in-memory snapshot, and index lookups with the same selection share verification. There is no atomic snapshot across different files. Send a new request after a write. Separate requests never reuse a prior file answer. Use one request per distinct approval.
 
-The worker accepts up to 128 reads per 64 KiB line including the newline. Each read accepts 1–64 UTF-8 arguments without NULs. The output cap is 256 KiB per stream per read. Multi-read replies cap combined string data at 2 MiB before JSON escaping. An oversized reply fails explicitly. Narrow the range, filter paths or split the read set. Use `--jobs 1` when running many independent workers. The default caps execution lanes at half the available processors, between one and four, and leaves small read sets serial. Git may start its own workers.
+The worker accepts up to 128 reads per 64 KiB line including the newline. Each read accepts 1–64 UTF-8 arguments without NULs, except `index many` which accepts up to 515. The output cap is 256 KiB per stream per read. Multi-read replies cap combined string data at 2 MiB before JSON escaping. An oversized reply fails explicitly. Narrow the range, filter paths or split the read set. Use `--jobs 1` when running many independent workers. The default caps execution lanes at half the available processors, between one and four, and leaves small read sets serial. Git may start its own workers.
 
 ## What to send
 
@@ -75,6 +76,8 @@ The worker accepts up to 128 reads per 64 KiB line including the newline. Each r
 | --- | --- |
 | Find a path by byte substring | `["index","files","src","main"]` |
 | Find lines containing a literal | `["index","lines","src","fn run",".rs"]` |
+| Search for any of several literals | `["index","many","src","fn run","fn check"]` |
+| Locate syntax and tests | `["understand","src","parse_config"]` |
 | Inspect a file | `["sed","-n","10,40p","src/main.rs"]` |
 | Count literal matches | `["grep","-Fc","TODO","src/main.rs"]` |
 | Compare two files | `["diff","-u","old.rs","new.rs"]` |
@@ -87,15 +90,27 @@ Named-file operations use the supported [Rust forms](../README.md#compatibility)
 
 Select a physical relative directory such as `src` or `.`. The walk includes hidden and ignored entries and skips symlinks and `.git`. It reports the root prefix except for `.`. The optional path filter is a substring of that path, not a glob. Names with LF or CR, and names containing a colon in line mode, require a separate binary-safe tool.
 
-The [index](../src/index.rs) remembers one tree and up to 128 compiled search patterns. It uses macOS vnode notifications for up to 64 directories, checks directory identity and timestamps even when the event queue is quiet, and rebuilds on changes. Every text search group reopens selected files, checks permissions and compares the current bytes before reusing negative matches. A changed file invalidates those misses. An interrupted refresh drops its state. This spends I/O to avoid assuming an unchanged timestamp means unchanged contents.
+`index many DIR TEXT...` accepts 1–512 nonempty single-line literals, up to 64 KiB combined within the frame limit. A single Aho–Corasick automaton searches for all of them, emitting each matching line once in file order. Use separate `index lines` reads when each pattern needs its own status. The CLI equivalent is `jutils search-many --root DIR -- TEXT...`.
+
+The [index](../src/index.rs) remembers one literal search tree, the latest multi-pattern automaton and up to 128 individual compiled search patterns. It uses macOS vnode notifications for up to 64 directories, checks directory identity and timestamps even when the event queue is quiet, and rebuilds on changes. Every text search group reopens selected files, checks permissions and compares the current bytes before reusing negative matches. A changed file invalidates those misses. An interrupted refresh drops its state. This spends I/O to avoid assuming an unchanged timestamp means unchanged contents.
 
 Limits are 65,536 files, 4,096 directories, depth 64, 16 MiB of path bytes, 64 MiB of selected file data including binary input and 4,096 bytes per search key. Restrict the directory or filter to work on larger repositories. No index is saved after exit.
 
 Streaming `cut` and text-mode `grep` reject records that would require buffering more than 32 MiB. The regular CLI remains available for larger input and native behavior.
 
+## Code context
+
+Call `jutils_understand` with `{"root":"src","query":"payment processing"}` or send `["understand","src","payment processing"]` in a read set. The CLI equivalent is `jutils understand --root src "payment processing"`. Start with a symbol name. An exact declaration name wins. Otherwise up to 32 case-insensitive keyword fragments must all occur in a declaration name. A simple suffix rule handles words such as “processing”. The query limit is 4,096 UTF-8 bytes.
+
+[Tree-sitter](../src/symbols.rs) parses Rust, Python, JavaScript, JSX, TypeScript and TSX. The syntax index skips symlinks, NUL-bearing files and directories named `.git`, `target`, `node_modules`, `.build`, `__pycache__`, `.venv`, `graphify-out`, `.next` or `dist` below the selected root. Other hidden and ignored source is included. Each request reopens and compares selected bytes. Only changed or new files need parsing again. `index.parsed` counts new parses. Each source must fit 2 MiB, with 64 MiB for selected input and a 32 MiB symbol budget. Path and traversal limits above apply.
+
+- Check `definitions`, `references`, `callers`, `dependencies`, `callees`, `imports`, `impacted` and `tests`. `callees` contains matching direct function definitions, deduplicated by declaration, within a separate 4 KiB compact budget. Lines start at 1. Byte offsets start at 0.
+- Check `parse_errors`, `index.binary_skipped`, `truncated`, `omitted` and each excerpt’s `clipped` flag. Compact excerpts stop at a UTF-8 boundary within 1,024 bytes. For full results set `"full":true`, append `"full"` after the query in a read, or use CLI `--full`. Oversized full replies fail explicitly at 256 KiB.
+- These are syntax matches. Same-name functions can collide. Aliases, macros, dynamic dispatch and generated code can hide connections. Candidate tests follow names through up to four levels and use paths and test syntax. Check the actual source, then run the required suite. Never use an empty list as proof that a change is safe.
+
 ## Optional Git reads
 
-Only the raw protocol accepts `--git /absolute/path/to/git`. Authorize the entire checkout, the selected executable, Git’s environment and any repository-configured helpers. `--root` sets the working directory. Git can discover a parent checkout, read repository-wide changes and follow inherited `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` settings. Git configuration, attributes and filters can cause side effects even on reads. Leave Git off if this would need another approval. Git cannot be enabled through the MCP tool or a JSON request.
+The raw worker, `jutils impact` and `jutils understand` accept `--git /absolute/path/to/git`. Authorize the entire checkout, the selected executable, Git’s environment and any repository-configured helpers. `--root` sets the working directory. Git can discover a parent checkout, read repository-wide changes and follow inherited `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` settings. Git configuration, attributes and filters can cause side effects even on reads. Leave Git off if this would need another approval. Git cannot be enabled through the MCP tool or a JSON request.
 
 ```sh
 ./dist/jutils-agent --git /usr/bin/git <<'READS'
@@ -112,10 +127,19 @@ The [Git adapter](../src/session_git.rs) launches Git with optional locks, termi
 | `git status` | Full `status --porcelain=v1 --no-renames --untracked-files=all -z` bytes. |
 | `git changes` | Send alone. Compare a fresh status against the last successful changes request in this session. `initial` marks the first result. `added` and `removed` contain byte-sorted NUL-terminated status records. |
 | `git diff` or `git diff --cached` | No pager, external diff, textconv or color. |
+| `git impact DIR [QUERY [full]]` | Combine fresh changes against `HEAD` and non-ignored untracked paths with syntax and test candidates. Pass an empty query to request full impact alone. |
 | `git sizes NAME...` | One `git cat-file --batch-check` for up to 62 names. |
 | `git objects NAME...` | One `git cat-file --batch` including Git's headers, sizes and object bytes. |
 
+Run `jutils impact --root src --git /usr/bin/git` for a trusted checkout with a commit. `changes` records paths and change kinds. Ranges refer to the working copy. A deletion anchors to adjacent lines, `[0,0]` marks a removed file and empty ranges select a whole file. Renames appear as deletion and addition. Inspect `git_stderr` for warnings. Git and file reads can race with edits. Inspect the actual diff before acting. A missing `HEAD`, unresolved merge, malformed patch or excessive output requires separate Git inspection.
+
 A status delta reports transitions in Git's status records. A second edit to an already modified file may leave its status unchanged. Use a fresh diff or read for content. Missing objects can be reported as `missing` in Git's output even on status 0. If a reply is lost, restart the worker or read full status again. No request can change the executable, working directory or permissions.
+
+## Embed JCore
+
+The [C header](../include/jcore.h) describes the Rust library in `dist/libjcore.dylib`. Load only an explicitly approved absolute path. A dylib executes with the host's full privileges. Open a handle in the approved working directory. Send NUL-terminated UTF-8 JSON requests in the raw format above to `jcore_read_v1` and release each result with `jcore_free_v1`. Close each handle once. Check null returns and every response status. No Git or subprocess fallback is available.
+
+`jcore_share_v1` copies an idle handle for a second caller with the same permissions, sandbox, working directory and approvals. Handles have separate output buffers and share validated indexes inside one process. Calls on the same handle must be serial. Keep process cwd, environment and credentials fixed. A changed directory identity fails closed. Close and reopen handles when changing projects. There is no cross-process service or disk cache. Use the regular worker for isolation.
 
 ## Choosing between projects
 
