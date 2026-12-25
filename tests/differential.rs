@@ -30,6 +30,11 @@ const COMMANDS: &[&[&str]] = &[
     &["grep", "-c", ""],
     &["sed", "-n", "$="],
     &["awk", "END {print NR}"],
+    &["awk", "/a/"],
+    &["awk", "/a/ {print $2}"],
+    &["awk", "-F:", "/a/{print $1}"],
+    &["awk", "/a/ {n++} END {print n+0}"],
+    &["awk", "!seen[$0]++"],
     &["grep", "-i", "a"],
     &["grep", "-ni", "A"],
     &["grep", "-ic", "Ab"],
@@ -684,6 +689,106 @@ fn sort_runs() {
     c.put(bytes);
     expect(c.j(&["batch", "sort", "in"]), 2, b"");
 }
+#[test]
+fn grouped_and_interleaved_rows() {
+    let c = Case::new();
+    let mut data = b"1\n01\n1.0\n\n1\n01\n\xfe\n".to_vec();
+    for k in 1..=16 {
+        for n in [(1 << k) - 1, 1 << k, (1 << k) + 1] {
+            data.extend_from_slice(&b"same\n".repeat(n));
+            data.extend_from_slice(b"sameX\n");
+        }
+    }
+    data.extend_from_slice(&b"b\na\n".repeat(400_000));
+    data.extend_from_slice(b"a");
+    c.put(&data);
+    for cmd in [["sort", "-u"], ["awk", "!seen[$0]++"], ["uniq", "-c"]] {
+        let args = [cmd[0], cmd[1], "in"];
+        same(
+            &args,
+            c.j(&["batch", cmd[0], cmd[1], "in"]),
+            c.invoke(&args, true, false),
+        );
+    }
+    data.push(0);
+    c.put(&data);
+    expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
+    expect(c.j(&["batch", "awk", "!seen[$0]++", "in"]), 2, b"");
+    let many = (0..262_145)
+        .map(|i| format!("name{i}\n"))
+        .collect::<String>();
+    c.put(many);
+    expect(c.j(&["batch", "awk", "!seen[$0]++", "in"]), 2, b"");
+
+    // The same key crosses several read windows. Only distinct bytes count
+    // toward the key budget, even with a missing final newline.
+    let key = "n".repeat((128 << 10) + 3);
+    let mut large = format!("z\n{key}\na\n").repeat(257);
+    large.pop();
+    assert!(large.len() > 32 << 20);
+    c.put(&large);
+    for cmd in [["sort", "-u"], ["awk", "!seen[$0]++"]] {
+        let args = [cmd[0], cmd[1], "in"];
+        same(
+            &args,
+            c.j(&["batch", cmd[0], cmd[1], "in"]),
+            c.invoke(&args, true, false),
+        );
+    }
+    large.push('\0');
+    c.put(large);
+    expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
+    c.put(vec![b'x'; (16 << 20) + 1]);
+    expect(c.j(&["batch", "awk", "!seen[$0]++", "in"]), 2, b"");
+}
+
+#[test]
+fn sparse_awk_filters() {
+    let c = Case::new();
+    let mut bytes = vec![b'x'; (128 << 10) - 2];
+    bytes.extend_from_slice(b"needle needle\r\n");
+    bytes.extend_from_slice(&b"line without a match\n".repeat(1_700_000));
+    bytes.extend_from_slice(b"needle:first:\n\nneedle last");
+    c.put(&bytes);
+    for program in [
+        "/needle/",
+        "/needle/{print}",
+        "/needle/ {print $0}",
+        "/needle/ {print $2}",
+        "/needle/ {n++} END {print n+0}",
+        "/absent/ {n++} END {print n+0}",
+    ] {
+        let args = ["awk", program, "in"];
+        same(
+            &args,
+            c.j(&["batch", "awk", program, "in"]),
+            c.invoke(&args, true, false),
+        );
+    }
+    bytes.push(0);
+    c.put(bytes);
+    for program in [
+        "/needle/",
+        "/needle/ {print $2}",
+        "/needle/ {n++} END {print n+0}",
+    ] {
+        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+    }
+    c.put(b"needle\n");
+    for program in [
+        "//",
+        "/n.*e/",
+        "/needle/ {print $01}",
+        "/needle/ {print $2} END {print NR}",
+        "/needle/ {n++} END {print n}",
+    ] {
+        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        c.on_file(&["awk", program]);
+    }
+    c.put(b"needle\n".repeat(4_800_000));
+    expect(c.j(&["batch", "awk", "/needle/", "in"]), 2, b"");
+}
+
 #[test]
 fn counts_stream_across_files_larger_than_the_text_limit() {
     let c = Case::new();

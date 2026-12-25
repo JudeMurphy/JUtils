@@ -90,6 +90,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         "m4-counts.csv",
         "m4-dense.csv",
         "m4-stream.csv",
+        "m4-selectors.csv",
         "m4-counts-startup.csv",
     ]
     .map(|name| fs::read_to_string(bench.join(name)));
@@ -182,6 +183,11 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             &["BSD", "GNU", "rg"][..],
         ),
         (
+            "Filtering and deduplication",
+            SELECTORS,
+            &["BSD", "GNU", "uutils"][..],
+        ),
+        (
             "Git throughput",
             READS,
             &["Apple", "Xcode", "JUtils", "PATH", "pass"][..],
@@ -194,7 +200,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             let mut cmd = argv
                 .iter()
                 .map(|arg| {
-                    if arg.contains([' ', '$', '^']) {
+                    if arg.starts_with('/') || arg.contains([' ', '$', '^']) {
                         format!("'{arg}'")
                     } else {
                         arg.to_string()
@@ -241,12 +247,12 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         )
         .unwrap();
     }
-    let large = get("awk-logs", "JUtils", 1)?.rate;
-    let gnu = large / get("awk-logs", "GNU", 1)?.rate;
-    let bsd = large / get("awk-logs", "BSD", 1)?.rate;
+    let large = get("awk-filter", "JUtils", 1)?.rate;
+    let gnu = large / get("awk-filter", "GNU", 1)?.rate;
+    let bsd = large / get("awk-filter", "BSD", 1)?.rate;
     write!(
         description,
-        " On 112 MiB at one job, {large:.1} files per second, {gnu:.2}× GNU awk and {bsd:.2}× macOS awk."
+        " Filtering 112 MiB at one job, {large:.1} files per second, {gnu:.2}× GNU awk and {bsd:.2}× macOS awk."
     )
     .unwrap();
     let image = readme
@@ -267,11 +273,11 @@ fn chart(bars: &[(usize, [f64; 3])], description: &str, large: f64, gnu: f64, bs
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="754" viewBox="0 0 1000 754" role="img" aria-labelledby="title desc">
 <title id="title">JUtils throughput compared with GNU awk and macOS awk</title>
 <desc id="desc">{description}</desc>
-<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-stream.csv (awk-logs) -->
+<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-selectors.csv (awk-filter) -->
 <rect width="1000" height="754" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
-<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Counting records with awk</text>
-<text x="36" y="89" font-size="20" fill="#becadc">1.75 MiB of source per file  ·  Higher throughput is better</text>
+<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Counting and filtering with awk</text>
+<text x="36" y="89" font-size="20" fill="#becadc">Count records in 1.75 MiB of source  ·  Higher throughput is better</text>
 <g transform="translate(819 27)">
 <rect width="145" height="34" rx="7" fill="#b9a4ff" fill-opacity=".10"/>
 <text x="73" y="23" text-anchor="middle" font-size="16" letter-spacing="1.5" font-weight="700" fill="#b9a4ff">APPLE M4</text>
@@ -326,7 +332,7 @@ fn chart(bars: &[(usize, [f64; 3])], description: &str, large: f64, gnu: f64, bs
         svg,
         r##"<rect x="28" y="629" width="944" height="99" rx="12" fill="#1b1c35"/>
 <g font-size="18" font-weight="600" fill="#c8d2e4">
-<text x="52" y="663">112 MiB of source  ·  1 job</text>
+<text x="52" y="663">Filter 112 MiB for “needle”  ·  1 job</text>
 <text x="560" y="663" text-anchor="middle">vs GNU awk</text>
 <text x="835" y="663" text-anchor="middle">vs macOS awk</text>
 </g>

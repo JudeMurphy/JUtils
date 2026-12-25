@@ -69,8 +69,11 @@ case "$path" in src/*.rs) echo "$path" > matched ;; *) exit 1 ;; esac
 report=""
 for part in src/ example.rs; do report="$report$part"; done
 [[ "$report" == "$path" ]] || exit 1
+offset=4
+[[ ${#report} -eq 14 && ${report:offset:7} == example ]] || exit 1
 LC_ALL=C "$JUTILS" batch grep -vn foo data ::: cut -c 3- data ::: \
-    head -c 2 data ::: tail -c 4 data ::: sed -n 2p data ::: grep -cv '^$' data > result
+    head -c 2 data ::: tail -c 4 data ::: sed -n 2p data ::: grep -cv '^$' data ::: \
+    awk '!seen[$0]++' data > result
 cat result
 "#,
     )
@@ -96,6 +99,6 @@ cat result
     assert_eq!(fs::read(work.join("matched")).unwrap(), b"src/example.rs\n");
     assert_eq!(
         fs::read(work.join("result")).unwrap(),
-        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n3\n"
+        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n3\np:foo\np:bar\n"
     );
 }

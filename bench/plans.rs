@@ -62,6 +62,17 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
             file.write_all(&block)?;
         }
     }
+    for (name, run, stride) in [("paths", 256, 1), ("cycling", 1, 17)] {
+        if !needs(name) {
+            continue;
+        }
+        let rows: Vec<_> = (0..512).map(|i| format!("src/module_{i}.rs\n")).collect();
+        let mut file = io::BufWriter::with_capacity(128 << 10, File::create(dir.join(name))?);
+        for i in 0..1_200_000 {
+            file.write_all(rows[i / run * stride % rows.len()].as_bytes())?;
+        }
+        file.flush()?;
+    }
     let code_file = git || excerpts || needs("code") || needs("crlf") || needs("large");
     if !code_file && !needs("logs") {
         return Ok(());
@@ -168,7 +179,8 @@ fn utilities(suite: &str, cases: Cases, j: &str) -> Matrix {
         let mut bsd = argv(cmd);
         bsd[0] = format!("{root}/{tool}");
         let mut variants = vec![("BSD", bsd), ("JUtils", [argv(&[j]), argv(cmd)].concat())];
-        if suite != "--extra" && name != "count-uniq" {
+        // GNU and uutils pad the count to a different width than BSD uniq.
+        if suite != "--extra" && !cmd.starts_with(&["uniq", "-c"]) {
             if tool != "wc" {
                 for (label, prefix) in [("GNU", "g"), ("uutils", "uu-")] {
                     if let Some(path) = which(&bins, &format!("{prefix}{tool}")) {
@@ -321,6 +333,7 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
         let cases = match suite {
             "--extra" => EXTRA,
             "--counters" => COUNTERS,
+            "--selectors" => SELECTORS,
             "--filters" => FILTERS,
             "--large" => LARGE,
             "--scans" => SCANS,
@@ -476,6 +489,34 @@ fn dense_counter_only_creates_its_input() {
     )
     .unwrap();
     assert_eq!(String::from_utf8(count).unwrap().trim(), "41943040");
+}
+
+#[test]
+fn selector_path_fixtures_match_original_inputs() {
+    for (name, digest) in [
+        (
+            "paths",
+            "5e1552dd2d61d2cf8a600a5748ac62654f0ced5cf59e96bc7398878d0127b8b8",
+        ),
+        (
+            "cycling",
+            "f90733806f9260a2497d2a5f36b841581fe685778e6c839fc520f0a9461f1ae9",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let args = ["--selectors", "--only", &format!("sort-{name}")];
+        let cfg = Settings::parse(args.into_iter().map(String::from)).unwrap();
+        let plans = matrix(&cfg, dir.path(), "jutils").unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let hash = verify(
+            &argv(&["/usr/bin/shasum", "-a", "256", name]),
+            dir.path(),
+            "/dev/null",
+        )
+        .unwrap();
+        assert_eq!(hash, format!("{digest}  {name}\n").as_bytes());
+    }
 }
 
 #[test]

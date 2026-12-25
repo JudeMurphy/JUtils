@@ -44,6 +44,19 @@ pub const COUNTERS: Cases = &[
     ("sed-dense-log", &["sed", "-n", "$=", "dense-log"]),
 ];
 
+pub const SELECTORS: Cases = &[
+    ("awk-filter", &["awk", "/needle/", "logs"]),
+    ("awk-project", &["awk", "/needle/ {print $2}", "logs"]),
+    (
+        "awk-count",
+        &["awk", "/needle/ {n++} END {print n+0}", "logs"],
+    ),
+    ("awk-unique", &["awk", "!seen[$0]++", "paths"]),
+    ("sort-paths", &["sort", "-u", "paths"]),
+    ("sort-cycling", &["sort", "-u", "cycling"]),
+    ("uniq-paths", &["uniq", "-c", "paths"]),
+];
+
 pub const EXTRA: Cases = &[
     ("grep-count", &["grep", "-Fc", "needle", "large"]),
     ("cut-attached", &["cut", "-d:", "-f2", "code"]),

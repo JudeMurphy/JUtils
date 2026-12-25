@@ -72,7 +72,9 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 ..Search::default()
             };
             if matches!(mode, Mode::Count) {
-                match scan_chunks(f, true, |buf| search.scan(buf, &finder, mode, out)) {
+                match scan_chunks(f, true, |buf| {
+                    search.scan(buf, &finder, mode, out).map(|_| true)
+                }) {
                     Ok(true) if search.matches <= i32::MAX as u64 => (),
                     Ok(_) => return None,
                     Err(e) => return Some(Err(e)),
@@ -118,6 +120,9 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             let data = text(regular(path)?)?;
             Some(substitute(&data, from, to, out))
         }
+        ("awk", ["!seen[$0]++", path]) if !path.contains('=') => {
+            distinct(regular(path)?, false, out)
+        }
         ("awk", [options @ .., program, path]) if !path.contains('=') => {
             let sep = match options {
                 [] => None,
@@ -128,26 +133,42 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if sep.is_some_and(|s| s.len() != 1 || !b":,;|/=".contains(&s.as_bytes()[0])) {
                 return None;
             }
-            let field = number(program.strip_prefix("{print $")?.strip_suffix('}')?)?;
-            if field > 99 || program.starts_with("{print $0") {
-                return None;
+            let sep = sep.map(|s| s.as_bytes()[0]);
+            if let Some(pattern) = program.strip_prefix('/') {
+                let (needle, action) = pattern.split_once('/')?;
+                if needle.is_empty() || needle.len() > 128 || !literal(needle) {
+                    return None;
+                }
+                return awk_select(
+                    regular(path)?,
+                    needle,
+                    action.trim_start_matches([' ', '\t']),
+                    sep,
+                    out,
+                );
             }
+            let field = awk_field(program)?;
             let data = text(regular(path)?)?;
-            Some(awk(&data, sep.map(|s| s.as_bytes()[0]), field, out))
+            Some(awk(&data, sep, field, out))
         }
         ("sort", [path]) | ("sort", ["-r" | "-u", path]) => {
-            let data = text(regular(path)?)?;
+            let unique = args.len() == 2 && args[0] == "-u";
+            let f = regular(path)?;
+            if unique && f.metadata().ok()?.len() > MAX_TEXT {
+                return distinct(f, true, out);
+            }
+            let data = text(f)?;
             let count = memchr_iter(b'\n', &data).count();
             if count > 1_000_000 {
-                return None;
+                return if unique {
+                    distinct(&data[..], true, out)
+                } else {
+                    None
+                };
             }
-            if args.len() == 2 && args[0] == "-u" {
+            if unique {
                 let mut lines = Vec::with_capacity(count + 1);
-                for row in split(&data).map(body) {
-                    if lines.last() != Some(&row) {
-                        lines.push(row);
-                    }
-                }
+                lines.extend(runs(&data).map(|(row, _)| body(row)));
                 lines.sort_unstable();
                 lines.dedup();
                 return Some(write_lines(lines.into_iter(), out));
@@ -155,16 +176,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             // Sample first so high-cardinality inputs can keep the smaller line index.
             let sample: Vec<_> = split(&data).map(body).take(129).collect();
             if sample.windows(2).filter(|p| p[0] == p[1]).count() >= 32 {
-                let mut runs = Vec::with_capacity(count / 2 + 1);
-                for row in split(&data).map(body) {
-                    if let Some((last, n)) = runs.last_mut()
-                        && *last == row
-                    {
-                        *n += 1;
-                    } else {
-                        runs.push((row, 1));
-                    }
-                }
+                let mut runs: Vec<_> = runs(&data).map(|(row, n)| (body(row), n)).collect();
                 runs.sort_unstable_by_key(|r| r.0);
                 if args.len() == 2 {
                     runs.reverse();
@@ -203,12 +215,11 @@ fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) 
 // These BSD tools have different NUL conventions. Decide before emitting a byte.
 const MAX_TEXT: u64 = 32 * 1024 * 1024;
 
-// Counts produce no output until EOF. Validate each record instead of imposing
-// the whole-file memory limit on streams. Reject binary input before copying it.
+// Validate each record in streams that defer output until EOF.
 fn checked_blocks(
     input: impl Read,
     check: bool,
-    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+    mut visit: impl FnMut(&[u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let mut carry = 0;
     scan_blocks(input, |buf| {
@@ -221,8 +232,7 @@ fn checked_blocks(
             }
             carry = memrchr(b'\n', buf).map_or(carry + buf.len(), |i| buf.len() - i - 1);
         }
-        visit(buf)?;
-        Ok(true)
+        visit(buf)
     })
 }
 
@@ -294,7 +304,7 @@ fn record_count(tool: &str, f: impl Read, rows: Rows, out: &mut impl Write) -> O
             empty += blank;
         }
         partial = !buf.ends_with(b"\n");
-        Ok(())
+        Ok(true)
     }) {
         Ok(true) => (),
         Ok(false) => return None,
@@ -343,14 +353,14 @@ pub fn split(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 // Hand over complete records in blocks. Only a record straddling reads is copied.
-fn chunks(input: impl Read, emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-    scan_chunks(input, false, emit).map(|_| ())
+fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    scan_chunks(input, false, |buf| emit(buf).map(|_| true)).map(|_| ())
 }
 
 fn scan_chunks(
     input: impl Read,
     check: bool,
-    mut emit: impl FnMut(&[u8]) -> io::Result<()>,
+    mut emit: impl FnMut(&[u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let mut pending = Vec::new();
     let valid = checked_blocks(input, check, |buf| {
@@ -359,21 +369,25 @@ fn scan_chunks(
             let n = memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
             pending.extend_from_slice(&rest[..n]);
             if !pending.ends_with(b"\n") {
-                return Ok(());
+                return Ok(true);
             }
-            emit(&pending)?;
+            if !emit(&pending)? {
+                return Ok(false);
+            }
             pending.clear();
             rest = &rest[n..];
         }
         if let Some(end) = memrchr(b'\n', rest) {
-            emit(&rest[..=end])?;
+            if !emit(&rest[..=end])? {
+                return Ok(false);
+            }
             rest = &rest[end + 1..];
         }
         pending.extend_from_slice(rest);
-        Ok(())
+        Ok(true)
     })?;
     if valid && !pending.is_empty() {
-        emit(&pending)?;
+        return emit(&pending);
     }
     Ok(valid)
 }
@@ -697,6 +711,44 @@ fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Re
     Ok(0)
 }
 
+fn awk_field(program: &str) -> Option<usize> {
+    let field = number(program.strip_prefix("{print $")?.strip_suffix('}')?)?;
+    (field <= 99 && !program.starts_with("{print $0")).then_some(field)
+}
+
+fn awk_select(
+    f: File,
+    needle: &str,
+    action: &str,
+    sep: Option<u8>,
+    out: &mut impl Write,
+) -> Outcome {
+    let (mode, field) = match action {
+        "" | "{print}" | "{print $0}" => (Mode::Print, None),
+        "{n++} END {print n+0}" => (Mode::Count, None),
+        _ => (Mode::Print, Some(awk_field(action)?)),
+    };
+    let finder = Finder::new(needle);
+    let mut search = Search::default();
+    // Hold only matching records. A late NUL or dense result can still delegate.
+    let mut selected = Vec::new();
+    match scan_chunks(f, true, |buf| {
+        if matches!(mode, Mode::Print) && buf.len() + selected.len() > MAX_TEXT as usize {
+            return Ok(false);
+        }
+        search.scan(buf, &finder, mode, &mut selected)?;
+        Ok(search.matches <= i32::MAX as u64)
+    }) {
+        Ok(false) => None,
+        Err(e) => Some(Err(e)),
+        Ok(true) => Some(match (mode, field) {
+            (Mode::Count, _) => writeln!(out, "{}", search.matches).map(|_| 0),
+            (_, Some(field)) => awk(&selected, sep, field, out),
+            _ => out.write_all(&selected).map(|_| 0),
+        }),
+    }
+}
+
 fn awk(data: &[u8], sep: Option<u8>, field: usize, out: &mut impl Write) -> io::Result<u8> {
     for row in split(data) {
         let mut line = body(row);
@@ -739,15 +791,69 @@ pub fn write_number(out: &mut impl Write, mut n: u64, width: usize, suffix: u8) 
     }
 }
 
-fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
-    let mut rows = split(data).peekable();
-    while let Some(row) = rows.next() {
-        let mut n = 1;
-        while rows.next_if(|next| body(next) == body(row)).is_some() {
-            n += 1;
+fn runs(mut data: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
         }
+        let width = memchr(b'\n', data).map_or(data.len(), |i| i + 1);
+        let row = &data[..width];
+        // Compare whole groups of already verified records, then narrow the boundary.
+        let mut end = width;
+        while data[end..].starts_with(&data[..end]) {
+            end *= 2;
+        }
+        let mut span = end;
+        while span > width {
+            span /= 2;
+            if data[end..].starts_with(&data[..span]) {
+                end += span;
+            }
+        }
+        data = &data[end..];
+        let mut count = end / width;
+        if !data.is_empty() && data == body(row) {
+            count += 1;
+            data = &[];
+        }
+        Some((row, count))
+    })
+}
+
+fn distinct(input: impl Read, sorted: bool, out: &mut impl Write) -> Outcome {
+    // Retain one copy per key. The insertion index restores awk's input order.
+    let mut seen = std::collections::HashMap::<Box<[u8]>, usize>::new();
+    let mut bytes = 0;
+    match scan_chunks(input, true, |buf| {
+        for (row, _) in runs(buf) {
+            let key = body(row);
+            if !seen.contains_key(key) {
+                bytes += key.len();
+                if seen.len() == 262_144 || bytes > 16 << 20 {
+                    return Ok(false);
+                }
+                seen.insert(key.into(), seen.len());
+            }
+        }
+        Ok(true)
+    }) {
+        Ok(false) => return None,
+        Err(e) => return Some(Err(e)),
+        Ok(true) => (),
+    }
+    let mut rows: Vec<_> = seen.into_iter().collect();
+    if sorted {
+        rows.sort_unstable();
+    } else {
+        rows.sort_unstable_by_key(|r| r.1);
+    }
+    Some(write_lines(rows.iter().map(|(row, _)| row.as_ref()), out))
+}
+
+fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
+    for (row, n) in runs(data) {
         if count {
-            write_number(out, n, 4, b' ')?;
+            write_number(out, n as u64, 4, b' ')?;
         }
         out.write_all(row)?;
     }

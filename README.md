@@ -13,7 +13,7 @@
 
 <!-- headline -->
 
-On an M4 MacBook Air, JUtils ran **38.9 nine-command workflows per second** at one job and **90.5** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.19× at one job** and **1.72× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).
+On an M4 MacBook Air, JUtils ran **39.3 nine-command workflows per second** at one job and **92.0** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.19× at one job** and **1.77× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).
 
 <!-- end headline -->
 
@@ -89,16 +89,23 @@ The Rust paths below expect a single regular file or directory, non-terminal std
 | `ls -1 DIR` | Visible names in byte order. `-1A` and `-A1` include dotfiles. No color environment overrides. |
 | `find DIR -maxdepth 1 -type f [-print]` | Direct regular children, including dotfiles, without following symlinks |
 | `wc -l FILE` | Also `-c`, `-lc`, `-cl` and `wc -l < FILE`. In the C or POSIX locale, `wc FILE` and `wc -w FILE` also count words. |
-| `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bounded text, at most 1,000,000 LF bytes, bytewise order |
+| `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bytewise order on bounded text up to 1,000,000 LF bytes. `-u` also handles larger sets with repeated lines under the limits below. |
 | `uniq [-c] FILE` | Adjacent equal lines in bounded text |
 | `tr : , < FILE` | Single literal byte to byte, or the exact ASCII pairs `a-z A-Z` and `A-Z a-z`, with regular stdin. |
 | `tr -d '\r' < FILE` | Delete one literal byte or `\r`, `\n`, `\t` or `\000` from regular stdin. Ranges and character classes use native tr. |
 | `awk 'END {print NR}' FILE` | Stream record counts. Also `END{print NR}` and `END { print NR }`. Empty input prints zero. |
+| `awk '/error/' FILE` | Match a plain ASCII literal of 1–128 letters, digits, spaces, underscores or hyphens. Print records by default, with `{print}` or with `{print $0}`. Also supports a single field such as `/error/ {print $2}` and the field separators below. |
+| `awk '/error/ {n++} END {print n+0}' FILE` | Count matching records once each. With no matches, print zero and exit successfully. |
+| `awk '!seen[$0]++' FILE` | Emit each distinct record once in first-seen order. |
 | `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 on bounded text. Default whitespace or a single explicit `-F` separator from colon, comma, semicolon, vertical bar, slash or equals. Both `-F:` and `-F :` work. |
 
 **Bounded text** means at most 32 MiB with no NUL bytes. These commands can buffer the whole input per process to decide whether to delegate before emitting output. Sort also allocates a line index. Directory listings accept up to 65,536 selected names. Non-UTF-8 arguments and special inputs generally use native tools.
 
 **Streaming counts** in `grep`, `sed` and `awk` accept files larger than 32 MiB. They wait for EOF before printing. Standalone commands delegate on a NUL byte or a record over 32 MiB including its newline. The limit of 2,147,483,647 applies to matches for literal searches and input records for the other counters. Explicit `grep -aF` variants treat binary data as text and skip these limits.
+
+**Filtered awk output** uses the same record checks and delays writes until EOF. The buffer for matching records and the next block has a 32 MiB limit. This keeps native fallback possible even if binary data appears late in a file.
+
+**Deduplication** with `awk '!seen[$0]++'` or large `sort -u` streams complete records, retaining at most 262,144 distinct lines and 16 MiB of key bytes. Each record must fit within 32 MiB and contain no NUL. Larger sets delegate when invoked separately.
 
 ### Batch short reads
 
@@ -149,7 +156,7 @@ Use `apple-git` only when `xcrun --find git` returns `/Applications/Xcode.app/Co
 
 Streaming normally uses 128 KiB blocks. Line excerpts through line 128 and the last 128 lines or fewer use 8 KiB windows. [memchr](https://docs.rs/memchr/) selects supported SIMD implementations for byte and substring searches, including runtime AVX2 detection on Intel, baseline NEON on Apple Silicon and portable fallbacks. Search and cut retain a split record across reads, so memory can grow with the longest line.
 
-Literal substitution scans for non-overlapping matches across the file and copies the gaps directly to the output buffer. Delimited `awk` and `cut` share a byte scanner but handle missing fields differently. Unique sorting skips adjacent repeats before sorting and removes the remaining duplicates afterwards.
+Literal substitution scans for non-overlapping matches across the file and copies the gaps directly to the output buffer. Delimited `awk` and `cut` share a byte scanner but handle missing fields differently. For adjacent duplicates, `uniq` and `sort` compare progressively larger groups of identical records, then narrow down where each run ends. The streaming deduplicator keeps one copy of each distinct key. `awk` uses the original insertion order and `sort -u` uses byte order.
 
 For deep ranges, `head`, `tail` and `sed` count newlines in whole blocks and locate individual line breaks at the boundaries. When neighboring lines frequently match in a sample, `sort` sorts repeated runs together and emits every original copy.
 
@@ -167,9 +174,9 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 **M4 MacBook Air** · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · December 25, 2026
 
-The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The chart measures record counting on 1.75 MiB and 112 MiB of generated source with `awk 'END {print NR}'`. Each multiplier divides JUtils throughput by the throughput of the named competitor at the same job count.
+The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The bars measure `awk 'END {print NR}'` on 1.75 MiB of generated source. The panel below them measures `awk '/needle/'` on a 112 MiB file. Each multiplier divides JUtils throughput by the throughput of the named competitor at the same job count.
 
-![JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk. At 1 job, 3.82× GNU awk and 20.32× macOS awk. At 8 jobs, 3.79× GNU awk and 18.84× macOS awk. At 16 jobs, 3.55× GNU awk and 18.65× macOS awk. At 30 jobs, 3.82× GNU awk and 19.86× macOS awk. On 112 MiB at one job, 90.8 files per second, 8.22× GNU awk and 160.98× macOS awk.](bench/counts.svg)
+![JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk. At 1 job, 3.83× GNU awk and 19.91× macOS awk. At 8 jobs, 3.76× GNU awk and 17.55× macOS awk. At 16 jobs, 3.63× GNU awk and 19.09× macOS awk. At 30 jobs, 3.46× GNU awk and 18.97× macOS awk. Filtering 112 MiB at one job, 81.9 files per second, 12.87× GNU awk and 180.84× macOS awk.](bench/counts.svg)
 
 <!-- results -->
 
@@ -179,10 +186,10 @@ Completed workflows per second. One file batch runs grep, head, sed, cut, tail, 
 
 | Jobs | BSD files | JUtils batch | BSD + Apple Git | BSD + Xcode Git | JUtils + Git | vs stock macOS | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 20.0 | 456.2 | 12.2 | 13.8 | 38.9 | 3.19× | 26.6 ms |
-| 8 | 99.1 | 1,802.3 | 44.0 | 49.7 | 79.8 | 1.81× | 108.0 ms |
-| 16 | 107.6 | 2,339.5 | 51.8 | 60.5 | 85.0 | 1.64× | 257.6 ms |
-| 30 | 111.0 | 2,295.5 | 52.7 | 59.5 | 90.5 | 1.72× | 478.3 ms |
+| 1 | 20.3 | 450.7 | 12.3 | 14.3 | 39.3 | 3.19× | 26.0 ms |
+| 8 | 100.9 | 2,024.6 | 43.6 | 49.2 | 78.5 | 1.80× | 107.0 ms |
+| 16 | 107.2 | 2,290.5 | 50.8 | 58.5 | 86.1 | 1.70× | 291.1 ms |
+| 30 | 110.9 | 2,209.2 | 52.1 | 56.8 | 92.0 | 1.77× | 470.3 ms |
 
 ### Utility throughput
 
@@ -190,19 +197,33 @@ Invocations per second at one job. The inputs are 1.75 MiB of generated source (
 
 | Command | JUtils | BSD | GNU | uutils | Search | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `grep -aF needle code` | 696.2 | 112.1 | 692.4 | — | 357.6 | 1.01× |
-| `cut -d : -f 2 code` | 510.7 | 41.7 | 354.8 | 222.5 | — | 1.44× |
-| `head -n 100 code` | 718.1 | 1,062.4 | 794.0 | 257.1 | — | 0.68× |
-| `tail -n 100 code` | 744.0 | 1,042.8 | 809.1 | 286.5 | — | 0.71× |
-| `cat code` | 699.7 | 990.8 | 771.7 | 277.3 | — | 0.71× |
-| `sed -n 30,100p code` | 721.5 | 282.7 | 313.4 | — | — | 2.30× |
-| `ls -1 tree` | 594.9 | 667.6 | 618.8 | 220.7 | — | 0.89× |
-| `find tree -maxdepth 1 -type f -print` | 663.9 | 780.0 | 648.7 | — | 262.4 | 0.85× |
-| `wc -l lines` | 524.1 | 112.3 | — | — | — | 4.67× |
-| `sort code` | 330.5 | 119.0 | 137.6 | 165.3 | — | 2.00× |
-| `uniq code` | 543.0 | 240.1 | 251.4 | 207.3 | — | 2.16× |
-| `tr : , < code` | 661.1 | 20.2 | 418.3 | 277.1 | — | 1.58× |
-| `awk '{print $1}' code` | 520.1 | 31.6 | 106.2 | — | — | 4.90× |
+| `grep -aF needle code` | 704.8 | 112.9 | 693.5 | — | 357.1 | 1.02× |
+| `cut -d : -f 2 code` | 578.6 | 43.3 | 398.0 | 238.7 | — | 1.45× |
+| `head -n 100 code` | 732.8 | 1,082.8 | 822.8 | 288.2 | — | 0.68× |
+| `tail -n 100 code` | 731.9 | 1,045.9 | 793.7 | 288.0 | — | 0.70× |
+| `cat code` | 702.2 | 1,006.9 | 788.0 | 266.8 | — | 0.70× |
+| `sed -n 30,100p code` | 713.2 | 278.2 | 315.1 | — | — | 2.26× |
+| `ls -1 tree` | 646.1 | 736.7 | 647.0 | 258.2 | — | 0.88× |
+| `find tree -maxdepth 1 -type f -print` | 652.2 | 774.4 | 644.2 | — | 261.1 | 0.84× |
+| `wc -l lines` | 508.8 | 112.2 | — | — | — | 4.54× |
+| `sort code` | 330.4 | 118.8 | 136.6 | 167.8 | — | 1.97× |
+| `uniq code` | 556.3 | 254.9 | 256.8 | 236.1 | — | 2.17× |
+| `tr : , < code` | 657.8 | 20.3 | 414.3 | 278.4 | — | 1.59× |
+| `awk '{print $1}' code` | 559.8 | 31.6 | 109.4 | — | — | 5.12× |
+
+### Filtering and deduplication
+
+Files per second at one job. In 112 MiB of source (`logs`), 16,640 of 2,097,152 records contain `needle`. The path lists contain 1,200,000 lines and 512 distinct file names. In `paths`, each name repeats 256 times in a row. In `cycling`, consecutive lines name different files. The runner drains the output and checks it against macOS before timing.
+
+| Command | JUtils | BSD | GNU | uutils | vs best |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `awk '/needle/' logs` | 81.9 | 0.453 | 6.363 | — | 12.87× |
+| `awk '/needle/ {print $2}' logs` | 81.5 | 0.445 | 6.294 | — | 12.95× |
+| `awk '/needle/ {n++} END {print n+0}' logs` | 83.5 | 0.432 | 6.393 | — | 13.07× |
+| `awk '!seen[$0]++' paths` | 280.5 | 2.301 | 10.7 | — | 26.22× |
+| `sort -u paths` | 166.3 | 7.753 | 25.7 | 35.2 | 4.72× |
+| `sort -u cycling` | 40.8 | 3.721 | 18.3 | 16.8 | 2.22× |
+| `uniq -c paths` | 215.3 | 15.0 | — | — | 14.31× |
 
 ### Record counts and case-insensitive search
 
@@ -210,19 +231,19 @@ Files per second at one job. The `code` fixture contains 1.75 MiB of generated s
 
 | Command | JUtils | BSD | GNU | rg | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `awk 'END {print NR}' code` | 679.8 | 33.5 | 177.8 | — | 3.82× |
-| `sed -n '$=' code` | 683.3 | 208.9 | 264.6 | — | 2.58× |
-| `grep -c '^' code` | 679.9 | 374.2 | 469.2 | 292.9 | 1.45× |
-| `awk 'END {print NR}' lines` | 463.2 | 2.033 | 6.423 | — | 72.12× |
-| `sed -n '$=' lines` | 484.6 | 0.966 | 4.024 | — | 120.42× |
-| `grep -c '^' lines` | 473.8 | 2.815 | 6.256 | 6.864 | 69.03× |
-| `grep -i NeEDLe code` | 618.6 | 32.1 | 482.3 | 315.8 | 1.28× |
-| `grep -ic NeEDLe large` | 213.5 | 2.286 | 102.1 | 133.1 | 1.60× |
-| `awk 'END {print NR}' logs` | 90.8 | 0.564 | 11.1 | — | 8.22× |
-| `sed -n '$=' logs` | 89.8 | 4.188 | 6.095 | — | 14.73× |
-| `grep -Fc needle logs` | 78.9 | 1.880 | 27.4 | 68.7 | 1.15× |
-| `grep -c '^$' lines` | 442.6 | 2.896 | 6.425 | 6.835 | 64.75× |
-| `sed -n '$=' dense-log` | 207.5 | 0.231 | 0.965 | — | 215.03× |
+| `awk 'END {print NR}' code` | 666.2 | 33.5 | 174.1 | — | 3.83× |
+| `sed -n '$=' code` | 668.3 | 208.1 | 261.8 | — | 2.55× |
+| `grep -c '^' code` | 670.6 | 351.6 | 461.7 | 277.7 | 1.45× |
+| `awk 'END {print NR}' lines` | 427.1 | 2.072 | 6.604 | — | 64.67× |
+| `sed -n '$=' lines` | 402.1 | 1.009 | 4.012 | — | 100.22× |
+| `grep -c '^' lines` | 440.8 | 2.898 | 6.239 | 6.888 | 63.99× |
+| `grep -i NeEDLe code` | 608.0 | 33.4 | 478.0 | 302.6 | 1.27× |
+| `grep -ic NeEDLe large` | 199.2 | 2.370 | 98.3 | 128.0 | 1.56× |
+| `awk 'END {print NR}' logs` | 84.4 | 0.561 | 11.4 | — | 7.42× |
+| `sed -n '$=' logs` | 85.5 | 4.216 | 6.201 | — | 13.78× |
+| `grep -Fc needle logs` | 82.4 | 1.966 | 27.8 | 70.8 | 1.16× |
+| `grep -c '^$' lines` | 453.2 | 2.930 | 6.350 | 6.909 | 65.60× |
+| `sed -n '$=' dense-log` | 196.8 | 0.234 | 0.964 | — | 204.14× |
 
 ### Git throughput
 
@@ -230,12 +251,12 @@ Reads per second at one job. `apple-git` calls Xcode Git directly. The `git` wra
 
 | Read | Apple Git | Xcode Git | `apple-git` | Homebrew Git | `git` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain` | 68.3 | 113.0 | 95.7 | 120.1 | 99.4 |
-| `diff -- code` | 58.7 | 96.0 | 83.2 | 105.4 | 85.0 |
-| `log -1 --format=%s` | 105.0 | 273.7 | 196.9 | 239.2 | 166.1 |
-| `show HEAD:code` | 100.2 | 224.5 | 169.4 | 202.8 | 150.7 |
-| `grep -F needle -- code` | 90.7 | 196.3 | 151.8 | 194.5 | 143.4 |
-| `cat-file -p HEAD:code` | 100.6 | 230.9 | 170.3 | 205.2 | 153.2 |
+| `status --porcelain` | 68.7 | 113.7 | 96.6 | 120.7 | 99.5 |
+| `diff -- code` | 61.5 | 86.5 | 83.7 | 102.0 | 89.9 |
+| `log -1 --format=%s` | 108.3 | 275.7 | 196.3 | 237.0 | 173.3 |
+| `show HEAD:code` | 99.8 | 211.4 | 160.9 | 190.2 | 147.2 |
+| `grep -F needle -- code` | 89.3 | 194.7 | 151.5 | 188.8 | 139.3 |
+| `cat-file -p HEAD:code` | 96.8 | 229.5 | 126.2 | 150.0 | 150.2 |
 
 ### Startup and short reads
 
@@ -243,14 +264,14 @@ The first four timings are median launch and empty-file copy times in millisecon
 
 | Jobs | JUtils fresh | JUtils repeat | BSD installed warm | JUtils installed warm | Head batches/s | Tail batches/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 130.558 | 6.849 | 0.866 | 1.264 | 491.1 | 472.0 |
-| 8 | 131.694 | 6.720 | 1.374 | 1.874 | 1,943.8 | 1,814.0 |
-| 16 | 136.863 | 7.535 | 2.563 | 3.199 | 1,972.2 | 1,921.6 |
-| 30 | 139.079 | 6.593 | 4.222 | 5.601 | 1,953.6 | 1,936.0 |
+| 1 | 130.818 | 6.865 | 0.872 | 1.281 | 490.7 | 464.1 |
+| 8 | 134.502 | 7.827 | 1.438 | 1.849 | 1,855.7 | 1,790.2 |
+| 16 | 137.438 | 5.709 | 2.529 | 3.235 | 1,949.3 | 1,913.2 |
+| 30 | 139.828 | 6.876 | 4.141 | 6.071 | 1,985.6 | 1,919.8 |
 
 <!-- end results -->
 
-[Tools and workflows](bench/m4-tools.csv) · [Counts and excerpts](bench/m4-counts.csv) · [Stress tests](bench/m4-dense.csv) · [Streaming counts](bench/m4-stream.csv) · [Startup](bench/m4-counts-startup.csv)
+[Tools and workflows](bench/m4-tools.csv) · [Counts and excerpts](bench/m4-counts.csv) · [Filters and paths](bench/m4-selectors.csv) · [Stress tests](bench/m4-dense.csv) · [Streaming counts](bench/m4-stream.csv) · [Startup](bench/m4-counts-startup.csv)
 
 ## How to reproduce
 
@@ -264,18 +285,19 @@ export JUTILS="$PWD/dist/jutils"
 "$bench" --counters --out target/m4-counts.csv \
   --only awk-code sed-code grep-code fold-code head-batch tail-batch
 "$bench" --counters --out target/m4-dense.csv \
-  --only awk-lines sed-lines grep-lines fold-large --jobs 1
+  --only awk-lines sed-lines grep-lines fold-large --jobs 1 --batches 1
 "$bench" --counters --jobs 1 --batches 1 --out target/m4-stream.csv \
   --only awk-logs sed-logs grep-logs blank-lines sed-dense-log
+"$bench" --selectors --jobs 1 --batches 1 --out target/m4-selectors.csv
 "$bench" --startup --out target/m4-counts-startup.csv
 ```
 
-For a benchmark refresh, replace the five report CSVs in `bench/` together, update the machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the headline, chart and tables in place. `cargo test --locked --example benchmark` checks them against the CSVs.
+For a benchmark refresh, replace the six report CSVs in `bench/` together, update the machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the headline, chart and tables in place. `cargo test --locked --example benchmark` checks them against the CSVs.
 
 <details>
 <summary>Inputs, timing and competitor versions</summary>
 
-The [Rust runner](bench/main.rs) uses seeded inputs and shuffles variant order. For the streaming CSV’s `previous` rows, add `--baseline "$CONTROL"` with `CONTROL` set to the path of the universal binary built from [1286093](https://github.com/JudeMurphy/JUtils/commit/128609306afdf5592648c1f736f1e94bdc3ebb66). Two separate regression checks use the same control. Neither supplies numbers to the tables.
+The [Rust runner](bench/main.rs) uses seeded inputs and shuffles variant order. For the selector CSV’s `previous` rows, add `--baseline "$CONTROL"` with `CONTROL` set to the path of the universal binary built from [5ad2168](https://github.com/JudeMurphy/JUtils/commit/5ad2168ada42eff4928c20abb142dcb9148193ae). Two separate regression checks use the same control. Neither supplies numbers to the tables.
 
 ```sh
 "$bench" --baseline "$CONTROL" --jobs 1 --out target/m4-controls.csv \
@@ -286,8 +308,8 @@ The [Rust runner](bench/main.rs) uses seeded inputs and shuffles variant order. 
 [Utility controls](bench/m4-controls.csv) · [Fixed-string search check](bench/m4-grep-check.csv)
 
 1. The [default suite](bench/plans.rs) creates a temporary Git repository with 512 files in `tree` and 16,384 pairs of generated records in `code`. Every 127th pair matches. It commits the fixture and adds one changed line. Git uses isolated configuration and disables optional locks for every variant.
-2. The runner checks output, diagnostics and exit codes before timing. For `find` it compares the same pathnames with duplicates, allowing different traversal orders. GNU and uutils `wc` use different count padding and are excluded.
-3. The [timing harness](bench/measure.rs) starts jobs together without a shell and uses the C locale. Each variant normally runs in three batches with at least two rounds per job and ten operations per batch. The five streaming cases use one batch of ten launches each. The counter suite drains stdout through a pipe. Other tests use `/dev/null`, which can allow shortcuts.
+2. The runner checks output, diagnostics and exit codes before timing. For `find` it compares the same pathnames with duplicates, allowing different traversal orders. GNU and uutils versions of `wc` and `uniq -c` use different count padding and are excluded.
+3. The [timing harness](bench/measure.rs) starts jobs together without a shell and uses the C locale. Each variant normally runs in three batches with at least two rounds per job and ten operations per batch. The dense, streaming and selector CSVs use one batch of ten launches each. The counter and selector suites drain stdout through a pipe. Other tests use `/dev/null`, which can allow shortcuts.
 4. Rates divide completed operations by total elapsed batch time. Ratios use the CSV rates before display rounding. p95 uses nearest rank. The CSVs include elapsed time, mean child CPU time and maximum single-child RSS. Small differences can reflect noise.
 5. The [startup test](bench/main.rs) runs 20 pairs per concurrency, first on a fresh copy written with `F_NOCACHE` and then on the same path. This approximates a cold executable. System caches remain in place.
 
@@ -309,7 +331,7 @@ JUTILS=dist/jutils FUZZ=125 SEED=4903 cargo test --locked --test differential
 JUTILS=dist/jutils-aarch64 FUZZ=10 SEED=1987 cargo test --locked --test differential
 ```
 
-Rust tests compare word and line counts for every pair of byte values across eight block sizes. They check adjacent newline counts against a scalar loop at every vector alignment, including short reads and dense inputs. They compare folded searches with a scalar reference at every supported literal length and across 65 alignments. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.rs) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads, case folding, inverted matches, incomplete final columns, octal tail counts, byte ranges, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
+Rust tests compare word and line counts for every pair of byte values across eight block sizes. They check adjacent newline counts against a scalar loop at every vector alignment, including short reads and dense inputs. They compare folded searches with a scalar reference at every supported literal length and across 65 alignments. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.rs) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, unterminated duplicates, record filters, the 32 MiB limit, word boundaries across reads, case folding, inverted matches, incomplete final columns, octal tail counts, byte ranges, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
 
 ### Check all three tools together
 
@@ -320,7 +342,7 @@ JUTILS=dist/jutils JTERM_APP=../JTerm/.build/JTerm.app JBASH=../JBash/target/uni
   cargo test --locked --test mac_suite -- --ignored
 ```
 
-The [test](tests/mac_suite.rs) opens a temporary copy of JTerm with isolated startup files. It runs JBash on a real PTY, checks a `case` filter, quoted string appends and a `[[ ]]` comparison, then verifies the exact bytes of a six-command JUtils batch including a nonempty-line count. It leaves the original app and shell configuration in place.
+The [test](tests/mac_suite.rs) opens a temporary copy of JTerm with isolated startup files. It runs JBash on a real PTY, checks a `case` filter, string appends, length and substring expansion, then verifies the exact bytes of a seven-command JUtils batch including first-seen deduplication. It leaves the original app and shell configuration in place.
 
 ---
 
