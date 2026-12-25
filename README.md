@@ -4,13 +4,14 @@
 
 <p align="center">
   <a href="#build-and-use">Get started</a> ·
+  <a href="#inspect-a-checkout">Inspect a checkout</a> ·
   <a href="#git-and-agents">Agent skill</a> ·
   <a href="#compatibility">Commands</a> ·
   <a href="#measurements">Benchmarks</a> ·
   <a href="#verification">Verify</a>
 </p>
 
-**JUtils brings 21 command-line tools to one Rust binary for Intel and Apple Silicon Macs.** Walk a source tree, inspect paths and print numbered excerpts without starting a process for each step. The [agent guide](docs/agent-commands.md) shows when to use JUtils, JBash, JTerm or the original command.
+**JUtils packs 21 command-line tools into one Rust binary for Intel and Apple Silicon Macs.** Use `batch` to run several file checks in one process, or `pipe` to extract a numbered excerpt without formatting every line in the file. The [agent guide](docs/agent-commands.md) covers Codex and Claude Code.
 
 | M4 MacBook Air | JUtils | Relative throughput |
 | --- | ---: | --- |
@@ -30,24 +31,33 @@ Install rustup and Xcode or the Command Line Tools on macOS. The checkout pins [
 git clone https://github.com/JudeMurphy/JUtils.git
 cd JUtils
 cargo build --locked --release
-J=./target/release/jutils
-
-# Count matching lines without launching cat, grep and wc separately.
-LC_ALL=C "$J" pipe cat src/main.rs :: grep -aF 'fn ' :: wc -l
-
-# Keep original line numbers while printing just the section you need.
-LC_ALL=C "$J" pipe nl -ba src/main.rs :: sed -n 40,60p
-
-# Inspect the working directory, path and file size in one process.
-LC_ALL=C "$J" batch pwd -P ::: realpath src/main.rs ::: stat -f '%N %z' src/main.rs \
-  ::: dirname src/main.rs ::: basename -s .rs src/main.rs > target/paths.txt
-
-# Collect the first and last five lines, then the line count, in one process.
-LC_ALL=C "$J" batch head -n 5 src/main.rs ::: tail -n 5 src/main.rs \
-  ::: wc -l src/main.rs > target/summary.txt
+./target/release/jutils --help
 ```
 
-Use **`::`** for data flowing through a pipeline and **`:::`** between independent commands. For standalone commands and batches, redirect output or capture it in your agent to use the Rust fast paths. Keep your usual locale for language-sensitive matching.
+### Inspect a checkout
+
+Run these examples from the JUtils checkout. The physical walk includes hidden and ignored files and skips symlink targets. For an ignore-aware list, use `rg --files -g '*.rs' src` instead.
+
+```sh
+J=./target/release/jutils
+
+# Save all Rust source paths, including names with spaces or newlines.
+LC_ALL=C "$J" find src -name '*.rs' -type f -print0 > target/rust-files.nul
+
+# Print 21 lines with their original numbers.
+LC_ALL=C "$J" pipe cat -n src/main.rs :: sed -n 40,60p
+
+# Count lines containing the literal text "fn ".
+LC_ALL=C "$J" pipe grep -aF 'fn ' src/main.rs :: wc -l
+
+# Collect the working directory, file size, first five lines and line count.
+LC_ALL=C "$J" batch pwd -P ::: stat -f '%N %z' src/main.rs \
+  ::: head -n 5 src/main.rs ::: wc -l src/main.rs > target/summary.txt
+```
+
+Use **`::`** between [pipeline stages](#pipeline-grammar) and **`:::`** between [batch commands](#batch-short-reads). A batch joins stdout in order and stops at the first nonzero status. A search with no matches can therefore skip later checks. Use separate calls when every check must run.
+
+Redirect or capture stdout for standalone Rust commands and batches. Keep your usual locale for language-sensitive matching.
 
 <details>
 <summary><strong>Install locally or build a universal binary</strong></summary>
@@ -229,7 +239,9 @@ The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The b
 
 ### Agent workflows
 
-Completed workflows per second. One file batch runs grep, head, sed, cut, tail, find and a cat/grep/wc pipeline. The nine-command workflow adds Git status and diff. JUtils calls `apple-git` for those reads. The ratio compares the full JUtils workflow with BSD and Apple Git. The p95 column shows JUtils latency for all nine commands.
+At 30 jobs, JUtils completed **20.66× as many file batches per second** as separate macOS tools. Adding Git status and diff brought the [full workflow](bench/m4-tools.csv) to **3.64× stock macOS throughput**.
+
+Each file batch runs grep, head, sed, cut, tail, find and a cat/grep/wc pipeline. The first two rate columns cover these seven operations. The remaining rates include the two Git reads, which JUtils runs through `apple-git`. Rates are completed workflows per second. The last column shows p95 latency for all nine operations.
 
 | Jobs | BSD files | JUtils batch | BSD + Apple Git | BSD + Xcode Git | JUtils + Git | vs stock macOS | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -253,7 +265,9 @@ Each run calls `pwd -P`, `realpath`, `readlink`, `stat`, `dirname` and `basename
 
 One job, in operations per second. The first six rows are the individual checks in the batch above. `code.link` points to `code` (1.75 MiB). GNU and uutils use `stat -c %s` for the same byte count. For single path checks, macOS frequently wins on launch time.
 
-The small tree has 512 files. The larger tree spans 16 workspaces and 128 crates with 16,384 files, including 4,096 Rust files and 128 manifests. **Search** uses single-threaded fd with hidden entries, no ignore rules and case-sensitive filename filters. It uses ripgrep for the numbered literal search on `logs` (112 MiB), with configuration, color, headings and filename prefixes disabled. That row compares one explicit JUtils batch stage with ripgrep and BSD and GNU grep. The last two rows compare fused excerpts with two-process pipelines using the same flags and full input. All results are checked before timing.
+On the [16,384-file tree](bench/m4-discovery.csv), JUtils found all 4,096 Rust files at **2.44× macOS find**, **1.87× single-threaded fd** and **1.30× GNU find** throughput. macOS find won on the 512-file tree.
+
+The larger tree spans 16 workspaces and 128 crates with 128 manifests. **Search** uses single-threaded fd with hidden entries, no ignore rules and case-sensitive filename filters. It uses ripgrep for the numbered literal search on `logs` (112 MiB), with configuration, color, headings and filename prefixes disabled. That row compares one explicit JUtils batch stage with ripgrep and BSD and GNU grep. The last two rows compare fused excerpts with two-process pipelines using the same flags and full input. All results are checked before timing.
 
 | Command | JUtils | BSD | GNU | uutils | Search | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
