@@ -4,14 +4,15 @@
 
 <p align="center">
   <a href="#build-and-use">Get started</a> ·
-  <a href="#inspect-a-checkout">Inspect a checkout</a> ·
+  <a href="#inspect-a-checkout">Inspect files</a> ·
+  <a href="#deduplicate-a-path-list">Deduplicate paths</a> ·
   <a href="#git-and-agents">Agent skill</a> ·
   <a href="#compatibility">Commands</a> ·
   <a href="#measurements">Benchmarks</a> ·
   <a href="#verification">Verify</a>
 </p>
 
-**JUtils packs 21 command-line tools into one Rust binary for Intel and Apple Silicon Macs.** Use `batch` to run several file checks in one process, or `pipe` to extract a numbered excerpt without formatting every line in the file. The [agent guide](docs/agent-commands.md) covers Codex and Claude Code.
+**JUtils packs 21 command-line tools into one Rust binary for Intel and Apple Silicon Macs.** Check a file’s size, preview its contents and count its lines in one process with [`batch`](#inspect-a-checkout). Extract a numbered excerpt from a large log with [`pipe`](#pipeline-grammar). The [command guide](docs/agent-commands.md) shows when to use each with Codex and Claude Code.
 
 | M4 MacBook Air | JUtils | Relative throughput |
 | --- | ---: | --- |
@@ -22,7 +23,9 @@
 | [Seven file reads, 30 jobs](#agent-workflows) | **2,342.4 runs/s** | 20.94× macOS utilities |
 | [Inspect files and Git, 30 jobs](#agent-workflows) | **246.4 runs/s** | 3.61× macOS tools and Apple Git |
 
-The first three rows each use one job. The last three show combined throughput across 30 jobs. Both deduplication tests run `sort -u` on the same paths in different orders. The Git row uses an existing checkout. In the [freshly created checkout](#agent-workflows), the same workflow reached **1.82×** stock macOS throughput. For short standalone reads, [macOS head, tail and cat were faster](#utility-throughput).
+The first three rows use one job. The last three show total throughput across 30 jobs. Both `sort -u` tests use the same paths in different orders.
+
+Adding `git status` and `git diff` to the seven file reads reduced the speedup from **20.94×** to **3.61×** in an existing checkout and [**1.82× in a fresh checkout**](#agent-workflows). For a single short read, [macOS head, tail and cat were faster](#utility-throughput).
 
 ## Build and use
 
@@ -36,31 +39,6 @@ cd JUtils
 cargo build --locked --release
 ./target/release/jutils --help
 ```
-
-### Inspect a checkout
-
-Run these examples from the JUtils checkout. The physical walk includes hidden and ignored files and skips symlink targets. For an ignore-aware list, use `rg --files -g '*.rs' src` instead.
-
-```sh
-J=./target/release/jutils
-
-# Save all Rust source paths, including names with spaces or newlines.
-LC_ALL=C "$J" find src -name '*.rs' -type f -print0 > target/rust-files.nul
-
-# Print 21 lines with their original numbers.
-LC_ALL=C "$J" pipe cat -n src/main.rs :: sed -n 40,60p
-
-# Count lines containing the literal text "fn ".
-LC_ALL=C "$J" pipe grep -aF 'fn ' src/main.rs :: wc -l
-
-# Collect the working directory, file size, first five lines and line count.
-LC_ALL=C "$J" batch pwd -P ::: stat -f '%N %z' src/main.rs \
-  ::: head -n 5 src/main.rs ::: wc -l src/main.rs > target/summary.txt
-```
-
-Use **`::`** between [pipeline stages](#pipeline-grammar) and **`:::`** between [batch commands](#batch-short-reads). A batch joins stdout in order and stops at the first nonzero status. A search with no matches can therefore skip later checks. Use separate calls when every check must run.
-
-Redirect or capture stdout for standalone Rust commands and batches. Keep your usual locale for language-sensitive matching.
 
 <details>
 <summary><strong>Install locally or build a universal binary</strong></summary>
@@ -91,6 +69,48 @@ Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26
 The [release script](scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. Two build directories on the same toolchain produced identical [hashes](bench/m4-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
 
 </details>
+
+### Inspect a checkout
+
+Run these examples from the JUtils checkout. The physical walk includes hidden and ignored files and skips symlink targets. For an ignore-aware list, use `rg --files -g '*.rs' src` instead.
+
+```sh
+J=./target/release/jutils
+
+# Save all Rust source paths, including names with spaces or newlines.
+LC_ALL=C "$J" find src -name '*.rs' -type f -print0 > target/rust-files.nul
+
+# Print 21 lines with their original numbers.
+LC_ALL=C "$J" pipe cat -n src/main.rs :: sed -n 40,60p
+
+# Count lines containing the literal text "fn ".
+LC_ALL=C "$J" pipe grep -aF 'fn ' src/main.rs :: wc -l
+
+# Collect the working directory, file size, first five lines and line count.
+LC_ALL=C "$J" batch pwd -P ::: stat -f '%N %z' src/main.rs \
+  ::: head -n 5 src/main.rs ::: wc -l src/main.rs > target/summary.txt
+```
+
+Use **`::`** between [pipeline stages](#pipeline-grammar) and **`:::`** between [batch commands](#batch-short-reads). A batch joins stdout in order and stops at the first nonzero status. A search with no matches can therefore skip later checks. Use separate calls when every check must run.
+
+Redirect or capture stdout for standalone Rust commands and batches. Keep your usual locale for language-sensitive matching.
+
+### Deduplicate a path list
+
+Suppose a build reports `src/main.rs`, `src/lib.rs` and `src/main.rs` again. Keep the log order when investigating failures. Sort the names when comparing inventories across builds.
+
+```sh
+J=./target/release/jutils
+printf '%s\n' src/main.rs src/lib.rs src/main.rs > target/paths.txt
+
+# First appearance, main.rs then lib.rs
+LC_ALL=C "$J" awk '!seen[$0]++' target/paths.txt > target/first-seen.txt
+
+# Byte order, lib.rs then main.rs
+LC_ALL=C "$J" sort -u target/paths.txt > target/sorted.txt
+```
+
+Both commands handle nonadjacent duplicates. Use them for **one path per line**. If a filename can contain a newline, keep the NUL separators from `find -print0` and use a NUL-aware consumer.
 
 ## Compatibility
 
@@ -326,7 +346,7 @@ Files per second at one job. The filter scans 112 MiB of source (`logs`), with 1
 
 Each list has 1.2 million paths and 512 distinct names. The [fixture generator](bench/plans.rs) groups consecutive copies in runs of 256 in `paths`. In `cycling`, it repeats the same 512 names in a fixed order. In `shuffled`, it redistributes the exact same entries with a seeded shuffle. Compare the cycling and shuffled rows for each tool to see how input order affects throughput.
 
-For one path per line, use `awk '!seen[$0]++'` to keep first-seen order or `sort -u` for byte order in the C locale. The awk command streams the list. On these inputs `sort -u` reads the whole file into memory. The final column shows JUtils peak resident memory across [ten runs](bench/m4-selectors.csv). For filenames containing newlines, keep NUL-delimited lists with tools that support NUL separators.
+The [first-seen example](#deduplicate-a-path-list) streams the list with awk. On these inputs `sort -u` reads the whole file into memory. The final column shows JUtils peak resident memory across [ten runs](bench/m4-selectors.csv).
 
 | Command | JUtils | BSD | GNU | uutils | vs best | Peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
