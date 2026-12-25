@@ -108,7 +108,12 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let c = matches!(env::var("LC_ALL").as_deref(), Ok("C" | "POSIX"));
+    let c = match env::var_os("LC_ALL").filter(|v| !v.is_empty()) {
+        Some(locale) => locale == "C" || locale == "POSIX",
+        None => ["LC_CTYPE", "LC_COLLATE", "LC_NUMERIC", "LANG"]
+            .iter()
+            .all(|key| env::var_os(key).is_none_or(|v| v.is_empty() || v == "C" || v == "POSIX")),
+    };
     let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
     let standard = env::var_os("COMMAND_MODE").is_none();
     // Keep file mutations out of read-only batches, including all fallback routes.

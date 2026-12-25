@@ -75,7 +75,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
     match (tool, args) {
         ("diff", args) if c => crate::diff::run(args, out),
         #[cfg(target_os = "macos")]
-        ("ps", args) if c => crate::ps::run(args, out),
+        ("ps", args) => crate::ps::run(args, out),
         ("ls", args)
             if c && [
                 "CLICOLOR",
@@ -103,9 +103,9 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             "find",
             [path, "-maxdepth", "1", "-type", "f", "-print"]
             | [path, "-maxdepth", "1", "-type", "f"],
-        ) if c => directory(path, None, out),
+        ) => directory(path, None, out),
         #[cfg(target_os = "macos")]
-        ("find", [path, rest @ ..]) if c => {
+        ("find", [path, rest @ ..]) => {
             let (rest, max_depth) = match rest {
                 ["-maxdepth", n, args @ ..] if !n.starts_with('0') => (args, number(n)?),
                 _ => (rest, usize::MAX),
@@ -245,7 +245,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             out,
         )),
         ("sed", ["-n", range, path])
-            if c && range.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+            if range.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
         {
             let (start, end) = sed_range(range)?;
             let mut f = regular(path)?;
@@ -254,7 +254,13 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 blocks(f, |_| Ok(())).map(|_| 0)
             }))
         }
-        _ if c => records::run(tool, args, out, None),
+        (
+            "grep" | "pwd" | "basename" | "dirname" | "readlink" | "realpath" | "stat" | "rg"
+            | "nl",
+            _,
+        ) => records::run(tool, args, out, None, c),
+        ("cut", [flag, ..]) if flag.starts_with("-b") => records::run(tool, args, out, None, c),
+        _ if c => records::run(tool, args, out, None, c),
         _ => None,
     }
 }

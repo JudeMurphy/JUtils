@@ -171,16 +171,16 @@ Run these examples from the JUtils checkout. The physical walk includes hidden a
 J=./target/release/jutils
 
 # Save all Rust source paths, including names with spaces or newlines.
-LC_ALL=C "$J" find src -name '*.rs' -type f -print0 > target/rust-files.nul
+"$J" find src -name '*.rs' -type f -print0 > target/rust-files.nul
 
 # Print 21 lines with their original numbers.
-LC_ALL=C "$J" pipe cat -n src/main.rs :: sed -n 40,60p
+"$J" pipe cat -n src/main.rs :: sed -n 40,60p
 
 # Count lines containing the literal text "fn ".
-LC_ALL=C "$J" pipe grep -aF 'fn ' src/main.rs :: wc -l
+"$J" pipe grep -aF 'fn ' src/main.rs :: wc -l
 
 # Collect the working directory, file size, first five lines and line count.
-LC_ALL=C "$J" batch pwd -P ::: stat -f '%N %z' src/main.rs \
+"$J" batch pwd -P ::: stat -f '%N %z' src/main.rs \
   ::: head -n 5 src/main.rs ::: wc -l src/main.rs > target/summary.txt
 ```
 
@@ -229,7 +229,9 @@ Both commands handle nonadjacent duplicates. Use them for **one path per line**.
 
 **Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes most nonliteral regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The prefix also works for `diff`, `cp`, `mkdir` and `rm`. Neither `ps` nor `rg` has a GNU mode. `jutils rg` uses ripgrep on PATH for fallback. A missing executable returns 127.
 
-The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. Text, path and directory operations require `LC_ALL=C` or `LC_ALL=POSIX`. Byte copies, `cat -n`, `head`, `tail` and `wc` counts that omit words also work without that override.
+The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. JUtils selects compatible operations automatically. Paths, supported find and process queries, numbered excerpts, byte cuts, line ranges, copies, byte and line counts, and bounded case-sensitive ASCII searches work in UTF-8 locales. Other optimized operations require C or POSIX semantics. Use `LC_ALL=C` only when byte semantics are appropriate. Standalone commands retain native fallback and batches stop on unsupported stages.
+
+When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
 
 | Command form | What runs in Rust |
 | --- | --- |
@@ -301,18 +303,18 @@ Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` gr
 ### Pipeline grammar
 
 ```sh
-LC_ALL=C jutils pipe grep -aF needle code :: wc -l
-LC_ALL=C jutils pipe cat code :: grep -aF needle
-LC_ALL=C jutils pipe cat code :: grep -aF needle :: wc -l
-LC_ALL=C jutils pipe nl -ba code :: sed -n 40,60p
-LC_ALL=C jutils pipe cat -n code :: sed -n 40p
+jutils pipe grep -aF needle code :: wc -l
+jutils pipe cat code :: grep -aF needle
+jutils pipe cat code :: grep -aF needle :: wc -l
+jutils pipe nl -ba code :: sed -n 40,60p
+jutils pipe cat -n code :: sed -n 40p
 ```
 
 JUtils reads literal arguments without evaluating a shell. For supported regular files, it scans once. A search with no matches returns 1 on its own. A final count prints a BSD-formatted zero and returns 0.
 
 For numbered excerpts, request one positive decimal line or an ascending inclusive range without leading zeros. JUtils counts newlines in blocks, copies only the requested lines and formats their original numbers. It still reads to EOF. Binary data, records or selections over 32 MiB and possible `nl` page delimiters use native stages.
 
-For the shapes above, other locales, missing inputs and special files use native stages and the final stage’s status. Invalid shapes return 2. Keep ordinary shell pipelines for `pipefail`, per-stage statuses, option-like operands or other stages. Fused paths report midstream I/O failures directly, so their diagnostics or status can differ from a shell pipeline.
+Outside the C or POSIX locale, optimized pipeline searches require ASCII text of at most 32 MiB and an ASCII pattern. Other searches, missing inputs and special files use native stages and the final stage’s status. Invalid shapes return 2. Keep ordinary shell pipelines for `pipefail`, per-stage statuses, option-like operands or other stages. Fused paths report midstream I/O failures directly, so their diagnostics or status can differ from a shell pipeline.
 
 ### Git and agents
 
@@ -336,7 +338,7 @@ To adopt JUtils in another project, make the trusted binary available to the age
 Use `apple-git` only when `xcrun --find git` returns `/Applications/Xcode.app/Contents/Developer/usr/bin/git` and the agent permits it. See the [Git benchmarks](#git-throughput) for the cost of each route. Git handles history, filters, attributes, hooks, repository discovery, index updates and errors.
 
 1. **Claude Code and Codex** — Request the exact executable and arguments in the project session. Preserve approval rules for every underlying operation. A blanket allow rule would also permit file removal, delegated Git mutations and awk programs.
-2. **JBash** — From this checkout, run `jbash -c 'LC_ALL=C ./target/release/jutils wc -l src/main.rs'`.
+2. **JBash** — From this checkout, run `jbash -c './target/release/jutils wc -l src/main.rs'`.
 3. **RTK** — Run `LC_ALL=C rtk run ./target/release/jutils grep -aF name Cargo.toml`. Call JUtils directly when comparing exact bytes.
 4. **Rollback** — Remove your own JUtils copy and any opt-in project instructions. System binaries, PATH and global agent settings remain untouched.
 

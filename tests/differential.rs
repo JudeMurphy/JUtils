@@ -794,6 +794,28 @@ fn fallback() {
 }
 
 #[test]
+fn automatic_fast_paths() {
+    let mut c = Case::new();
+    c.put("abc\nxyz\n");
+    for locale in ["", "C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        for cmd in [
+            &["grep", "-Fn", "abc"][..],
+            &["grep", "-aF", "abc"],
+            &["sed", "-n", "2p"],
+            &["cut", "-b", "2"],
+            &["nl", "-ba"],
+        ] {
+            c.fast_on_file(cmd);
+        }
+    }
+    c.put("été\n");
+    c.on_file(&["cut", "-c", "1"]);
+    c.on_file(&["grep", "-i", "É"]);
+    expect(c.j(&["batch", "cut", "-c", "1", "in"]), 2, b"");
+}
+
+#[test]
 fn batch() {
     let c = Case::new();
     let payload = b"a:one\nb:two\na:last";

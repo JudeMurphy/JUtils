@@ -6,7 +6,13 @@ use std::{
     io::{self, Read, Write},
 };
 
-pub fn run(tool: &str, args: &[&str], out: &mut impl Write, snapshot: Option<&[u8]>) -> Outcome {
+pub fn run(
+    tool: &str,
+    args: &[&str],
+    out: &mut impl Write,
+    snapshot: Option<&[u8]>,
+    c: bool,
+) -> Outcome {
     match (tool, args) {
         ("rg", [flags @ .., needle, path]) => {
             let flags = match flags {
@@ -53,7 +59,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write, snapshot: Option<&[u
                 path,
             ],
         ) if !path.contains('=') => last_record(regular(path)?, true, out),
-        ("grep", ["-c", "^" | "$" | "", path]) if env::var_os("GREP_OPTIONS").is_none() => {
+        ("grep", ["-c", "^" | "$" | "", path]) if c && env::var_os("GREP_OPTIONS").is_none() => {
             record_count(tool, regular(path)?, Rows::All, out)
         }
         (
@@ -63,7 +69,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write, snapshot: Option<&[u
                 re @ ("^$" | "." | "^."),
                 path,
             ],
-        ) if env::var_os("GREP_OPTIONS").is_none() => {
+        ) if c && env::var_os("GREP_OPTIONS").is_none() => {
             let empty = (*re == "^$") != flag.contains('v');
             record_count(
                 tool,
@@ -110,6 +116,16 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write, snapshot: Option<&[u
             } else {
                 Mode::Print
             };
+            if !c {
+                if ignore_case || !needle.is_ascii() {
+                    return None;
+                }
+                let data = text(regular(path)?)?;
+                if !data.is_ascii() {
+                    return None;
+                }
+                return search.in_memory(&data, &finder, mode, out);
+            }
             if let Some(data) = snapshot {
                 if flag.contains('a') || memchr(0, data).is_some() {
                     return None;
@@ -615,7 +631,7 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
             return None;
         }
         let nl = args[0] == "nl";
-        if c && env::var_os("COMMAND_MODE").is_none()
+        if env::var_os("COMMAND_MODE").is_none()
             && let Some(file) = regular(path)
             && let Some(selected) = select_lines(file, start, end, nl)
         {
@@ -630,11 +646,19 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         ["cat", p, "::", "grep", "-aF", n] => (*n, *p, Mode::Print),
         _ => return None,
     };
-    if c && env::var_os("COMMAND_MODE").is_none()
+    if env::var_os("COMMAND_MODE").is_none()
         && let Some(finder) = pattern(needle)
         && let Some(file) = regular(path)
     {
-        return Some(grep(file, finder, mode, out));
+        if c {
+            return Some(grep(file, finder, mode, out));
+        }
+        if let Some(data) = text(file)
+            && data.is_ascii()
+            && needle.is_ascii()
+        {
+            return Some(grep(&data[..], finder, mode, out));
+        }
     }
     if path.starts_with('-') && path != "-" || needle.starts_with('-') {
         return None;

@@ -78,10 +78,12 @@ impl Snapshot {
             }
             ["grep", args @ ..] => {
                 scratch.0.clear();
-                return Some(match records::run("grep", args, scratch, Some(bytes))? {
-                    Ok(code) => result(code, &scratch.0),
-                    Err(e) => failure(e),
-                });
+                return Some(
+                    match records::run("grep", args, scratch, Some(bytes), true)? {
+                        Ok(code) => result(code, &scratch.0),
+                        Err(e) => failure(e),
+                    },
+                );
             }
             ["cat", _] => bytes,
             _ => return None,

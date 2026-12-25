@@ -5,10 +5,10 @@ Use UTF-8 arguments, captured stdout, regular files and unset `COMMAND_MODE` for
 ## Inspect a checkout
 
 ```sh
-LC_ALL=C jutils find src -name '*.rs' -type f -print0
-LC_ALL=C jutils batch pwd -P ::: stat -f '%N %z %m' src/main.rs ::: dirname src/main.rs ::: basename -s .rs src/main.rs
-LC_ALL=C jutils batch rg -nF 'fn main' src/main.rs
-LC_ALL=C jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs
+jutils find src -name '*.rs' -type f -print0
+jutils batch pwd -P ::: stat -f '%N %z %m' src/main.rs ::: dirname src/main.rs ::: basename -s .rs src/main.rs
+jutils batch rg -nF 'fn main' src/main.rs
+jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs
 ```
 
 The physical walk includes hidden and ignored files. Pass `-print0` output to a NUL-aware reader. Use `ls -1A` for a directory listing, `stat` for the link itself, `readlink` for its stored target and `realpath` for an existing resolved path. Use macOS `ps` for isolated checks and full listings.

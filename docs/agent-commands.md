@@ -2,7 +2,7 @@
 
 Use [JUtils](../.agents/skills/jutils/SKILL.md) for supported file reads, [JBash](https://github.com/JudeMurphy/JBash/blob/main/.agents/skills/jbash/SKILL.md) for shell logic and [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/.agents/skills/jterm/SKILL.md) for streamed background jobs or a requested visible session.
 
-After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code. These examples assume trusted binaries on PATH, captured stdout, UTF-8 arguments and unset `COMMAND_MODE`. Prefix JUtils reads with `LC_ALL=C` for byte semantics. Preserve the locale for language-sensitive work.
+After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code. These examples assume trusted binaries on PATH, captured stdout, UTF-8 arguments and unset `COMMAND_MODE`. JUtils automatically selects compatible fast paths. Use `LC_ALL=C` only for byte semantics. Preserve the locale for language-sensitive work.
 
 ## Choose a runner
 
@@ -16,7 +16,7 @@ For mixed reads in one approved project, prefer the [JUtils worker](worker.md) w
 
 An index search includes hidden and ignored files, skips `.git` and symlinks and matches literal bytes. Preserve the project’s ignore rules with native ripgrep when required. Never mix reads across permissions or projects. Inspect each status before using the output.
 
-When a shell is required, an opted-in runner can use `LC_ALL=C jbash --fuse -c 'find src -name "*.rs" | sort | head -20'` with captured output and permission to run each stage in the shell. Preserve ordinary processes if required by the host. For a noninteractive command, pass an absolute executable and arguments directly. Use [jterm-exec](https://github.com/JudeMurphy/JTerm#run-an-agent-without-a-terminal) when the runner needs a JTerm entry point without a PTY.
+JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat README.md | wc -l'`. Use `--no-fuse` when the host requires separate launches for auditing or approvals. For a noninteractive command, pass an absolute executable and arguments directly. Use [jterm-exec](https://github.com/JudeMurphy/JTerm#run-an-agent-without-a-terminal) when the runner needs a JTerm entry point without a PTY.
 
 ## Choose the command
 

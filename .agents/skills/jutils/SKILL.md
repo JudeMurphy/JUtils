@@ -64,11 +64,11 @@ Prefer direct Git for object batches. A raw worker started with `--git /absolute
 Check the trusted path with `command -v jutils` and its `--help`. In the checkout, builds may be in `dist/` or `target/release/`. A skill does not guarantee a binary or MCP connection. If unavailable, use the usual tools unless JUtils itself was requested.
 
 ```sh
-LC_ALL=C jutils batch stat -f '%N %z' src/main.rs ::: head -n 5 src/main.rs ::: wc -l src/main.rs
-LC_ALL=C jutils pipe nl -ba src/main.rs :: sed -n 40,60p
-LC_ALL=C jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
+jutils batch stat -f '%N %z' src/main.rs ::: head -n 5 src/main.rs ::: wc -l src/main.rs
+jutils pipe nl -ba src/main.rs :: sed -n 40,60p
+jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 ```
 
-Capture stdout. Use C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
+Capture stdout. JUtils automatically selects compatible fast paths. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
 Standalone calls can delegate to native tools and execute side effects. Keep Git and writes outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
