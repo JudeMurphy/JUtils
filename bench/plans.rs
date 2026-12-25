@@ -73,6 +73,29 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
         }
         file.flush()?;
     }
+    if needs("diagnostics") {
+        let mut block = String::new();
+        for i in 0..8192 {
+            if i % 257 == 0 {
+                writeln!(
+                    block,
+                    "src/parser.rs:{i}: error: invalid call in {}",
+                    "module::".repeat(28)
+                )
+                .unwrap();
+            } else if i % 37 == 0 {
+                block.push('\n');
+            } else if i % 11 == 0 {
+                writeln!(block, "src/lexer.rs:{i}: unexpected token λ").unwrap();
+            } else {
+                writeln!(block, "ok tests/module_{i}").unwrap();
+            }
+        }
+        let mut file = File::create(dir.join("diagnostics"))?;
+        for _ in 0..128 {
+            file.write_all(block.as_bytes())?;
+        }
+    }
     let code_file = git || excerpts || needs("code") || needs("crlf") || needs("large");
     if !code_file && !needs("logs") {
         return Ok(());
@@ -336,6 +359,7 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
             "--selectors" => SELECTORS,
             "--excerpts" => EXCERPTS,
             "--lookups" => LOOKUPS,
+            "--lengths" => LENGTHS,
             "--filters" => FILTERS,
             "--large" => LARGE,
             "--scans" => SCANS,
@@ -491,6 +515,17 @@ fn dense_counter_only_creates_its_input() {
     )
     .unwrap();
     assert_eq!(String::from_utf8(count).unwrap().trim(), "41943040");
+}
+
+#[test]
+fn diagnostics_have_sparse_overlong_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Settings::parse(["--lengths"].into_iter().map(String::from)).unwrap();
+    let plans = matrix(&cfg, dir.path(), "jutils").unwrap();
+    assert_eq!(plans.len(), LENGTHS.len());
+    let text = fs::read_to_string(dir.path().join("diagnostics")).unwrap();
+    assert_eq!(text.lines().count(), 1_048_576);
+    assert_eq!(text.lines().filter(|line| line.len() > 120).count(), 4096);
 }
 
 #[test]

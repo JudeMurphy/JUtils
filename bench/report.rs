@@ -94,6 +94,8 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         "m4-excerpts.csv",
         "m4-lookups.csv",
         "m4-directories.csv",
+        "m4-lengths.csv",
+        "m4-length-scale.csv",
         "m4-counts-startup.csv",
     ]
     .map(|name| fs::read_to_string(bench.join(name)));
@@ -135,10 +137,23 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     readme.replace_range(start..end, &headline);
 
     let mut workflows = String::new();
+    let mut pipelines = String::new();
     let mut startup = String::new();
     let mut bars = vec![];
     for n in JOBS {
         let rate = |name, label| get(name, label, n).map(|r| value(r.rate));
+        let pipeline = get("pipeline", "JUtils", n)?;
+        let native = get("pipeline", "BSD", n)?;
+        writeln!(
+            pipelines,
+            "| {n} | {} | {} | {:.2}× | {:.2} ms | {:.2} ms |",
+            value(native.rate),
+            value(pipeline.rate),
+            pipeline.rate / native.rate,
+            native.p95,
+            pipeline.p95
+        )
+        .unwrap();
         let batch = get("sequence", "batch", n)?;
         writeln!(
             workflows,
@@ -173,6 +188,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         ));
     }
     table(&mut readme, "Agent workflows", &workflows)?;
+    table(&mut readme, "Pipeline throughput", &pipelines)?;
     table(&mut readme, "Startup and short reads", &startup)?;
     for (title, cases, rivals) in [
         (
@@ -200,6 +216,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             LOOKUPS,
             &["BSD", "GNU", "uutils", "Search"][..],
         ),
+        ("Record lengths", LENGTHS, &["BSD", "GNU"][..]),
         (
             "Git throughput",
             READS,
@@ -262,7 +279,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     }
     let mut panels = Vec::new();
     for (id, tool, label) in [
-        ("awk-key", "awk", "Field lookup in 112 MiB"),
+        ("awk-long", "awk", "Long lines in 1M diagnostics"),
         ("sed-final", "sed", "Last of 10 million blank lines"),
     ] {
         let rate = get(id, "JUtils", 1)?.rate;
@@ -293,10 +310,10 @@ fn chart(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="864" viewBox="0 0 1000 864" role="img" aria-labelledby="title desc">
 <title id="title">JUtils throughput compared with GNU and macOS awk and sed</title>
 <desc id="desc">{description}</desc>
-<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-lookups.csv (awk-key), bench/m4-excerpts.csv (sed-final) -->
+<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-lengths.csv (awk-long), bench/m4-excerpts.csv (sed-final) -->
 <rect width="1000" height="864" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
-<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and lookups</text>
+<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and lengths</text>
 <text x="36" y="89" font-size="20" fill="#becadc">Count records in 1.75 MiB of source  ·  Higher throughput is better</text>
 <g transform="translate(819 27)">
 <rect width="145" height="34" rx="7" fill="#b9a4ff" fill-opacity=".10"/>

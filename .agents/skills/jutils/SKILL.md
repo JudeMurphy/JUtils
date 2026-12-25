@@ -38,6 +38,8 @@ LC_ALL=C jutils awk '$1 == "error" {print $2}' report.txt
 LC_ALL=C jutils grep -Fxc 'src/main.rs' paths.txt
 ```
 
+For a byte limit, use `LC_ALL=C jutils awk 'length($0)>120 {print NR}' report.txt` to locate overlong lines. Use `'{if(length>max)max=length} END {print max+0}'` for the maximum or `'{n+=length($0)} END {print n+0}'` for the total. These exclude LF but count CR. Preserve the original locale when you need character counts.
+
 Use `grep -Fn` for numbered fixed strings or `grep -Fx` to match a complete line. Non-inverted searches can handle larger files with up to 32 MiB of output. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
 
 For large text files, use `grep -Fc needle`, `grep -c '^$'` for empty lines, `grep -c '.'` for nonempty lines, or the record counters below. They stream beyond 32 MiB. Prefer a standalone command when a NUL byte, a record over 32 MiB or more than 2,147,483,647 records could require native fallback.

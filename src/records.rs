@@ -149,7 +149,22 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 "{n+=NF} END {print n+0}" | "{ n += NF } END { print n + 0 }",
                 path,
             ],
-        ) if !path.contains('=') => awk_fields(regular(path)?, out),
+        ) if !path.contains('=') => awk_total(regular(path)?, true, out),
+        (
+            "awk",
+            [
+                "{n+=length($0)} END {print n+0}" | "{ n += length($0) } END { print n + 0 }",
+                path,
+            ],
+        ) if !path.contains('=') => awk_total(regular(path)?, false, out),
+        (
+            "awk",
+            [
+                "{if(length>max)max=length} END {print max+0}"
+                | "{ if (length > max) max = length } END { print max + 0 }",
+                path,
+            ],
+        ) if !path.contains('=') => awk_lengths(regular(path)?, 0, None, out),
         ("awk", ["!seen[$0]++", path]) if !path.contains('=') => {
             distinct(regular(path)?, false, out)
         }
@@ -164,6 +179,24 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 return None;
             }
             let sep = sep.map(|s| s.as_bytes()[0]);
+            if let Some(test) = program.strip_prefix("length") {
+                let ws = [' ', '\t'];
+                let test = test
+                    .strip_prefix("($0)")
+                    .unwrap_or(test)
+                    .trim_start_matches(ws);
+                let test = test.strip_prefix('>')?;
+                let (limit, action) = test.split_at(test.find('{').unwrap_or(test.len()));
+                let limit = limit.trim_matches(ws);
+                let limit = if limit == "0" {
+                    0
+                } else if limit.starts_with('0') {
+                    return None;
+                } else {
+                    number(limit)?
+                };
+                return awk_lengths(regular(path)?, limit, Some(awk_action(action, sep)?), out);
+            }
             if program.starts_with("NR") {
                 let (condition, action) =
                     program.split_at(program.find('{').unwrap_or(program.len()));
@@ -194,13 +227,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 if needle.len() > 128 {
                     return None;
                 }
-                let mode = match action.trim_start_matches([' ', '\t']) {
-                    "" | "{print}" | "{print $0}" => Mode::Print,
-                    "{print NR}" => Mode::Index,
-                    "{print NR \":\" $0}" => Mode::Number,
-                    "{n++} END {print n+0}" => Mode::Count,
-                    action => Mode::Project(sep, awk_field(action)?),
-                };
+                let mode = awk_action(action, sep)?;
                 return search.collect(regular(path)?, Finder::new(needle), mode, false, out);
             }
             let field = awk_field(program)?;
@@ -390,6 +417,11 @@ fn text(f: File) -> Option<Vec<u8>> {
     data.try_reserve_exact(size as usize + 1).ok()?;
     f.take(MAX_TEXT + 1).read_to_end(&mut data).ok()?;
     (data.len() <= MAX_TEXT as usize && memchr(0, &data).is_none()).then_some(data)
+}
+
+// scan_chunks can deliver one last record without a newline.
+fn records_in_chunk(buf: &[u8]) -> u64 {
+    memchr_iter(b'\n', buf).count() as u64 + u64::from(!buf.is_empty() && !buf.ends_with(b"\n"))
 }
 
 fn body(row: &[u8]) -> &[u8] {
@@ -600,6 +632,35 @@ enum Mode {
     Count,
     Wc,
 }
+impl Mode {
+    fn emit<'a>(
+        self,
+        row: impl FnOnce() -> &'a [u8],
+        index: u64,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        match self {
+            Mode::Index => write_number(out, index, 0, b'\n')?,
+            Mode::Project(sep, n) => {
+                out.write_all(awk_value(body(row()), sep, n))?;
+                out.write_all(b"\n")?;
+            }
+            Mode::Print | Mode::Number | Mode::Verbatim => {
+                if matches!(self, Mode::Number) {
+                    write_number(out, index, 0, b':')?;
+                }
+                let row = row();
+                out.write_all(row)?;
+                if !matches!(self, Mode::Verbatim) && row[row.len() - 1] != b'\n' {
+                    out.write_all(b"\n")?;
+                }
+            }
+            Mode::Count | Mode::Wc => {}
+        }
+        Ok(())
+    }
+}
+
 fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) -> io::Result<u8> {
     let mut search = Search::default();
     chunks(input, |buf| search.scan(buf, &finder, mode, out))?;
@@ -790,27 +851,11 @@ impl Search {
                 continue;
             }
             self.matches += 1;
-            match mode {
-                Mode::Index => write_number(out, self.index, 0, b'\n')?,
-                Mode::Project(sep, n) => {
-                    out.write_all(field(sep, n))?;
-                    out.write_all(b"\n")?;
-                }
-                Mode::Print | Mode::Number | Mode::Verbatim => {
-                    if matches!(mode, Mode::Number) {
-                        write_number(out, self.index, 0, b':')?;
-                    }
-                    out.write_all(row())?;
-                    if !matches!(mode, Mode::Verbatim) && buf[end - 1] != b'\n' {
-                        out.write_all(b"\n")?;
-                    }
-                }
-                Mode::Count | Mode::Wc => {}
-            }
+            mode.emit(row, self.index, out)?;
             buf = &buf[end..];
         }
         if matches!(mode, Mode::Number | Mode::Index) {
-            self.index += memchr_iter(b'\n', buf).count() as u64;
+            self.index += records_in_chunk(buf);
         }
         Ok(())
     }
@@ -837,11 +882,82 @@ fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Re
     Ok(0)
 }
 
-fn awk_fields(input: impl Read, out: &mut impl Write) -> Outcome {
+fn awk_action(action: &str, sep: Option<u8>) -> Option<Mode> {
+    Some(match action.trim_start_matches([' ', '\t']) {
+        "" | "{print}" | "{print $0}" => Mode::Print,
+        "{print NR}" => Mode::Index,
+        "{print NR \":\" $0}" => Mode::Number,
+        "{n++} END {print n+0}" => Mode::Count,
+        action => Mode::Project(sep, awk_field(action)?),
+    })
+}
+
+// Mode None computes the maximum by raising the threshold after each hit.
+fn awk_lengths(
+    f: impl Read,
+    mut limit: usize,
+    mode: Option<Mode>,
+    out: &mut impl Write,
+) -> Outcome {
+    let (mut index, mut matches) = (0u64, 0u64);
+    let mut selected = Vec::new();
+    let numbered = matches!(mode, Some(Mode::Number | Mode::Index));
+    match scan_chunks(f, true, |mut buf| {
+        let mut uncounted = buf;
+        if limit == 0 {
+            let first = buf.iter().position(|&b| b != b'\n').unwrap_or(buf.len());
+            buf = &buf[first..];
+        }
+        while buf.len() > limit {
+            // Every record ending inside this window fits, even if there are many.
+            if let Some(i) = memrchr(b'\n', &buf[..=limit]) {
+                buf = &buf[i + 1..];
+                continue;
+            }
+            let end = memchr(b'\n', &buf[limit + 1..]).map_or(buf.len(), |i| limit + 2 + i);
+            let (row, rest) = buf.split_at(end);
+            if let Some(mode) = mode {
+                if numbered {
+                    index += 1 + memchr_iter(b'\n', &uncounted[..uncounted.len() - buf.len()])
+                        .count() as u64;
+                    uncounted = rest;
+                }
+                matches += 1;
+                mode.emit(|| row, index, &mut selected)?;
+            } else {
+                limit = body(row).len();
+            }
+            buf = rest;
+        }
+        if numbered {
+            index += records_in_chunk(uncounted);
+        }
+        Ok(selected.len() <= MAX_TEXT as usize
+            && index <= i32::MAX as u64
+            && matches <= i32::MAX as u64)
+    }) {
+        Ok(false) => None,
+        Err(e) => Some(Err(e)),
+        Ok(true) => Some(
+            match mode {
+                None => writeln!(out, "{limit}"),
+                Some(Mode::Count) => writeln!(out, "{}", matches),
+                _ => out.write_all(&selected),
+            }
+            .map(|_| 0),
+        ),
+    }
+}
+
+fn awk_total(input: impl Read, fields: bool, out: &mut impl Write) -> Outcome {
     let mut total = 0u64;
     let mut prev_space = true;
     match checked_blocks(input, true, |buf| {
-        total += crate::files::word_counts::<true>(buf, &mut prev_space).0;
+        total += if fields {
+            crate::files::word_counts::<true>(buf, &mut prev_space).0
+        } else {
+            (buf.len() - memchr_iter(b'\n', buf).count()) as u64
+        };
         // Beyond this point awk's floating-point sum may round an integer.
         Ok(total <= 1 << 53)
     }) {
@@ -1179,6 +1295,26 @@ mod tests {
     }
 
     #[test]
+    fn numbered_scans_count_an_unmatched_final_record() {
+        for buf in [b"".as_slice(), b"\n", b"a\nb", b"a\n\n", b"last"] {
+            assert_eq!(records_in_chunk(buf), split(buf).count() as u64);
+        }
+        let mut search = Search {
+            index: i32::MAX as u64,
+            ..Search::default()
+        };
+        search
+            .scan(
+                b"last",
+                &Finder::new("absent"),
+                Mode::Index,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(search.index, i32::MAX as u64 + 1);
+    }
+
+    #[test]
     fn read_errors_are_not_eof() {
         struct Broken;
         impl Read for Broken {
@@ -1190,9 +1326,16 @@ mod tests {
         let input = (&b"first\n"[..]).chain(Broken);
         assert!(grep(input, Finder::new("first"), Mode::Wc, &mut output).is_err());
         assert!(output.is_empty());
-        let input = (&b"one two\n"[..]).chain(Broken);
-        assert!(awk_fields(input, &mut output).unwrap().is_err());
-        assert!(output.is_empty());
+        for fields in [true, false] {
+            let input = (&b"one two\n"[..]).chain(Broken);
+            assert!(awk_total(input, fields, &mut output).unwrap().is_err());
+            assert!(output.is_empty());
+        }
+        for mode in [None, Some(Mode::Index), Some(Mode::Print)] {
+            let input = (&b"long record\n"[..]).chain(Broken);
+            assert!(awk_lengths(input, 3, mode, &mut output).unwrap().is_err());
+            assert!(output.is_empty());
+        }
         let input = (&b"\n\n"[..]).chain(Broken);
         assert!(
             record_count("grep", input, Rows::Empty, &mut output)

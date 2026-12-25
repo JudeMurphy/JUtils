@@ -39,6 +39,9 @@ const COMMANDS: &[&[&str]] = &[
     &["awk", "NR>=2 && NR<=5"],
     &["awk", "NR==2 {print $2}"],
     &["awk", "{n+=NF} END {print n+0}"],
+    &["awk", "length($0)>7 {print NR}"],
+    &["awk", "{n+=length($0)} END {print n+0}"],
+    &["awk", "{if(length>max)max=length} END {print max+0}"],
     &["awk", "/a$/"],
     &["grep", "-c", "$"],
     &["grep", "-c", "^$"],
@@ -770,6 +773,61 @@ fn grouped_and_interleaved_rows() {
 }
 
 #[test]
+fn record_lengths_match_awk() {
+    const PROGRAMS: &[&str] = &[
+        "length>0",
+        "length($0) > 3 {print NR}",
+        "length > 4 {print NR \":\" $0}",
+        "length($0)>2{print $2}",
+        "length>8 {n++} END {print n+0}",
+        "{n+=length($0)} END {print n+0}",
+        "{ n += length($0) } END { print n + 0 }",
+        "{if(length>max)max=length} END {print max+0}",
+        "{ if (length > max) max = length } END { print max + 0 }",
+    ];
+    let c = Case::new();
+    let mut blocks = b"\nxxx\n0000\r\n\xff z\n".repeat(18_000);
+    blocks.extend_from_slice(&vec![b'y'; (128 << 10) + 1]);
+    blocks.extend_from_slice(b"\nlast row!");
+    for data in [
+        b"".as_slice(),
+        b"\n\n\n",
+        "é\n界\n🙂\nabc def\n0123".as_bytes(),
+        &blocks,
+    ] {
+        c.put(data);
+        for p in PROGRAMS {
+            c.fast_on_file(&["awk", p]);
+        }
+    }
+    for limit in [
+        0, 1, 5, 15, 16, 31, 32, 127, 128, 255, 256, 131071, 131072, 131073,
+    ] {
+        c.fast_on_file(&["awk", &format!("length > {limit} {{print NR}}")]);
+    }
+    blocks.push(0);
+    c.put(blocks);
+    for p in PROGRAMS {
+        expect(c.j(&["batch", "awk", p, "in"]), 2, b"");
+        c.on_file(&["awk", p]);
+    }
+    c.put(b"aa:bbb\nc:d\n");
+    c.fast_on_file(&["awk", "-F:", "length>4 {print $2}"]);
+    for p in [
+        "lengthy>1",
+        "length>=2",
+        "length>02",
+        "length($1)>1",
+        "length>1+2",
+        "length>2 {print NR} END {print NR}",
+        "length>2;",
+    ] {
+        expect(c.j(&["batch", "awk", p, "in"]), 2, b"");
+        c.on_file(&["awk", p]);
+    }
+}
+
+#[test]
 fn default_field_totals_match_awk() {
     const SUM: &str = "{n+=NF} END {print n+0}";
     let c = Case::new();
@@ -1024,6 +1082,7 @@ fn text_limit() {
             &["grep", "-c", "^"],
             &["grep", "-c", "a$"],
             &["awk", "{n+=NF} END {print n+0}"],
+            &["awk", "length>128 {print NR}"],
             &["grep", "-Fc", "a"],
         ] {
             let result = c.j(&[&["batch"][..], args, &["in"]].concat());

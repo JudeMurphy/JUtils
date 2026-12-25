@@ -44,6 +44,41 @@ pub const COUNTERS: Cases = &[
     ("sed-dense-log", &["sed", "-n", "$=", "dense-log"]),
 ];
 
+pub const LENGTHS: Cases = &[
+    (
+        "awk-long",
+        &["awk", "length($0)>120 {print NR}", "diagnostics"],
+    ),
+    (
+        "awk-long-count",
+        &["awk", "length>120 {n++} END {print n+0}", "diagnostics"],
+    ),
+    (
+        "awk-max",
+        &[
+            "awk",
+            "{if(length>max)max=length} END {print max+0}",
+            "diagnostics",
+        ],
+    ),
+    (
+        "awk-bytes",
+        &["awk", "{n+=length($0)} END {print n+0}", "diagnostics"],
+    ),
+    (
+        "awk-bytes-code",
+        &["awk", "{n+=length($0)} END {print n+0}", "code"],
+    ),
+    (
+        "awk-bytes-large",
+        &["awk", "{n+=length($0)} END {print n+0}", "large"],
+    ),
+    (
+        "awk-bytes-logs",
+        &["awk", "{n+=length($0)} END {print n+0}", "logs"],
+    ),
+];
+
 pub const LOOKUPS: Cases = &[
     ("awk-key", &["awk", r#"$1 == "needle" {print $2}"#, "logs"]),
     (
