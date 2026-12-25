@@ -22,6 +22,10 @@ LC_ALL=C jutils sed -n 10,30p src/main.rs
 LC_ALL=C jutils awk -F: '{print $2}' report.txt
 LC_ALL=C jutils sort -u paths.txt
 
+# Count lines without a literal, or extract byte columns from a fixed-width report.
+LC_ALL=C jutils grep -vc PASS report.txt
+LC_ALL=C jutils cut -b 8-19 report.txt
+
 # Count matching lines in one scan.
 LC_ALL=C jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
-<title id="title">Removing carriage returns from CRLF text</title>
+<title id="title">tr -d · Remove carriage returns</title>
 <desc id="desc">Files per second on Apple M4. Paired bars compare JUtils with the fastest rival at 1, 8, 16 and 30 concurrent jobs.</desc>
 <rect width="1000" height="474" rx="18" fill="#101824"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">

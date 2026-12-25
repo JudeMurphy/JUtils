@@ -77,6 +77,20 @@ EXTRA = {
     "tail-dense": ["tail", "-n", "9000000", "lines"],
     "sed-dense": ["sed", "-n", "9000000,9000100p", "lines"],
 }
+SLICES = {
+    "invert": ["grep", "-v", "needle", "code"],
+    "invert-count": ["grep", "-vc", "needle", "code"],
+    "invert-number": ["grep", "-vn", "needle", "code"],
+    "byte-range": ["cut", "-b", "8-19", "code"],
+    "char-suffix": ["cut", "-c", "8-", "code"],
+    "field": ["cut", "-d:", "-f2", "code"],
+    "byte-head": ["head", "-c", "4096", "code"],
+    "byte-tail": ["tail", "-c", "4096", "code"],
+    "one-line": ["sed", "-n", "16000p", "code"],
+    "field-awk": ["awk", "-F:", "{print $2}", "code"],
+    "field-big": ["cut", "-d:", "-f2", "large"],
+    "field-awk-big": ["awk", "-F:", "{print $2}", "large"],
+}
 FILTERS = {
     "fold": ["grep", "-i", "NeEDLe", "code"],
     "fold-count": ["grep", "-ic", "NeEDLe", "code"],
@@ -276,10 +290,10 @@ def run(args, writer):
             }
             for name, argv in cases.items()
         }
-    elif args.records or args.filters:
+    elif args.records or args.filters or args.slices:
         if args.filters:
             Path("crlf").write_bytes(Path("code").read_bytes().replace(b"\n", b"\r\n"))
-        cases = FILTERS if args.filters else RECORDS
+        cases = SLICES if args.slices else FILTERS if args.filters else RECORDS
         matrix = {
             name: {
                 label: plan[: -len(COMMANDS[tool])] + argv
@@ -405,6 +419,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=2)
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--filters", action="store_true")
+    suite.add_argument("--slices", action="store_true")
     suite.add_argument("--scans", action="store_true")
     suite.add_argument("--words", action="store_true")
     suite.add_argument("--records", action="store_true")

@@ -13,7 +13,8 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 [] => "",
                 [
                     flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF"
-                    | "-c" | "-n" | "-i" | "-in" | "-ni" | "-ic" | "-ci"),
+                    | "-v" | "-vc" | "-cv" | "-vn" | "-nv" | "-Fv" | "-vF" | "-c" | "-n"
+                    | "-i" | "-in" | "-ni" | "-ic" | "-ci"),
                 ] => *flag,
                 _ => return None,
             };
@@ -40,6 +41,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             }
             let mut search = Search {
                 ignore_case,
+                invert: flag.contains('v'),
                 ..Search::default()
             };
             if matches!(mode, Mode::Count) {
@@ -65,6 +67,10 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 }
             }
             Some(search.finish(mode, out))
+        }
+        ("cut", ["-b" | "-c", range, path]) => slice(range, path, out),
+        ("cut", [arg, path]) if arg.starts_with("-b") || arg.starts_with("-c") => {
+            slice(&arg[2..], path, out)
         }
         ("cut", [options @ .., path]) => {
             let (sep, field) = match options {
@@ -234,6 +240,35 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
     Ok(())
 }
 
+fn slice(range: &str, path: &str, out: &mut impl Write) -> Outcome {
+    let (lo, hi) = range.split_once('-').unwrap_or((range, range));
+    let first = number(lo)?;
+    let last = if hi.is_empty() { first } else { number(hi)? };
+    if first > last || last > 2048 {
+        return None;
+    }
+    let input = regular(path)?;
+    Some(
+        chunks(input, |buf| {
+            for row in split(buf) {
+                let line = body(row);
+                let end = if hi.is_empty() {
+                    line.len()
+                } else {
+                    last.min(line.len())
+                };
+                out.write_all(&line[(first - 1).min(end)..end])?;
+                // BSD cut stops at EOF without printing a newline if the range is incomplete.
+                if row.len() > line.len() || line.len() >= last {
+                    out.write_all(b"\n")?;
+                }
+            }
+            Ok(())
+        })
+        .map(|_| 0),
+    )
+}
+
 fn column(line: &[u8], sep: u8, field: usize) -> Option<&[u8]> {
     let mut delimiters = memchr_iter(sep, line).peekable();
     delimiters.peek()?;
@@ -363,6 +398,7 @@ fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) 
 #[derive(Default)]
 struct Search {
     ignore_case: bool,
+    invert: bool,
     matches: u64,
     index: u64,
 }
@@ -391,6 +427,39 @@ impl Search {
         mode: Mode,
         out: &mut impl Write,
     ) -> io::Result<()> {
+        if self.invert {
+            // Copy whole runs between matching lines, only splitting for line numbers.
+            while !buf.is_empty() {
+                let (keep, skip) = match finder.find(buf) {
+                    Some(i) => (
+                        memrchr(b'\n', &buf[..i]).map_or(0, |p| p + 1),
+                        memchr(b'\n', &buf[i..]).map_or(buf.len(), |p| i + p + 1),
+                    ),
+                    None => (buf.len(), buf.len()),
+                };
+                let span = &buf[..keep];
+                if matches!(mode, Mode::Number) {
+                    for row in split(span) {
+                        self.index += 1;
+                        self.matches += 1;
+                        write_number(out, self.index, 0, b':')?;
+                        out.write_all(row)?;
+                    }
+                    self.index += 1;
+                } else {
+                    self.matches += memchr_iter(b'\n', span).count() as u64
+                        + u64::from(!span.is_empty() && !span.ends_with(b"\n"));
+                    if matches!(mode, Mode::Print) {
+                        out.write_all(span)?;
+                    }
+                }
+                if !matches!(mode, Mode::Count) && !span.is_empty() && !span.ends_with(b"\n") {
+                    out.write_all(b"\n")?;
+                }
+                buf = &buf[skip..];
+            }
+            return Ok(());
+        }
         while let Some(hit) = self.find(finder, buf) {
             self.matches += 1;
             let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);

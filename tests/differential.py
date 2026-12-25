@@ -25,6 +25,10 @@ COMMANDS = [
     ["grep", "-ic", "Ab"],
     ["grep", "-n", "a"],
     ["grep", "-c", "a"],
+    ["grep", "-v", "a"],
+    ["grep", "-vn", "a"],
+    ["grep", "-vc", "a"],
+    ["grep", "-Fv", "."],
     ["grep", "-nF", "."],
     ["grep", "-cF", "aa"],
     ["grep", "-aF", "a"],
@@ -37,6 +41,14 @@ COMMANDS = [
     ["cut", "-d:", "-f2"],
     ["cut", "-f", "1"],
     ["cut", "-f2"],
+    ["cut", "-f4"],
+    ["cut", "-b", "2-4"],
+    ["cut", "-c", "2-"],
+    ["cut", "-b3"],
+    ["cut", "-c1-12"],
+    ["head", "-c", "13"],
+    ["tail", "-c", "5"],
+    ["sed", "-n", "2p"],
     ["head"],
     ["head", "-n", "2"],
     ["tail"],
@@ -180,6 +192,12 @@ class Check(unittest.TestCase):
         for cmd in [
             ["head", "-n", "-1"],
             ["tail", "-n", "+2"],
+            ["head", "-c", "0"],
+            ["tail", "-c", "+2"],
+            ["cut", "-b", "1-2,4"],
+            ["cut", "-c", "4-2"],
+            ["cut", "-c", "2--"],
+            ["sed", "-n", "0p"],
             ["grep", "-E", "["],
             ["grep", "-n", "^a"],
             ["grep", "-c", "a.*"],
@@ -251,6 +269,14 @@ class Check(unittest.TestCase):
         stages = [
             ["grep", "one", "in"],
             ["grep", "-n", "one", "in"],
+            ["grep", "-nv", "one", "in"],
+            ["grep", "-cv", "one", "in"],
+            ["grep", "-vF", "two", "in"],
+            ["cut", "-b", "2-4", "in"],
+            ["cut", "-c3-", "in"],
+            ["head", "-c", "4", "in"],
+            ["tail", "-c", "5", "in"],
+            ["sed", "-n", "2p", "in"],
             ["grep", "-in", "OnE", "in"],
             ["grep", "-ci", "tWo", "in"],
             ["grep", "-c", "two", "in"],
@@ -325,6 +351,17 @@ class Check(unittest.TestCase):
         self.file.write_bytes(b"changed")
         self.compare(["wc", "-l", "in"])
 
+    def test_slices(self):
+        for n in range(7):
+            self.file.write_bytes(b"\n12\n" + b"abcdef"[:n])
+            for positions in ("1", "2-4", "3-", "1-3", "2-2"):
+                self.compare(["cut", "-c", positions, "in"])
+        self.file.write_bytes(b"12\n" * 50)
+        for option in ("-n", "-c"):
+            self.compare(["tail", option, "010", "in"])
+        for flag in ("-vc", "-vn", "-v"):
+            self.compare(["grep", flag, "12", "in"])
+
     def test_blocks(self):
         block = 128 * 1024
         for suffix in (b"", b"\n"):
@@ -334,6 +371,7 @@ class Check(unittest.TestCase):
             for n in (128, 129, 65535, 65536, 65537, 131072, 300000):
                 for cmd in ("head", "tail"):
                     self.compare([cmd, "-n", str(n), "in"])
+                    self.compare([cmd, "-c", str(n), "in"])
                 self.compare(["sed", "-n", f"{n},{n + 130}p", "in"])
             for cmd in (["cat", "-n"], ["wc"], ["wc", "-w"]):
                 self.compare([*cmd, "in"])

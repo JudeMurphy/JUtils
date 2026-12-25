@@ -156,6 +156,22 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             Some(count(io::stdin().lock(), "-l", None, out))
         }
         ("head" | "tail", [path]) => Some(lines(&mut regular(path)?, tool == "tail", 1, 10, out)),
+        // BSD tail interprets a leading zero as octal.
+        ("tail", ["-n" | "-c", n, _]) if n.starts_with('0') => None,
+        ("head" | "tail", ["-c", n, path]) => {
+            let bytes = number(n)? as u64;
+            let mut f = regular(path)?;
+            Some(
+                if tool == "tail" {
+                    f.seek(SeekFrom::End(0))
+                        .and_then(|len| f.seek(SeekFrom::Start(len.saturating_sub(bytes))))
+                        .and_then(|_| io::copy(&mut f, out))
+                } else {
+                    io::copy(&mut f.take(bytes), out)
+                }
+                .map(|_| 0),
+            )
+        }
         ("head" | "tail", ["-n", n, path]) => Some(lines(
             &mut regular(path)?,
             tool == "tail",
@@ -164,7 +180,8 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             out,
         )),
         ("sed", ["-n", range, path]) if c => {
-            let (start, end) = range.strip_suffix('p')?.split_once(',')?;
+            let range = range.strip_suffix('p')?;
+            let (start, end) = range.split_once(',').unwrap_or((range, range));
             let (start, end) = (number(start)?, number(end)?);
             if start > end {
                 return None;

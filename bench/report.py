@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 from shlex import join
 
-from run import EXTRA, FILTERS, RECORDS, SCANS, WORDS
+from run import EXTRA, FILTERS, RECORDS, SCANS, SLICES, WORDS
 
 HERE = Path(__file__).resolve().parent
 
@@ -15,7 +15,7 @@ def load(filename):
 
 
 rows = load("m4.csv") + load("m4-large.csv") + load("m4-records.csv")
-scan_rows = load('m4-filters.csv')
+scan_rows = load("m4-filters.csv") + load("m4-slices.csv") + load("m4-fields-large.csv")
 for suite in ("scans", "words"):
     scan_rows += load(f"m4-{suite}.csv") + load(f"m4-{suite}-parallel.csv")
 data = {
@@ -46,19 +46,18 @@ def value(name, label):
     return f"{rate(name, label):,.1f}" if (name, label, 1) in data else "—"
 
 
-def render_chart():
+def render_chart(name, title, filename):
     # Use one zero-based scale for both series and all concurrency levels.
     jobs = (1, 8, 16, 30)
-    name = "strip-cr"
     peak = max(rate(name, key, n) for n in jobs for key in ("JUtils", best_rival(name, n)))
     limit = 500 * (int(peak / 500) + 1)
     svg = [
-        """<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
-<title id="title">Removing carriage returns from CRLF text</title>
+        f"""<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
+<title id="title">{title}</title>
 <desc id="desc">Files per second on Apple M4. Paired bars compare JUtils with the fastest rival at 1, 8, 16 and 30 concurrent jobs.</desc>
 <rect width="1000" height="474" rx="18" fill="#101824"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
-<text x="34" y="48" font-size="28" font-weight="700">tr -d · Remove carriage returns</text>
+<text x="34" y="48" font-size="28" font-weight="700">{title}</text>
 <text x="34" y="79" font-size="18" fill="#becadc">Files per second · Higher is better</text>
 <rect x="578" y="35" width="15" height="15" rx="3" fill="#52e4bc"/>
 <rect x="578" y="64" width="15" height="15" rx="3" fill="#a3afff"/>
@@ -92,10 +91,11 @@ def render_chart():
             f'<text x="966" y="{y + 30}" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">{gain}</text>'
         )
     svg.append("</g></svg>")
-    (HERE / "filters.svg").write_text("\n".join(svg) + "\n")
+    (HERE / filename).write_text("\n".join(svg) + "\n")
 
 
-render_chart()
+render_chart("byte-range", "cut -b · Extract bytes 8 to 19", "slices.svg")
+render_chart("strip-cr", "tr -d · Remove carriage returns", "filters.svg")
 
 lines = []
 
@@ -108,18 +108,31 @@ def table(headers, body):
     lines.append("")
 
 
-table(
-    ["Command", "BSD", "GNU", "uutils", "rg", "Previous", "JUtils", "vs best", "1 job", "8 jobs", "16 jobs", "30 jobs"],
-    [
+def command_table(cases):
+    table(
+        ["Command", "BSD", "GNU", "uutils", "rg", "Previous", "JUtils", "vs best", "1 job", "8 jobs", "16 jobs", "30 jobs"],
         [
-            "`" + join(argv) + "`",
-            *(value(name, v) for v in ("BSD", "GNU", "uutils", "rg", "previous", "JUtils")),
-            best_factor(name),
-            *(factor(name, "previous", n) for n in (1, 8, 16, 30)),
-        ]
-        for name, argv in FILTERS.items()
-    ],
-)
+            [
+                "`" + join(argv) + "`",
+                *(value(name, v) for v in ("BSD", "GNU", "uutils", "rg", "previous", "JUtils")),
+                best_factor(name),
+                *(factor(name, "previous", n) for n in (1, 8, 16, 30)),
+            ]
+            for name, argv in cases.items()
+        ],
+    )
+
+
+command_table(SLICES)
+lines.extend([
+    "## Earlier measurements at 99627ec",
+    "",
+    "The next table compares [99627ec](https://github.com/JudeMurphy/JUtils/commit/99627ec) with 9a52469. The final four columns are relative to 9a52469. Both tr tests use regular files on stdin, including a 1.78 MiB CRLF copy. GNU and uutils uniq use different count padding and were excluded.",
+    "",
+    "[Filter results](bench/m4-filters.csv) · [Carriage return chart](bench/filters.svg)",
+    "",
+])
+command_table(FILTERS)
 lines.extend(
     [
         "## Earlier measurements at 9a52469",
