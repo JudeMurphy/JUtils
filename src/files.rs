@@ -178,25 +178,84 @@ pub fn blocks(
     }
 }
 
+// Count starts of words in the C locale. The carry crosses both vectors and reads.
+fn word_counts(buf: &[u8], prev_space: &mut bool) -> (u64, u64) {
+    let (mut words, mut lines) = (0u64, 0u64);
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let (blocks, buf) = buf.as_chunks::<16>();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is baseline on Apple Silicon. Each load spans exactly one block.
+        unsafe {
+            let mut last = vdupq_n_u8(if *prev_space { 255 } else { 0 });
+            // Each lane increments at most once per vector, so it cannot overflow.
+            for group in blocks.chunks(255) {
+                let mut starts = vdupq_n_u8(0);
+                let mut breaks = vdupq_n_u8(0);
+                for block in group {
+                    let bytes = vld1q_u8(block.as_ptr());
+                    let spaces = vorrq_u8(
+                        vceqq_u8(bytes, vdupq_n_u8(b' ')),
+                        vcltq_u8(vsubq_u8(bytes, vdupq_n_u8(9)), vdupq_n_u8(5)),
+                    );
+                    let prev = vextq_u8::<15>(last, spaces);
+                    starts = vsubq_u8(starts, vbicq_u8(prev, spaces));
+                    breaks = vsubq_u8(breaks, vceqq_u8(bytes, vdupq_n_u8(b'\n')));
+                    last = spaces;
+                }
+                words += u64::from(vaddlvq_u8(starts));
+                lines += u64::from(vaddlvq_u8(breaks));
+            }
+            *prev_space = vgetq_lane_u8::<15>(last) != 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86_64. The 16-byte loads allow unaligned input.
+        unsafe {
+            for block in blocks {
+                let bytes = _mm_loadu_si128(block.as_ptr().cast());
+                let spaces = _mm_or_si128(
+                    _mm_cmpeq_epi8(bytes, _mm_set1_epi8(32)),
+                    _mm_and_si128(
+                        _mm_cmpgt_epi8(bytes, _mm_set1_epi8(8)),
+                        _mm_cmpgt_epi8(_mm_set1_epi8(14), bytes),
+                    ),
+                );
+                let mask = _mm_movemask_epi8(spaces) as u16;
+                let starts = ((mask << 1) | u16::from(*prev_space)) & !mask;
+                words += u64::from(starts.count_ones());
+                let lf = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(10));
+                lines += u64::from(_mm_movemask_epi8(lf).count_ones());
+                *prev_space = mask & 0x8000 != 0;
+            }
+        }
+    }
+    for &byte in buf {
+        let space = byte == b' ' || byte.wrapping_sub(b'\t') < 5;
+        words += u64::from(*prev_space && !space);
+        lines += u64::from(byte == b'\n');
+        *prev_space = space;
+    }
+    (words, lines)
+}
+
 fn count(input: impl Read, flag: &str, path: Option<&str>, out: &mut impl Write) -> io::Result<u8> {
     let mut n = 0u64;
     let mut bytes = 0u64;
     let mut words = 0u64;
     let count_words = flag.contains('w');
     let mut prev_space = true;
-    let space = |x: u8| x == b' ' || x.wrapping_sub(b'\t') < 5;
     blocks(input, |buf| {
         bytes += buf.len() as u64;
-        if flag != "-w" {
-            n += memchr_iter(b'\n', buf).count() as u64;
-        }
         if count_words {
-            words += u64::from(prev_space && !space(buf[0]));
-            words += buf
-                .windows(2)
-                .filter(|p| space(p[0]) & !space(p[1]))
-                .count() as u64;
-            prev_space = space(buf[buf.len() - 1]);
+            let (w, l) = word_counts(buf, &mut prev_space);
+            words += w;
+            n += l;
+        } else {
+            n += memchr_iter(b'\n', buf).count() as u64;
         }
         Ok(())
     })?;
@@ -329,4 +388,29 @@ fn directory(path: &str, ls: bool, hidden: bool, out: &mut impl Write) -> Outcom
         }
         Ok(0)
     })())
+}
+
+#[test]
+fn word_counts_match_bytes_across_blocks() {
+    let mut data = Vec::new();
+    for a in 0..=255 {
+        for b in 0..=255 {
+            data.extend([a, b, b' ', b, b'\n']);
+        }
+    }
+    data.extend_from_slice(b"x x");
+    let space = |x: &u8| matches!(x, 9..=13 | 32);
+    let words = data.split(space).filter(|s| !s.is_empty()).count() as u64;
+    let lines = data.iter().filter(|&&x| x == 10).count() as u64;
+    for size in [1, 15, 16, 17, 4079, 4080, 4081, BLOCK] {
+        let mut carry = true;
+        let mut sum = (0, 0);
+        for bytes in data.chunks(size) {
+            let (w, l) = word_counts(bytes, &mut carry);
+            sum.0 += w;
+            sum.1 += l;
+        }
+        assert_eq!(sum, (words, lines));
+        assert!(!carry);
+    }
 }

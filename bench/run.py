@@ -77,6 +77,19 @@ EXTRA = {
     "tail-dense": ["tail", "-n", "9000000", "lines"],
     "sed-dense": ["sed", "-n", "9000000,9000100p", "lines"],
 }
+SCANS = {
+    "plain": ["needle", "code"],
+    "number": ["-n", "needle", "code"],
+    "count": ["-c", "needle", "code"],
+    "fixed-count": ["-Fc", "needle", "large"],
+    "fixed-number": ["-Fn", "needle", "large"],
+    "stream": ["-aF", "needle", "large"],
+}
+WORDS = {
+    f"{name}-{file}": [*flags, file]
+    for name, flags in (("words", ["-w"]), ("counts", []))
+    for file in ("code", "large", "logs")
+}
 
 
 def fixture():
@@ -239,6 +252,20 @@ def run(args, writer):
             }
             for cmd in ("grep", "cut", "tr", "sed")
         }
+    elif args.scans or args.words:
+        if args.words:
+            with open("logs", "wb") as dest:
+                for _ in range(4):
+                    with open("large", "rb") as src:
+                        shutil.copyfileobj(src, dest)
+        tool, cases = ("wc", WORDS) if args.words else ("grep", SCANS)
+        matrix = {
+            name: {
+                label: plan[: -len(COMMANDS[tool])] + argv
+                for label, plan in matrix[tool].items()
+            }
+            for name, argv in cases.items()
+        }
     elif args.records:
         matrix = {
             name: {
@@ -362,6 +389,8 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=2)
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--scans", action="store_true")
+    suite.add_argument("--words", action="store_true")
     suite.add_argument("--records", action="store_true")
     suite.add_argument("--large", action="store_true")
     suite.add_argument(

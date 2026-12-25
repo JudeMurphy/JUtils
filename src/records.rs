@@ -8,27 +8,55 @@ use std::{
 
 pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     match (tool, args) {
-        ("grep", [flag, needle, path])
-            if matches!(
-                *flag,
-                "-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc"
-            ) =>
-        {
+        ("grep", [options @ .., needle, path]) => {
+            let flag = match options {
+                [] => "",
+                [
+                    flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF"
+                    | "-c" | "-n"),
+                ] => *flag,
+                _ => return None,
+            };
+            // Only a literal subset of BRE can use the fixed-string matcher.
+            if !flag.contains('F') && !literal(needle) {
+                return None;
+            }
             let finder = pattern(needle)?;
             let f = regular(path)?;
-            let mode = if flag.ends_with('n') {
+            let mode = if flag.contains('n') {
                 Mode::Number
-            } else if flag.ends_with('c') {
+            } else if flag.contains('c') {
                 Mode::Count
             } else {
                 Mode::Print
             };
             if flag.contains('a') {
-                Some(grep(f, finder, mode, out))
-            } else {
-                let text = text(f)?;
-                Some(grep(&text[..], finder, mode, out))
+                return Some(grep(f, finder, mode, out));
             }
+            let mut search = Search::default();
+            if matches!(mode, Mode::Count) {
+                // No output before EOF. Inspect chunks for NULs while counting.
+                if f.metadata().ok()?.len() > MAX_TEXT {
+                    return None;
+                }
+                let mut input = f.take(MAX_TEXT + 1);
+                let mut binary = false;
+                if let Err(err) = chunks(&mut input, |buf| {
+                    binary |= memchr(0, buf).is_some();
+                    search.scan(buf, &finder, mode, out)
+                }) {
+                    return Some(Err(err));
+                }
+                if binary || input.limit() == 0 {
+                    return None;
+                }
+            } else {
+                let data = text(f)?;
+                if let Err(error) = search.scan(&data, &finder, mode, out) {
+                    return Some(Err(error));
+                }
+            }
+            Some(search.finish(mode, out))
         }
         ("cut", [options @ .., path]) => {
             let (sep, field) = match options {
@@ -53,10 +81,6 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 .strip_prefix("s/")?
                 .strip_suffix("/g")?
                 .split_once('/')?;
-            let literal = |s: &str| {
-                s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
-            };
             if from.is_empty() || from.len() > 128 || !literal(from) || !literal(to) {
                 return None;
             }
@@ -146,16 +170,16 @@ fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) 
 }
 
 // These BSD tools have different NUL conventions. Decide before emitting a byte.
+const MAX_TEXT: u64 = 32 * 1024 * 1024;
 fn text(f: File) -> Option<Vec<u8>> {
-    const MAX: u64 = 32 * 1024 * 1024;
     let size = f.metadata().ok()?.len();
-    if size > MAX {
+    if size > MAX_TEXT {
         return None;
     }
     let mut data = Vec::new();
     data.try_reserve_exact(size as usize + 1).ok()?;
-    f.take(MAX + 1).read_to_end(&mut data).ok()?;
-    (data.len() <= MAX as usize && memchr(0, &data).is_none()).then_some(data)
+    f.take(MAX_TEXT + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= MAX_TEXT as usize && memchr(0, &data).is_none()).then_some(data)
 }
 
 fn body(row: &[u8]) -> &[u8] {
@@ -231,6 +255,11 @@ fn cut(input: File, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u
         Ok(())
     })?;
     Ok(0)
+}
+
+fn literal(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
 }
 
 fn pattern(s: &str) -> Option<Finder<'_>> {
@@ -310,6 +339,7 @@ fn native_pipeline(cat: bool, path: &str, needle: &str, count: bool) -> io::Resu
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8)
 }
 
+#[derive(Clone, Copy)]
 enum Mode {
     Print,
     Number,
@@ -317,15 +347,31 @@ enum Mode {
     Wc,
 }
 fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) -> io::Result<u8> {
-    let mut matches = 0u64;
-    let mut index = 0u64;
-    chunks(input, |mut buf| {
+    let mut search = Search::default();
+    chunks(input, |buf| search.scan(buf, &finder, mode, out))?;
+    search.finish(mode, out)
+}
+
+#[derive(Default)]
+struct Search {
+    matches: u64,
+    index: u64,
+}
+
+impl Search {
+    fn scan(
+        &mut self,
+        mut buf: &[u8],
+        finder: &Finder<'_>,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
         while let Some(hit) = finder.find(buf) {
-            matches += 1;
+            self.matches += 1;
             let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);
             if matches!(mode, Mode::Number) {
-                index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;
-                write!(out, "{index}:")?;
+                self.index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;
+                write!(out, "{}:", self.index)?;
             }
             if matches!(mode, Mode::Print | Mode::Number) {
                 let start = memrchr(b'\n', &buf[..hit]).map_or(0, |i| i + 1);
@@ -337,16 +383,20 @@ fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) 
             buf = &buf[end..];
         }
         if matches!(mode, Mode::Number) {
-            index += memchr_iter(b'\n', buf).count() as u64;
+            self.index += memchr_iter(b'\n', buf).count() as u64;
         }
         Ok(())
-    })?;
-    match mode {
-        Mode::Wc => writeln!(out, " {matches:7}")?,
-        Mode::Count => writeln!(out, "{matches}")?,
-        _ => {}
     }
-    Ok(u8::from(matches == 0 && !matches!(mode, Mode::Wc)))
+
+    fn finish(self, mode: Mode, out: &mut impl Write) -> io::Result<u8> {
+        let matches = self.matches;
+        match mode {
+            Mode::Wc => writeln!(out, " {matches:7}")?,
+            Mode::Count => writeln!(out, "{matches}")?,
+            _ => {}
+        }
+        Ok(u8::from(matches == 0 && !matches!(mode, Mode::Wc)))
+    }
 }
 
 fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Result<u8> {

@@ -19,6 +19,11 @@ ENV = {
     "GIT_PAGER": "cat",
 }
 COMMANDS = [
+    ["grep", "a"],
+    ["grep", "-n", "a"],
+    ["grep", "-c", "a"],
+    ["grep", "-nF", "."],
+    ["grep", "-cF", "aa"],
     ["grep", "-aF", "a"],
     ["grep", "-aFn", "a"],
     ["grep", "-Fc", "a"],
@@ -171,6 +176,9 @@ class Check(unittest.TestCase):
             ["head", "-n", "-1"],
             ["tail", "-n", "+2"],
             ["grep", "-E", "["],
+            ["grep", "-n", "^a"],
+            ["grep", "-c", "a.*"],
+            ["grep", "-c", "[a-z]"],
             ["cut", "-f", "0"],
             ["sed", "s/a/ä/"],
             ["awk", "{print NF}"],
@@ -219,6 +227,7 @@ class Check(unittest.TestCase):
             [":::"],
             ["git", "add", "in"],
             ["sed", "-i", "", "s/a/z/", "in"],
+            ["grep", "-c", "a.*", "in"],
             ["sed", "s/./z/g", "in"],
             ["sed", "s/a/&&/g", "in"],
             ["awk", "-F", "[: ]", "{print $2}", "in"],
@@ -235,6 +244,11 @@ class Check(unittest.TestCase):
     def test_fast_forms_in_batch(self):
         self.file.write_bytes(b"x\tone:a\nz\ttwo:b\n")
         stages = [
+            ["grep", "one", "in"],
+            ["grep", "-n", "one", "in"],
+            ["grep", "-c", "two", "in"],
+            ["grep", "-nF", "one", "in"],
+            ["grep", "-cF", "two", "in"],
             ["sed", "s/one/three/g", "in"],
             ["sort", "-u", "in"],
             ["awk", "-F:", "{print $2}", "in"],
@@ -348,6 +362,13 @@ class Check(unittest.TestCase):
                 self.assertTrue(err)
         self.file.write_bytes(b"x" * (9 << 20) + b"\0a\n")
         self.compare(["grep", "-F", "a", "in"])
+
+        self.file.write_bytes(b"a\n" * 65536 + b"ax\0last\n")
+        for flag in ("-c", "-Fc"):
+            self.compare(["grep", flag, "a", "in"])
+            code, out, err = invoke([BIN, "batch", "grep", flag, "a", "in"], self.cwd)
+            self.assertEqual((code, out), (2, b""))
+            self.assertTrue(err)
 
     def test_broken_pipe(self):
         self.file.write_bytes(b"ab\n" * 100000)

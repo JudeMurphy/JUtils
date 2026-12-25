@@ -4,9 +4,9 @@
 
 [Quick start](#build-and-use) · [Command support](#compatibility) · [Agent setup](#git-and-agents) · [Benchmarks](#measurements) · [Reproduce the results](#how-to-reproduce)
 
-![JUtils batch throughput versus BSD tools and Apple Git on an M4 at 1, 8, 16 and 30 concurrent jobs.](bench/throughput.svg)
+On an **M4 MacBook Air**, searching a 1.75 MiB source file with `grep -c needle` ran **6.74×** as fast as the previous JUtils and **5.71×** as fast as macOS grep. GNU grep led by 3%. Counting lines, words and bytes on a 112 MiB log ran **13.02×** as fast as macOS `wc`. [See all 12 comparisons](#measurements) or [explore the earlier 13-tool matrix](#utility-throughput).
 
-On an **M4 MacBook Air**, a workflow with two Git reads and seven batched file operations ran **3.22×** as fast as stock macOS tools at one job. At 30 jobs the batch completed **83.08 workflows per second** against **50.18** for the stock tools and **84.76** for the previous JUtils build. [See the workflow](#nine-command-sequence) and [per-command results](#utility-throughput).
+![JUtils and GNU grep throughput on the M4. JUtils reached 0.97×, 1.03×, 1.03× and 1.02× the GNU rate at 1, 8, 16 and 30 jobs.](bench/search.svg)
 
 ## Build and use
 
@@ -60,13 +60,14 @@ The [release script](scripts/release.sh) remaps build paths and sets a content-d
 
 ## Compatibility
 
-**Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The same prefix rule applies to the other utilities. A missing executable returns 127.
+**Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes nonliteral regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The same prefix rule applies to the other utilities. A missing executable returns 127.
 
 The Rust paths below expect a single regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. Text and directory operations require `LC_ALL=C` or `LC_ALL=POSIX`. Byte copies, line numbering, `head`, `tail` and `wc` counts that omit words also work without that override.
 
 | Command form | What runs in Rust |
 | --- | --- |
-| `grep -aF TEXT FILE` | Fixed nonempty literal without a leading dash or newline. Also `-Fa`, `-aFn`, `-aFc`. The `-F`, `-Fn`, `-Fc` forms require bounded text. |
+| `grep -aF TEXT FILE` | Fixed nonempty literal without a leading dash or newline. Also `-Fa`, `-aFn`, `-aFc`. The `-F`, `-Fn`, `-nF`, `-Fc` and `-cF` forms require bounded text. |
+| `grep TEXT FILE` | Also `-n` and `-c`. On bounded text, a nonempty literal can contain ASCII letters, digits, spaces, underscores and hyphens, with no leading hyphen. |
 | `cut -d : -f 2 FILE` | One non-LF byte delimiter, one field from 1 through 2048. Also `-d: -f2`, `-f 2` and `-f2` (default tab). |
 | `head [-n N] FILE`, `tail [-n N] FILE` | Positive decimal counts, default 10. Tail scans backward. Both count blocks for deep ranges. |
 | `cat [-n] FILE` | Byte copy or BSD line numbering, including blank lines |
@@ -80,7 +81,7 @@ The Rust paths below expect a single regular file or directory, non-terminal std
 | `tr : , < FILE` | Single literal byte to byte, or the exact ASCII pairs `a-z A-Z` and `A-Z a-z`, with regular stdin. |
 | `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 on bounded text. Default whitespace or a single explicit `-F` separator from colon, comma, semicolon, vertical bar, slash or equals. Both `-F:` and `-F :` work. |
 
-**Bounded text** means at most 32 MiB with no NUL bytes. These commands can buffer the whole input per process to decide whether to delegate before emitting output. Sort also allocates a line index. Directory listings accept up to 65,536 selected names. Non-UTF-8 arguments and special inputs generally use native tools.
+**Bounded text** means at most 32 MiB with no NUL bytes. These commands can buffer the whole input per process to decide whether to delegate before emitting output. For counts, grep checks for NULs while scanning and waits for EOF before printing. Sort also allocates a line index. Directory listings accept up to 65,536 selected names. Non-UTF-8 arguments and special inputs generally use native tools.
 
 ### Batch short reads
 
@@ -135,6 +136,8 @@ Literal substitution scans for non-overlapping matches across the file and copie
 
 For deep ranges, `head`, `tail` and `sed` count newlines in whole blocks and locate individual line breaks at the boundaries. When neighboring lines frequently match in a sample, `sort` sorts repeated runs together and emits every original copy.
 
+Word counting tracks the whitespace boundary between blocks and counts newlines in the same pass. It uses NEON on ARM64, SSE2 on x86_64 and a scalar loop for remaining bytes.
+
 Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
 
 </details>
@@ -143,13 +146,40 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 **Test machine** · Apple M4 MacBook Air (Mac16,13) · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · Xcode 26.4 · SDK 26.4
 
-The universal binary ran natively on ARM64 on December 24, 2026 against the [previous build](https://github.com/JudeMurphy/JUtils/commit/39e70c55af729204e0c0ff6ec7b627a68e00c7aa). The baseline matched that commit’s published SHA-256 hashes. All fixtures are generated. Results describe this one Mac and these exact command forms.
+Both universal builds ran their ARM64 slices on December 24, 2026. The [previous release](https://github.com/JudeMurphy/JUtils/commit/06f972160ee68bcd5f7ab403cc051ba0d9ef32a7) matched its published SHA-256. These results cover the changed search and word counting paths and a streaming control. **3× is a per-workload target.**
 
-**3× is a target for each workload.** At one job, `awk -F:` reached **5.51×** the fastest competing throughput and literal `sed` reached **3.41×**. Both cleared 3× through 30 jobs. Unique sorting reached **2.26×** against uutils and **3.53×** against the previous JUtils. On 28 MiB, range selection with `sed` reached 11.86× the faster of BSD and GNU sed. Fixed-string `grep` managed 0.45× GNU grep’s throughput. BSD also won the one-job `head`, `tail` and `cat` cases.
+### Search and word counts
 
-[New command forms](bench/m4-records.csv) · [All changes](#changes-since-39e70c5) · [Full matrix](bench/m4.csv) · [Additional forms](bench/m4-extra.csv) · [Parallel runs](bench/m4-parallel.csv) · [Large files](bench/m4-large.csv) · [Startup](bench/m4-startup.csv)
+Plain, numbered and count-only literal searches improved **6.64–6.74×** at one job. On 28 MiB, `grep -Fc` cut peak child memory from **29.7 MiB to 1.7 MiB**. GNU grep won the single-job searches. Streaming `grep -aF` was essentially flat at one job and fell 2% at 30 jobs. Default `wc` reached 2.96× the previous speed on 112 MiB.
+
+The first five values are invocations per second at one job. **vs best** divides JUtils throughput by the fastest competitor at one job. The final four ratios compare with the previous JUtils at each concurrency. Below 1× means slower. A dash marks an unmeasured case. `code` is 1.75 MiB, `large` is 28 MiB and `logs` is four copies of `large`. Only BSD wc matched the exact output padding. Timed output goes to `/dev/null`, which may let some tools skip work.
+
+[Search](bench/m4-scans.csv) · [Parallel search](bench/m4-scans-parallel.csv) · [Word counts](bench/m4-words.csv) · [Parallel word counts](bench/m4-words-parallel.csv) · [Method and versions](#how-to-reproduce)
 
 <!-- results -->
+
+| Command | BSD | GNU | rg | Previous | JUtils | vs best | 1 job | 8 jobs | 16 jobs | 30 jobs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `grep needle code` | 107.5 | 634.5 | 338.7 | 94.2 | 625.9 | 0.99× | 6.65× | 6.26× | 6.88× | 6.59× |
+| `grep -n needle code` | 105.1 | 637.9 | 296.8 | 92.0 | 610.9 | 0.96× | 6.64× | 6.59× | 6.57× | 6.91× |
+| `grep -c needle code` | 111.5 | 654.8 | 319.6 | 94.4 | 636.6 | 0.97× | 6.74× | 7.39× | 7.42× | 7.32× |
+| `grep -Fc needle large` | 7.6 | 661.4 | 171.1 | 150.5 | 254.9 | 0.39× | 1.69× | 2.52× | 2.43× | 2.55× |
+| `grep -Fn needle large` | 7.3 | 663.5 | 149.0 | 138.6 | 151.3 | 0.23× | 1.09× | 1.05× | 1.05× | 1.04× |
+| `grep -aF needle large` | 8.0 | 674.3 | 193.9 | 276.5 | 275.9 | 0.41× | 1.00× | 1.00× | 1.00× | 0.98× |
+| `wc -w code` | 210.2 | — | — | 430.9 | 470.1 | 2.24× | 1.09× | 1.16× | 1.17× | 1.20× |
+| `wc -w large` | 17.5 | — | — | 93.6 | 168.0 | 9.62× | 1.79× | 2.25× | 2.23× | 2.03× |
+| `wc -w logs` | 6.0 | — | — | 29.8 | 82.0 | 13.67× | 2.75× | — | — | — |
+| `wc code` | 303.5 | — | — | 542.1 | 678.8 | 2.24× | 1.25× | 1.19× | 1.23× | 1.19× |
+| `wc large` | 25.6 | — | — | 99.9 | 222.2 | 8.69× | 2.22× | 2.35× | 2.31× | 2.23× |
+| `wc logs` | 6.4 | — | — | 28.3 | 83.9 | 13.02× | 2.96× | — | — | — |
+
+## Earlier measurements at 06f9721
+
+The chart and tables below compare [06f9721](https://github.com/JudeMurphy/JUtils/commit/06f9721) with 39e70c5 and the tools available on the same M4. They predate the search and word counting changes above.
+
+![JUtils batch throughput versus BSD tools and Apple Git at 1, 8, 16 and 30 jobs.](bench/throughput.svg)
+
+[Full matrix](bench/m4.csv) · [Additional forms](bench/m4-extra.csv) · [Parallel runs](bench/m4-parallel.csv) · [Large files](bench/m4-large.csv) · [Records](bench/m4-records.csv) · [Startup](bench/m4-startup.csv)
 
 ### Nine-command sequence
 
@@ -320,6 +350,24 @@ Use Python 3.10 or newer and build the universal binary with the [release instru
 cargo build --locked --release --example measure
 export JUTILS="$PWD/dist/jutils"
 baseline=$(mktemp -d "$PWD/target/previous.XXXXXX")
+git archive 06f9721 | tar -xf - -C "$baseline"
+(cd "$baseline" && ./scripts/release.sh && cd dist && shasum -a 256 -c ../bench/m4-SHA256SUMS)
+python3 bench/run.py --words --baseline "$baseline/dist/jutils" --jobs 1 --out target/words.csv
+python3 bench/run.py --scans --baseline "$baseline/dist/jutils" --jobs 1 --out target/scans.csv
+python3 bench/run.py --words --baseline "$baseline/dist/jutils" --jobs 8 16 30 \
+  --only words-code counts-code words-large counts-large --out target/words-parallel.csv
+python3 bench/run.py --scans --baseline "$baseline/dist/jutils" --jobs 8 16 30 --out target/scans-parallel.csv
+```
+
+<details>
+<summary>Reproduce the earlier 13-tool matrix</summary>
+
+Use a separate checkout at `06f9721` and build its universal binary before running these commands.
+
+```sh
+cargo build --locked --release --example measure
+export JUTILS="$PWD/dist/jutils"
+baseline=$(mktemp -d "$PWD/target/previous.XXXXXX")
 git archive 39e70c5 | tar -xf - -C "$baseline"
 (cd "$baseline" && ./scripts/release.sh && cd dist && shasum -a 256 -c ../bench/m4-SHA256SUMS)
 python3 bench/run.py --baseline "$baseline/dist/jutils" --out target/bench.csv
@@ -332,6 +380,8 @@ python3 bench/run.py --baseline "$baseline/dist/jutils" --only tr --jobs 16 --ba
 python3 bench/run.py --baseline "$baseline/dist/jutils" --only sequence --jobs 8 --batches 7 --rounds 5 --out target/sequence8-repeat.csv
 ```
 
+</details>
+
 Omit `--baseline` to measure only current tools. Run the two extra suites separately to reproduce the recorded shuffle order. The [driver](bench/run.py) discovers optional competitors on PATH using Homebrew names such as `gcut`, `uu-cut`, `rg` and `fd`, or locally extracted bottles under `target/competitors/FORMULA/VERSION/bin`. Match versions for comparable runs. The measured versions were macOS BSD tools (grep 2.6.0-FreeBSD, awk 20200816), Apple Git 2.50.1 (Apple Git-155), Homebrew Git 2.56.1, GNU Coreutils 9.13, grep 3.12, sed 4.10, findutils 4.11.0, gawk 5.4.2, uutils 0.13.0, ripgrep 16.0.0 and fd 10.5.2.
 
 1. A seeded fixture duplicates 16,384 source-like records in pairs, matches every 127th pair, and appends one changed line after a Git commit. The main tree has 512 files. The additional forms use `wide` with 8,192 files, `code` with 1.75 MiB of source, `large` with 16 copies of the original source (28 MiB), and `lines` with ten million newline bytes for wide count columns and dense line scans. GNU and uutils counts are excluded because their padding differs.
@@ -340,7 +390,7 @@ Omit `--baseline` to measure only current tools. Run the two extra suites separa
 4. Throughput divides total completions by combined elapsed batch time. Speedup divides JUtils throughput by the reference rate. p95 uses nearest rank. Darwin `wait4` supplies user plus system CPU and the maximum RSS of any one child, excluding harness and aggregate concurrent memory. The first observation is repeated across job rows for context. Small differences may be noise.
 5. The [startup experiment](bench/startup.py) runs 20 pairs per concurrency using fresh executable copies written with `F_NOCACHE`, then the same paths warm. This is a cold-executable proxy for JUtils and may include macOS security checks. macOS terminated a fresh copy of the system cat executable, so only installed BSD timings are shown. System, dyld and storage caches remain uncontrolled. No reboot or system-wide cache purge was performed.
 
-After repeating the full protocol, refresh the six suite CSVs and both longer retests and run `python3 bench/report.py` to regenerate the chart and tables. Check the highlights against the new data. [Earlier measurements and longer retests](https://github.com/JudeMurphy/JUtils/blob/39e70c55af729204e0c0ff6ec7b627a68e00c7aa/README.md#measurements) belong to the previous build.
+To refresh the search and count tables, copy the four CSVs from `target/` to the matching `bench/m4-*.csv` files and run `python3 bench/report.py`. Keep the archived CSVs together and check the prose against the new results.
 
 ## Verification
 
@@ -354,4 +404,4 @@ cargo test --locked
 JUTILS=dist/jutils FUZZ=125 SEED=4903 python3 tests/differential.py
 ```
 
-Rust tests exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.py) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
+Rust tests compare word and line counts for every pair of byte values across eight block sizes. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.py) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
