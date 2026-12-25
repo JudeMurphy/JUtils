@@ -1,0 +1,324 @@
+"""macOS process benchmark. Run from the checkout after building the release and measure example."""
+
+import argparse
+import csv
+import math
+import os
+import random
+import shutil
+import statistics
+import subprocess as sp
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+J = str(Path(os.getenv("JUTILS", ROOT / "target/release/jutils")).resolve())
+MEASURE = ROOT / "target/release/examples/measure"
+APPLE = "/usr/bin/git"
+XCODE = "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
+GIT = shutil.which("git")
+ENV = {
+    "PATH": os.environ["PATH"],
+    "LC_ALL": "C",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_PAGER": "cat",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_AUTHOR_DATE": "2025-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2025-01-01T00:00:00Z",
+}
+COMMANDS = {
+    "grep": ["-aF", "needle", "code"],
+    "cut": ["-d", ":", "-f", "2", "code"],
+    "head": ["-n", "100", "code"],
+    "tail": ["-n", "100", "code"],
+    "cat": ["code"],
+    "sed": ["-n", "30,100p", "code"],
+    "ls": ["-1", "tree"],
+    "find": ["tree", "-maxdepth", "1", "-type", "f", "-print"],
+    "wc": ["-l", "lines"],
+    "sort": ["code"],
+    "uniq": ["code"],
+    "tr": [":", ","],
+    "awk": ["{print $1}", "code"],
+}
+READS = dict(
+    status=["--porcelain"],
+    diff=["--", "code"],
+    log=["-1", "--format=%s"],
+    show=["HEAD:code"],
+    grep=["-F", "needle", "--", "code"],
+    **{"cat-file": ["-p", "HEAD:code"]},
+)
+
+
+def fixture():
+    Path("tree").mkdir()
+    for i in range(512):
+        Path(f"tree/file{i:03}.rs").touch()
+    rng = random.Random(71)
+    with open("code", "wb") as f:
+        for i in range(16384):
+            kind = "needle" if i % 127 == 0 else "source"
+            line = f"{kind} module_{rng.randrange(20000):05}:pub fn read_{i:05}() -> usize {{ 42 }}\n"
+            f.write(line.encode() * 2)
+    Path("lines").write_bytes(b"\n" * 10000000)
+    Path("empty").touch()
+    with open("large", "wb") as f:
+        f.writelines(Path("code").read_bytes() for _ in range(16))
+    for args in (
+        ["init", "-q"],
+        ["add", "code", "tree"],
+        [
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ):
+        sp.run([GIT, *args], check=True, env=ENV)
+    with open("code", "ab") as f:
+        f.write(b"changed module:end\n")
+
+
+def which(name):
+    local = list((ROOT / "target/competitors").glob(f"*/*/bin/{name}"))
+    return str(local[0]) if len(local) == 1 else shutil.which(name)
+
+
+def plans():
+    yield "startup", {"BSD": ["/bin/cat", "empty"], "JUtils": [J, "cat", "empty"]}
+    for cmd, args in COMMANDS.items():
+        native = ("/bin/" if cmd in ("ls", "cat") else "/usr/bin/") + cmd
+        variants = {"BSD": [native, *args], "JUtils": [J, cmd, *args]}
+        for label, prefix in [("GNU", "g"), ("uutils", "uu-")]:
+            other = which(prefix + cmd)
+            if other and cmd != "wc":
+                variants[label] = [other, *args]
+        if cmd == "grep" and which("rg"):
+            variants["rg"] = [
+                which("rg"),
+                "--no-config",
+                "--no-heading",
+                "--no-filename",
+                "--color=never",
+                "-aF",
+                "needle",
+                "code",
+            ]
+        if cmd == "find" and which("fd"):
+            variants["fd"] = [
+                which("fd"),
+                "-j1",
+                "--hidden",
+                "--no-ignore",
+                "--color",
+                "never",
+                "--max-depth",
+                "1",
+                "--type",
+                "f",
+                ".",
+                "tree",
+            ]
+        yield cmd, variants
+    yield (
+        "pipeline",
+        {
+            "BSD": [
+                "/bin/cat",
+                "code",
+                "|",
+                "/usr/bin/grep",
+                "-aF",
+                "needle",
+                "|",
+                "/usr/bin/wc",
+                "-l",
+            ],
+            "JUtils": [
+                J,
+                "pipe",
+                "cat",
+                "code",
+                "::",
+                "grep",
+                "-aF",
+                "needle",
+                "::",
+                "wc",
+                "-l",
+            ],
+        },
+    )
+    for cmd, args in READS.items():
+        variants = {
+            "Apple": [APPLE, cmd, *args],
+            "JUtils": [J, "apple-git", cmd, *args],
+            "PATH": [GIT, cmd, *args],
+            "pass": [J, "git", cmd, *args],
+        }
+        if Path(XCODE).is_file():
+            variants["Xcode"] = [XCODE, cmd, *args]
+        yield "git-" + cmd, variants
+
+
+def verify(plan, input_file):
+    # Check all stage statuses and stderr outside timing. No shell expansion.
+    procs = []
+    with open(input_file, "rb") as source:
+        stdin = source
+        while plan:
+            end = plan.index("|") if "|" in plan else len(plan)
+            proc = sp.Popen(
+                plan[:end], env=ENV, stdin=stdin, stdout=sp.PIPE, stderr=sp.PIPE
+            )
+            if stdin != source:
+                stdin.close()
+            stdin = proc.stdout
+            procs.append(proc)
+            plan = plan[end + 1 :]
+        data, err = proc.communicate(timeout=30)
+        if proc.returncode or err:
+            raise RuntimeError((proc.args, proc.returncode, err))
+        for child in procs[:-1]:
+            err = child.stderr.read()
+            if child.wait(timeout=30) or err:
+                raise RuntimeError((child.args, child.returncode, err))
+    return data
+
+
+def measure(jobs, rounds, input_file, plan):
+    raw = sp.check_output(
+        [MEASURE, str(jobs), str(rounds), input_file, *plan], env=ENV, text=True
+    )
+    elapsed, *rows = raw.splitlines()
+    return float(elapsed), [tuple(map(float, r.split())) for r in rows]
+
+
+def run(args, writer):
+    matrix = dict(plans())
+    if args.large:
+        matrix = {
+            "large-" + cmd: {
+                key: ["large" if x == "code" else x for x in plan]
+                for key, plan in matrix[cmd].items()
+            }
+            for cmd in ("grep", "cut", "tr", "sed")
+        }
+    seq = [
+        "git-status",
+        "git-diff",
+        "grep",
+        "head",
+        "sed",
+        "cut",
+        "tail",
+        "find",
+        "pipeline",
+    ]
+    if not args.large:
+        matrix["sequence"] = {}
+    for variant in [] if args.large else ["BSD", "JUtils", "direct"]:
+        plan = []
+        for name in seq:
+            if plan:
+                plan.append(";")
+            options = matrix[name]
+            key = "JUtils" if variant == "JUtils" else "BSD"
+            if name.startswith("git-") and variant != "JUtils":
+                key = "Xcode" if variant == "direct" and "Xcode" in options else "Apple"
+            plan.extend(options[key])
+        matrix["sequence"][variant] = plan
+
+    rng = random.Random(431)
+    for name, variants in matrix.items():
+        input_file = {"tr": "code", "large-tr": "large"}.get(name, "/dev/null")
+        if args.only and name not in args.only and "sequence" not in args.only:
+            continue
+        first = {}
+        for label, plan in variants.items():
+            # A first observation per plan, without claiming OS cache eviction.
+            first[label] = measure(1, 1, input_file, plan)[1][0][0]
+            if name == "sequence":
+                continue
+            value = verify(plan, input_file)
+            if name == "find":
+                value = sorted(value.splitlines())
+            if label == next(iter(variants)):
+                expected = value
+            elif value != expected:
+                raise ValueError((name, label, str(value[:80]), str(expected[:80])))
+        if args.only and name not in args.only:
+            continue
+        for jobs in args.jobs:
+            batches = {k: [] for k in variants}
+            order = list(variants)
+            for _ in range(args.batches):
+                rng.shuffle(order)
+                for label in order:
+                    rounds = max(args.rounds, math.ceil(10 / jobs))
+                    batches[label].append(
+                        measure(jobs, rounds, input_file, variants[label])
+                    )
+            rates = {}
+            for label, series in batches.items():
+                samples = [x for _, rows in series for x in rows]
+                latency, cpu, rss = zip(*samples)
+                rates[label] = len(samples) / sum(t for t, _ in series)
+                writer.writerow(
+                    [
+                        name,
+                        label,
+                        jobs,
+                        len(samples),
+                        round(first[label], 4),
+                        round(rates[label], 3),
+                        round(statistics.median(latency), 4),
+                        round(sorted(latency)[math.ceil(0.95 * len(latency)) - 1], 4),
+                        round(statistics.mean(cpu), 4),
+                        int(max(rss)),
+                    ]
+                )
+            print(
+                name,
+                jobs,
+                " ".join(f"{k}={v:.1f}" for k, v in rates.items()),
+                flush=True,
+            )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--jobs", nargs="+", type=int, default=[1, 8, 16, 30])
+    parser.add_argument("--batches", type=int, default=3)
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--large", action="store_true")
+    parser.add_argument("--only", nargs="+")
+    parser.add_argument("--out", type=Path, default=ROOT / "target/bench.csv")
+    args = parser.parse_args()
+    with (
+        args.out.open("w") as output,
+        tempfile.TemporaryDirectory(dir=ROOT / "target") as folder,
+    ):
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerow(
+            [
+                "case",
+                "variant",
+                "jobs",
+                "samples",
+                "first_ms",
+                "per_sec",
+                "p50_ms",
+                "p95_ms",
+                "mean_cpu_ms",
+                "max_rss_bytes",
+            ]
+        )
+        os.chdir(folder)
+        fixture()
+        run(args, writer)

@@ -1,0 +1,354 @@
+use crate::files::{Outcome, blocks, number, regular};
+use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
+use std::{
+    env,
+    fs::File,
+    io::{self, Read, Write},
+};
+
+pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
+    match (tool, args) {
+        ("grep", [flag, needle, path])
+            if matches!(
+                *flag,
+                "-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc"
+            ) =>
+        {
+            let finder = pattern(needle)?;
+            let f = regular(path)?;
+            let mode = if flag.ends_with('n') {
+                Mode::Number
+            } else if flag.ends_with('c') {
+                Mode::Count
+            } else {
+                Mode::Print
+            };
+            if flag.contains('a') {
+                Some(grep(f, finder, mode, out))
+            } else {
+                let text = text(f)?;
+                Some(grep(&text[..], finder, mode, out))
+            }
+        }
+        ("cut", ["-d", sep, "-f", field, path]) if sep.len() == 1 && *sep != "\n" => {
+            let field = number(field)?;
+            if field > 2048 {
+                return None;
+            }
+            let sep = sep.as_bytes()[0];
+            Some(cut(regular(path)?, sep, field, out))
+        }
+        ("awk", [program, path]) if !path.contains('=') && !path.starts_with("/dev/") => {
+            let field = number(program.strip_prefix("{print $")?.strip_suffix('}')?)?;
+            if field > 99 || program.starts_with("{print $0") {
+                return None;
+            }
+            let data = text(regular(path)?)?;
+            Some(awk(&data, field, out))
+        }
+        ("sort", [path]) | ("sort", ["-r", path]) => {
+            let data = text(regular(path)?)?;
+            if memchr_iter(b'\n', &data).count() > 500_000 {
+                return None;
+            }
+            let mut lines: Vec<_> = split(&data).map(body).collect();
+            lines.sort_unstable();
+            if args.len() == 2 {
+                lines.reverse();
+            }
+            Some(
+                lines
+                    .into_iter()
+                    .try_for_each(|line| {
+                        out.write_all(line)?;
+                        out.write_all(b"\n")
+                    })
+                    .map(|_| 0),
+            )
+        }
+        ("uniq", [path]) | ("uniq", ["-c", path]) => {
+            let data = text(regular(path)?)?;
+            Some(uniq(&data, args.len() == 2, out))
+        }
+        _ => None,
+    }
+}
+
+// These BSD tools have different NUL conventions. Decide before emitting a byte.
+fn text(f: File) -> Option<Vec<u8>> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    let size = f.metadata().ok()?.len();
+    if size > MAX {
+        return None;
+    }
+    let mut data = Vec::with_capacity(size as usize + 1);
+    f.take(MAX + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= MAX as usize && memchr(0, &data).is_none()).then_some(data)
+}
+
+fn body(row: &[u8]) -> &[u8] {
+    row.strip_suffix(b"\n").unwrap_or(row)
+}
+
+fn split(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut next = 0;
+    memchr_iter(b'\n', data)
+        .map(|i| i + 1)
+        .chain(std::iter::once(data.len()))
+        .filter_map(move |end| {
+            let row = &data[next..end];
+            next = end;
+            (!row.is_empty()).then_some(row)
+        })
+}
+
+// Hand over complete records in blocks. Only a record straddling reads is copied.
+fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut pending = Vec::new();
+    blocks(input, |buf| {
+        let mut rest = &buf[..];
+        if !pending.is_empty() {
+            let n = memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
+            pending.extend_from_slice(&rest[..n]);
+            if !pending.ends_with(b"\n") {
+                return Ok(());
+            }
+            emit(&pending)?;
+            pending.clear();
+            rest = &rest[n..];
+        }
+        if let Some(end) = memrchr(b'\n', rest) {
+            emit(&rest[..=end])?;
+            rest = &rest[end + 1..];
+        }
+        pending.extend_from_slice(rest);
+        Ok(())
+    })?;
+    if !pending.is_empty() {
+        emit(&pending)?;
+    }
+    Ok(())
+}
+
+fn cut(input: File, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u8> {
+    chunks(input, |buf| {
+        for row in split(buf) {
+            let line = body(row);
+            let mut delimiters = memchr_iter(sep, line).peekable();
+            if delimiters.peek().is_none() {
+                out.write_all(row)?;
+                continue;
+            }
+            let start = if field == 1 {
+                0
+            } else {
+                delimiters.nth(field - 2).map_or(line.len(), |i| i + 1)
+            };
+            let end = delimiters.next().unwrap_or(line.len());
+            out.write_all(&line[start..end])?;
+            out.write_all(b"\n")?;
+        }
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+fn pattern(s: &str) -> Option<Finder<'_>> {
+    if s.is_empty()
+        || s.starts_with('-')
+        || s.contains('\n')
+        || env::var_os("GREP_OPTIONS").is_some()
+    {
+        return None;
+    }
+    Some(Finder::new(s))
+}
+
+pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
+    let (needle, path, mode) = match args {
+        ["grep", "-aF", n, p, "::", "wc", "-l"]
+        | ["cat", p, "::", "grep", "-aF", n, "::", "wc", "-l"] => (*n, *p, Mode::Wc),
+        ["cat", p, "::", "grep", "-aF", n] => (*n, *p, Mode::Print),
+        _ => return None,
+    };
+    if c && env::var_os("COMMAND_MODE").is_none()
+        && let Some(finder) = pattern(needle)
+        && let Some(file) = regular(path)
+    {
+        return Some(grep(file, finder, mode, out));
+    }
+    if path.starts_with('-') && path != "-" || needle.starts_with('-') {
+        return None;
+    }
+    Some(native_pipeline(
+        args[0] == "cat",
+        path,
+        needle,
+        matches!(mode, Mode::Wc),
+    ))
+}
+
+// Restrict fallback to the same grammar, including when a literal operand is "::".
+fn native_pipeline(cat: bool, path: &str, needle: &str, count: bool) -> io::Result<u8> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    let mut grep = Command::new("/usr/bin/grep");
+    grep.args(["-aF", needle]);
+    if count {
+        grep.stdout(Stdio::piped());
+    }
+    let mut source = if cat {
+        let mut child = Command::new("/bin/cat")
+            .arg(path)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        grep.stdin(child.stdout.take().unwrap());
+        Some(child)
+    } else {
+        grep.arg(path);
+        None
+    };
+    let result = (|| {
+        let mut filter = grep.spawn()?;
+        if !count {
+            return filter.wait();
+        }
+        let status = Command::new("/usr/bin/wc")
+            .arg("-l")
+            .stdin(filter.stdout.take().unwrap())
+            .status();
+        filter.wait()?;
+        status
+    })();
+    drop(grep);
+    if let Some(child) = &mut source {
+        child.wait()?;
+    }
+    let status = result?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8)
+}
+
+enum Mode {
+    Print,
+    Number,
+    Count,
+    Wc,
+}
+fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) -> io::Result<u8> {
+    let mut matches = 0u64;
+    let mut index = 0u64;
+    chunks(input, |mut buf| {
+        while let Some(hit) = finder.find(buf) {
+            matches += 1;
+            let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);
+            if matches!(mode, Mode::Number) {
+                index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;
+                write!(out, "{index}:")?;
+            }
+            if matches!(mode, Mode::Print | Mode::Number) {
+                let start = memrchr(b'\n', &buf[..hit]).map_or(0, |i| i + 1);
+                out.write_all(&buf[start..end])?;
+                if buf[end - 1] != b'\n' {
+                    out.write_all(b"\n")?;
+                }
+            }
+            buf = &buf[end..];
+        }
+        if matches!(mode, Mode::Number) {
+            index += memchr_iter(b'\n', buf).count() as u64;
+        }
+        Ok(())
+    })?;
+    match mode {
+        Mode::Wc => writeln!(out, " {matches:7}")?,
+        Mode::Count => writeln!(out, "{matches}")?,
+        _ => {}
+    }
+    Ok(u8::from(matches == 0 && !matches!(mode, Mode::Wc)))
+}
+
+fn awk(data: &[u8], field: usize, out: &mut impl Write) -> io::Result<u8> {
+    for row in split(data) {
+        let word = body(row)
+            .split(|x| matches!(x, b' ' | b'\t'))
+            .filter(|s| !s.is_empty())
+            .nth(field - 1);
+        out.write_all(word.unwrap_or_default())?;
+        out.write_all(b"\n")?;
+    }
+    Ok(0)
+}
+
+fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
+    let mut rows = split(data).peekable();
+    while let Some(row) = rows.next() {
+        let mut n = 1;
+        while rows.next_if(|next| body(next) == body(row)).is_some() {
+            n += 1;
+        }
+        if count {
+            write!(out, "{n:4} ")?;
+        }
+        out.write_all(row)?;
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_match_reference_for_every_short_input() {
+        for n in 0..=7 {
+            for mut bits in 0..4usize.pow(n) {
+                let bytes: Vec<_> = (0..n)
+                    .map(|_| {
+                        let byte = b"\na\0b"[bits % 4];
+                        bits /= 4;
+                        byte
+                    })
+                    .collect();
+                let lines = bytes.split_inclusive(|&b| b == b'\n');
+                assert!(split(&bytes).eq(lines.clone()));
+                let mut expected = Vec::new();
+                for (i, row) in lines.enumerate() {
+                    if row.windows(2).any(|pair| pair == b"ab") {
+                        write!(expected, "{}:", i + 1).unwrap();
+                        expected.extend_from_slice(row);
+                        if !row.ends_with(b"\n") {
+                            expected.push(b'\n');
+                        }
+                    }
+                }
+                let mut actual = Vec::new();
+                let status =
+                    grep(&bytes[..], Finder::new("ab"), Mode::Number, &mut actual).unwrap();
+                assert_eq!(status, u8::from(expected.is_empty()));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn read_errors_are_not_eof() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failure"))
+            }
+        }
+        let mut output = vec![];
+        let input = (&b"first\n"[..]).chain(Broken);
+        assert!(grep(input, Finder::new("first"), Mode::Wc, &mut output).is_err());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn write_error_propagates() {
+        let mut out = &mut [0; 1][..];
+        assert!(grep(&b"abc\n"[..], Finder::new("a"), Mode::Print, &mut out).is_err());
+    }
+}

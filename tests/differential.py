@@ -1,0 +1,265 @@
+"""Run against the host BSD tools. FUZZ controls seeded additional rounds."""
+
+import concurrent.futures
+import os
+import random
+import signal
+import subprocess as sp
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("JUTILS", ROOT / "target/release/jutils")).resolve()
+ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_PAGER": "cat",
+}
+COMMANDS = [
+    ["grep", "-aF", "a"],
+    ["grep", "-aFn", "a"],
+    ["grep", "-Fc", "a"],
+    ["grep", "-F", "."],
+    ["grep", "-aFc", "aa"],
+    ["cut", "-d", ":", "-f", "2"],
+    ["cut", "-d", ":", "-f", "1"],
+    ["head"],
+    ["head", "-n", "2"],
+    ["tail"],
+    ["tail", "-n", "3"],
+    ["cat"],
+    ["sed", "-n", "2,5p"],
+    ["wc", "-l"],
+    ["wc", "-c"],
+    ["wc", "-cl"],
+    ["sort"],
+    ["sort", "-r"],
+    ["uniq"],
+    ["uniq", "-c"],
+    ["awk", "{print $1}"],
+    ["awk", "{print $3}"],
+]
+
+
+def invoke(cmd, cwd, stdin=sp.DEVNULL, env=ENV):
+    proc = sp.run(
+        cmd, cwd=cwd, env=env, stdin=stdin, capture_output=True, check=False, timeout=15
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT / "target")
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+        self.file = self.cwd / "in"
+
+    def compare(self, cmd, *, redirect=False, env=ENV, prefix=()):
+        def run(args):
+            if redirect:
+                with self.file.open("rb") as f:
+                    return invoke(args, self.cwd, f, env)
+            return invoke(args, self.cwd, env=env)
+
+        got = run([BIN, *prefix, *cmd])
+        want = run(["git" if cmd[0] == "apple-git" else cmd[0], *cmd[1:]])
+        if got != want:
+
+            def sample(result):
+                return [
+                    (len(x), x[:80], x[-20:]) if isinstance(x, bytes) else x
+                    for x in result
+                ]
+
+            self.fail(f"{cmd!r} got {sample(got)} expected {sample(want)}")
+
+    def check_bytes(self, data):
+        self.file.write_bytes(data)
+        for cmd in COMMANDS:
+            with self.subTest(cmd=cmd):
+                self.compare(cmd + ["in"])
+        self.compare(["tr", "a", "Z"], redirect=True)
+        self.compare(["wc", "-l"], redirect=True)
+        status, text, err = invoke(["grep", "-aF", "a", "in"], self.cwd)
+        pipe = [BIN, "pipe", "cat", "in", "::", "grep", "-aF", "a"]
+        self.assertEqual(invoke(pipe, self.cwd), (status, text, err))
+        wc = (0, " {:7}\n".format(text.count(b"\n")).encode(), b"")
+        self.assertEqual(invoke(pipe + ["::", "wc", "-l"], self.cwd), wc)
+        self.assertEqual(
+            invoke([BIN, "pipe", "grep", "-aF", "a", "in", "::", "wc", "-l"], self.cwd),
+            wc,
+        )
+
+    def test_examples(self):
+        for data in (
+            b"",
+            b"\n\n",
+            b"a:a\na:a",
+            b"a\x00b:c\x00d\na\n",
+            "a:東京 😃\r\né\ne\u0301\nß".encode(),
+            bytes(range(256)),
+            b"\xfe:\xff\r\na\na\n\na",
+            b"\n  0001 a\t0023\n1e4\n",
+            b"a:b",
+            b"z" * 131071 + b"aa:zz\na\n" + b"a" * 270000 + b"\n",
+        ):
+            with self.subTest(data=data[:16]):
+                self.check_bytes(data)
+
+    def test_fuzz(self):
+        rng = random.Random(int(os.getenv("SEED", "4903")))
+        for i in range(int(os.getenv("FUZZ", "30"))):
+            alphabet = rng.choice(
+                [bytes(range(256)), b":\t\n\naa 0123\r", b"\n:a\x00\xff", b"ab\n"]
+            )
+            data = bytes(rng.choices(alphabet, k=rng.randrange(1, 4096)))
+            with self.subTest(i=i):
+                self.check_bytes(data)
+                bad = "-" + "".join(rng.choices("!?#012", k=5))
+                self.compare(
+                    [
+                        rng.choice(["head", "wc", "cut", "tail", "grep", "uniq"]),
+                        bad,
+                        "in",
+                    ]
+                )
+
+    def test_tree(self):
+        self.file.write_bytes(b"ok\n")
+        for name in (".hidden", "a b", "a\nb", "é", "Z", "-flag"):
+            (self.cwd / name).touch()
+        (self.cwd / "sub").mkdir()
+        (self.cwd / "sub/child").touch()
+        for name, dest in (
+            ("link", "in"),
+            ("gone", "absent"),
+            ("loop", "loop"),
+            ("dir", "sub"),
+        ):
+            (self.cwd / name).symlink_to(dest)
+            self.compare(["cat", name])
+        for directory in [".", "sub", "dir", "gone", "sub/"]:
+            self.compare(["ls", "-1", directory])
+            self.compare(["find", directory, "-maxdepth", "1", "-type", "f", "-print"])
+        self.compare(["cat", "bad\udcff"])
+        self.file.chmod(0)
+        for cmd in COMMANDS:
+            self.compare(cmd + ["in"])
+
+    def test_fallback(self):
+        self.file.write_bytes("a:\nÉ\n".encode())
+        for cmd in [
+            ["head", "-n", "-1"],
+            ["tail", "-n", "+2"],
+            ["grep", "-E", "["],
+            ["cut", "-f", "0"],
+            ["sed", "s/a/ä/"],
+            ["awk", "{print NF}"],
+            ["sort", "-u"],
+            ["wc", "-w"],
+            ["grep", "-i", "A"],
+            ["cat", "-n"],
+        ]:
+            self.compare(cmd + ["in"])
+        for cmd in COMMANDS:
+            self.compare(cmd + ["absent"])
+            self.compare(cmd + ["in"], env=dict(ENV, LC_ALL="en_US.UTF-8"))
+        for stages in [
+            ["cat", "missing", "::", "grep", "-aF", "a"],
+            ["cat", "in", "::", "rm", "in"],
+            ["grep", "-aF", "a", "in", "::", "wc", "-l", "::"],
+        ]:
+            code, out, err = invoke([BIN, "pipe", *stages], self.cwd)
+            self.assertTrue(code and err and not out)
+            self.assertTrue(self.file.exists())
+
+    def test_native_pipe(self):
+        for path in ["missing", "in"]:
+            self.file.write_bytes("été\n".encode())
+            env = dict(ENV, LC_ALL="en_US.UTF-8")
+            for cmd in [
+                ["cat", path, "::", "grep", "-aF", "é"],
+                ["grep", "-aF", "é", path],
+            ]:
+                shell = " ".join(cmd).replace("::", "|") + " | wc -l"
+                want = invoke(["/bin/sh", "-c", shell], self.cwd, env=env)
+                self.assertEqual(
+                    invoke([BIN, "pipe", *cmd, "::", "wc", "-l"], self.cwd, env=env),
+                    want,
+                )
+
+    def test_large_concurrent(self):
+        self.file.write_bytes(b"aa:bb\n" * 1500000)
+        self.compare(["tail", "-n", "50000", "in"])
+        self.compare(["grep", "-Fc", "a", "in"])
+        with concurrent.futures.ThreadPoolExecutor(30) as pool:
+            list(pool.map(self.compare, [["wc", "-l", "in"]] * 30))
+        self.file.write_bytes(b"\n" * 10000000)
+        self.compare(["wc", "-lc", "in"])
+        self.compare(["wc", "-c", "in"])
+        self.file.write_bytes(b"changed")
+        self.compare(["wc", "-l", "in"])
+
+    def test_broken_pipe(self):
+        self.file.write_bytes(b"ab\n" * 100000)
+        for cmd in (
+            ["cat", "in"],
+            ["grep", "-aF", "a", "in"],
+            ["pipe", "cat", "in", "::", "grep", "-aF", "a"],
+        ):
+            with sp.Popen([BIN, *cmd], cwd=self.cwd, env=ENV, stdout=sp.PIPE) as proc:
+                proc.stdout.close()
+                self.assertEqual(proc.wait(timeout=5), -signal.SIGPIPE)
+
+    def test_gnu_dispatch(self):
+        self.file.write_bytes(b"c\nb\na\n")
+        self.assertEqual(invoke([BIN, "--gnu", "sort", "in"], self.cwd)[0], 127)
+        (self.cwd / "gsort").symlink_to("/usr/bin/sort")
+        status, output, err = invoke(
+            [BIN, "--gnu", "sort", "in"], self.cwd, env=dict(ENV, PATH=str(self.cwd))
+        )
+        self.assertEqual((status, output, err), (0, b"a\nb\nc\n", b""))
+
+    def test_boundaries(self):
+        self.file.write_bytes(b"z\n" * 65535 + b"ababa\n\naaaa\r\nab")
+        for flag in ["-aF", "-aFn", "-aFc", "-Fn"]:
+            for needle in ["ab", "aba", "a\r", "aa", "a.b", "é"]:
+                self.compare(["grep", flag, needle, "in"])
+        for cmd in [
+            ["sed", "-n", "2,2p"],
+            ["head", "-n", "65536"],
+            ["cut", "-d", "a", "-f", "2048"],
+        ]:
+            self.compare(cmd + ["in"])
+
+    def test_git(self):
+        for args in [
+            ["init", "-q"],
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "user.name", "test"],
+        ]:
+            self.assertEqual(invoke(["git", *args], self.cwd)[0], 0)
+        self.file.write_bytes(b"first\n")
+        for args in [["add", "in"], ["commit", "-qm", "test"]]:
+            self.assertEqual(invoke([BIN, "git", *args], self.cwd)[0], 0)
+        for text in [b"second\n", b"third\n"]:
+            self.file.write_bytes(text)
+            for cmd in ("git", "apple-git"):
+                for args in [
+                    ["status", "--porcelain"],
+                    ["diff"],
+                    ["log", "-1"],
+                    ["show", "HEAD:in"],
+                    ["grep", "third"],
+                    ["cat-file", "-p", "HEAD"],
+                    ["show", "badrev"],
+                ]:
+                    self.compare([cmd, *args])
+
+
+if __name__ == "__main__":
+    unittest.main()
