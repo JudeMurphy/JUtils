@@ -1,89 +1,57 @@
 ---
 name: jutils
-description: Use JUtils on macOS to compare files, inspect paths, traverse a physical source tree, print numbered excerpts, count matches or combine compatible reads through the CLI or jutils_read MCP tool in an opted-in project.
+description: Use JUtils on macOS for project file searches, numbered excerpts, comparisons, counts and grouped reads. Choose between the jutils_read MCP tool, a persistent jutils-agent worker and the CLI in projects that use JUtils.
 ---
 
 # JUtils
 
-Choose JUtils for multiple path checks, physical directory walks or supported reads of named files. Use `rg` for ignore-aware discovery and `ast-grep` for syntax queries. Use JBash or the project shell for conditions, loops and general pipelines. Use JTerm for requested visible sessions. Prefer direct argv for noninteractive commands. Use `jterm-exec` if the runner requires a JTerm entry point.
+## Choose the least work that preserves the result
 
-Use a trusted project binary or check `command -v jutils` and `jutils --help`. In the JUtils checkout, a trusted `./dist/jutils` or `./target/release/jutils` works too. If unavailable, use the usual tools unless the user specifically needs JUtils. Respect the sandbox and approvals for every underlying command.
+| Need | Use |
+| --- | --- |
+| Independent reads, separate outputs or repeated inspection after edits | Use the approved `jutils_read` tool if exposed. A host with persistent pipes can reuse `jutils-agent` instead. |
+| Several short reads that should stop on failure | `jutils batch` with `:::` between commands. Output is concatenated without separators. |
+| Numbered excerpts or literal search followed by a count | `jutils pipe` with `::` between supported stages. |
+| A single file, path check, transformation or diff | `jutils TOOL ARGS...` or the project's required utility. Use shell builtins for a single `pwd`, `cd` or existence check. |
+| Shell control flow, redirection or individual pipeline statuses | Use JBash if adopted or the specified interpreter. Use JTerm for a requested visible session. |
 
-## Repeated project reads
+Preserve project search rules. Use native `rg` for ignore-aware discovery, `git ls-files` for tracked paths and syntax-aware tools for code structure. Keep each operation within the caller's sandbox, project and approvals. Do not install or configure anything merely to use this skill.
 
-When the host already exposes the approved `jutils_read` MCP tool, send independent reads together in one call. Use a private `jutils-agent` process only when the runner can keep its stdin and stdout open and enforce the same approvals throughout. Keep reads requiring separate approvals separate. Never change host configuration automatically.
+## Ask for just the files and lines you need
+
+Send one tool call with independent reads that may share an approval and a view of the same file. Use argv arrays, never shell strings. For example, locate candidate paths, find literal matches and preview a known file.
 
 ```json
 {"reads":[["index","files","src",".rs"],["index","lines","src","fn run",".rs"],["head","-n","5","README.md"]]}
 ```
 
-Use relative physical paths. The index includes hidden and ignored files and skips symlinks and `.git`. It matches literal text. Leave semantic references to syntax-aware tools. Send a fresh request after each edit. Results are ordered, with a separate status for every read. Check errors, binary `out_hex` and misses. Narrow oversized requests. Never retry writes or bypass authorization on failure.
+- Use relative physical paths. No absolute operands, `..`, symlink traversal, shell, writes, stdin data or native fallback. MCP cannot run Git.
+- Index searches include hidden and ignored files and skip symlinks and `.git`. The optional final path filter is a case-sensitive substring. `index lines` skips NUL-bearing files. Narrow the directory or filter first. Use a second call for ranges that depend on the hits.
+- MCP returns an ordered JSON array as text. Check each row even when another fails. Status 0 means success, 1 a miss or difference, 2 an error. Preserve `out` or decode `out_hex` as bytes. Check top-level errors too.
+- Group compatible reads of one small file. Duplicate reads can share a result. Issue a fresh request after edits. There is no atomic view across files.
 
-MCP accepts no Git, writes or shell commands. Use direct Git for object batches. A trusted runner may explicitly enable Git for the [raw worker protocol](https://github.com/JudeMurphy/JUtils/blob/main/docs/worker.md) when Git and its helpers are approved. A status delta cannot tell whether the contents of an already dirty file changed.
+## Use a persistent worker only when the runner supports it
 
-## Choose a form
+Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset. Send one JSON line, flush, read the matching `id` and inspect `results`. Keep stderr separate. Close stdin and wait when done.
 
-| Need | Use |
-| --- | --- |
-| One read or transformation | `jutils TOOL ARGS...`. Unsupported forms can run the native macOS utility, including its side effects. Use `--gnu` only for requested GNU semantics with the corresponding GNU tool installed. |
-| Print a numbered excerpt | `jutils pipe nl -ba FILE :: sed -n 40,60p` keeps original line numbers. Use `cat -n` instead of `nl -ba` for BSD cat numbering. |
-| Pass matching lines to a count | `pipe` with `::` between stages. It accepts the literal search below, or `cat FILE :: grep -aF TEXT` with an optional final `:: wc -l`. |
-| Compare files | `diff -q A B` for equality, `diff -u A B` for patches. Status 1 means different and stops the batch. Use standalone calls for general patches and Git for repository diffs. |
-| Read a process ID with other checks | `batch ps -p PID -o pid=,ppid=,pgid= ::: head -n 5 FILE`. Use macOS `ps` for a single lookup or a full listing. |
-| Several reads in one process | `batch` with `:::` between commands. It appends output without separators and stops at the first nonzero status. Named files reopen and stdin is shared. |
-| Independent failures or output boundaries | Use the approved worker for supported reads or separate calls. |
-| Separate approvals or an operand equal to `:::` | Use separate calls. Keep ordinary shell pipes for other stages, `pipefail` or per-stage status. |
-
-Capture stdout. Standalone Rust paths and batches expect non-terminal output, UTF-8 arguments and unset `COMMAND_MODE`. Prefer regular files. Set `LC_ALL=C` per command only when byte semantics are right. Preserve the locale for language-sensitive work. Bounded text means at most 32 MiB without NUL bytes.
-
-```sh
-# Find all manifests, including hidden and ignored trees, without following links.
-LC_ALL=C jutils find . -name Cargo.toml -type f
-
-# Inspect a known path. stat reports the link itself when given a symlink.
-LC_ALL=C jutils batch pwd -P ::: stat -f '%N %z %m' src/main.rs ::: \
-  dirname src/main.rs ::: basename -s .rs src/main.rs
-
-# A zero-match count should still let the excerpt run.
-LC_ALL=C jutils batch pipe grep -aF 'fn ' src/main.rs :: wc -l ::: head -n 5 src/main.rs
-
-# Count records including a final unterminated one. wc -l counts only newline bytes.
-LC_ALL=C jutils awk 'END {print NR}' report.txt
-
-# Find a short ASCII literal ignoring case, then inspect a known range separately.
-LC_ALL=C jutils grep -in error report.txt
-LC_ALL=C jutils sed -n 10,30p report.txt
-LC_ALL=C jutils awk 'NR>=9000 && NR<=9020 {print $2}' report.txt
-LC_ALL=C jutils awk '{n+=NF} END {print n+0}' report.txt
-LC_ALL=C jutils sed -n '/^error/p' report.txt
-LC_ALL=C jutils sed -n '/^error/=' report.txt
-LC_ALL=C jutils awk '$1 == "error" {print $2}' report.txt
-LC_ALL=C jutils grep -Fxc 'src/main.rs' paths.txt
+```json
+{"id":1,"reads":[["grep","-Fc","fn ","src/main.rs"],["head","-n","5","src/main.rs"]]}
 ```
 
-For approved in-process reads in byte mode with captured output, JBash can fuse pipelines such as `LC_ALL=C jbash --fuse -c 'find src -name "*.rs" | sort | head -20'`. Keep individual launches when required by the sandbox or audit policy.
+Stay within 128 reads and 64 KiB per request line, 256 KiB per output stream per read and 2 MiB combined string data per multi-read reply. Narrow oversized reads or split independent requests. Never silently truncate or treat failures as empty files.
 
-Use shell builtins for a single `pwd`, `cd` or existence check. Use `realpath` for an existing physical path and `readlink` for the stored target. Use `find DIR -name '*.rs' -type f -print0` with a NUL-aware reader for arbitrary names. Avoid unbounded walks from a home directory when the project root is known.
+Prefer direct Git for object batches. A raw worker started with `--git /absolute/path/to/git` accepts `["git","status"]`, `["git","diff"]` and `["git","diff","--cached"]`. Group objects in one read such as `["git","sizes","HEAD:README.md","HEAD:Cargo.toml"]`. Use `objects` instead of `sizes` for the object bytes. Send `["git","changes"]` alone. It reports status transitions since the previous successful changes request. Re-read the file or diff to detect further edits to an already dirty file. Authorize the entire checkout, environment and helpers first. `--root` sets the working directory and cannot confine Git. See the [worker protocol](https://github.com/JudeMurphy/JUtils/blob/main/docs/worker.md).
 
-Use `batch rg -nF TEXT FILE` for an explicit, unconfigured literal search on one text file. Use native ripgrep for recursive searches, configuration, BOMs or binary files. A standalone piped `jutils rg` also runs ripgrep to preserve closed-pipe handling. See the [agent guide](https://github.com/JudeMurphy/JUtils/blob/main/docs/agent-commands.md) for task examples.
+## Use the CLI for one-off work
 
-For a byte limit, use `LC_ALL=C jutils awk 'length($0)>120 {print NR}' report.txt` to locate overlong lines. Use `'{if(length>max)max=length} END {print max+0}'` for the maximum or `'{n+=length($0)} END {print n+0}'` for the total. These exclude LF but count CR. Preserve the original locale when you need character counts.
+Check the trusted path with `command -v jutils` and its `--help`. In the checkout, builds may be in `dist/` or `target/release/`. A skill does not guarantee a binary or MCP connection. If unavailable, use the usual tools unless JUtils itself was requested.
 
-Use `grep -Fn` for numbered fixed strings or `grep -Fx` to match a complete line. Non-inverted searches can handle larger files with up to 32 MiB of output. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
+```sh
+LC_ALL=C jutils batch stat -f '%N %z' src/main.rs ::: head -n 5 src/main.rs ::: wc -l src/main.rs
+LC_ALL=C jutils pipe nl -ba src/main.rs :: sed -n 40,60p
+LC_ALL=C jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
+```
 
-For large text files, use `grep -Fc needle`, `grep -c '^$'` for empty lines, `grep -c '.'` for nonempty lines, or the record counters below. They stream beyond 32 MiB. Prefer a standalone command when a NUL byte, a record over 32 MiB or more than 2,147,483,647 records could require native fallback.
+Capture stdout. Use C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
-For empty input, `awk 'END {print NR}'` prints zero, `sed -n '$='` prints nothing and `grep -c '^'` prints zero with status 1.
-
-Use `awk '/error/ {print $2}'` to extract a field from matching rows. For an exact field match, use `awk '$1 == "error" {print $2}'` with a fixed word that begins with a letter. To locate matches, use `{print NR}` for line numbers or `{print NR ":" $0}` for numbered text.
-
-For literal filters, stick to 1–128 ASCII letters, digits, spaces, underscores or hyphens. Add `^` or `$` for an anchored match. Use `tail -n 1` for a quick look at the end of a regular file. Use `sed -n '$p'` when the entire file must be read and `awk 'END {print $0}'` when you need a terminating newline even for empty input. Keep dynamic data out of awk programs. To deduplicate a path list, choose `awk '!seen[$0]++'` for first-seen order, `sort -u` for sorted output or `uniq -c` for adjacent run counts. Prefer standalone reads for large sets that may need native fallback.
-
-Use `cut -b 8-19` for byte columns and `awk -F: '{print $2}'` for a field. For one directory, `ls -1A` includes hidden entries and `find DIR -maxdepth 1 -type f -print` selects direct regular files. See the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility) for exact flags, limits, `cat`, `tr` and other forms.
-
-## Preserve results
-
-- A grep or ripgrep miss returns 1 and stops a batch. A final `wc -l` returns 0 for no matches. Check stderr even on success because native pipelines return the final stage's status.
-- An unavailable batch stage returns 2. Keep earlier output and diagnostics. Retry only the affected read separately if appropriate. Never replay completed work or treat missing input as empty.
-- Keep writes separate. `cp`, `mkdir` and `rm` require standalone calls and the usual authorization for each path. Prefer macOS for isolated operations. Never substitute clone, force or recursive flags to save time.
-- Keep Git outside batches. `jutils git` delegates to PATH Git. Consider `jutils apple-git` only for approved direct `status`, `diff`, `log`, `show`, `grep`, `cat-file`, `rev-parse`, `ls-files`, `ls-tree` or `blame` reads (including `-C PATH` and `--no-pager`) with `DEVELOPER_DIR` unset and `xcrun --find git` resolving to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Both wrappers can execute mutations. Keep normal Git approvals.
+Standalone calls can delegate to native tools and execute side effects. Keep Git and writes outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.

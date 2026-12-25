@@ -1,3 +1,3 @@
 interface:
   display_name: "JUtils"
-  short_description: "Count records, search known files and batch macOS reads"
+  short_description: "Search projects and batch file reads with MCP or the CLI"

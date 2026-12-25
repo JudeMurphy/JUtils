@@ -1,0 +1,34 @@
+# JUtils CLI recipes
+
+Use UTF-8 arguments, captured stdout, regular files and unset `COMMAND_MODE` for the Rust paths. Use `LC_ALL=C` for byte-oriented tasks. Preserve the requested locale for character counts and language-sensitive sorting. The examples assume a trusted `jutils` on PATH. Substitute the selected executable and paths.
+
+## Inspect a checkout
+
+```sh
+LC_ALL=C jutils find src -name '*.rs' -type f -print0
+LC_ALL=C jutils batch pwd -P ::: stat -f '%N %z %m' src/main.rs ::: dirname src/main.rs ::: basename -s .rs src/main.rs
+LC_ALL=C jutils batch rg -nF 'fn main' src/main.rs
+LC_ALL=C jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs
+```
+
+The physical walk includes hidden and ignored files. Pass `-print0` output to a NUL-aware reader. Use `ls -1A` for a directory listing, `stat` for the link itself, `readlink` for its stored target and `realpath` for an existing resolved path. Use macOS `ps` for isolated checks and full listings.
+
+Use `rg -nF` in a batch for one explicit, unconfigured text file. A standalone piped `jutils rg` delegates to ripgrep. Prefer native ripgrep for recursion, configuration, BOMs or binary files. Use `diff -q A B` for equality and standalone `diff -u A B` for a patch. Status 1 means the files differ.
+
+## Narrow logs and lists
+
+| Task | Arguments after `jutils` |
+| --- | --- |
+| Locate literal hits | `grep -Fn ERROR report.txt` or `grep -in error report.txt` for a short ASCII term ignoring case |
+| Count whole-line matches | `grep -Fxc 'src/main.rs' paths.txt` |
+| Count records, including an unterminated one | `awk 'END {print NR}' report.txt`. `wc -l` counts newline bytes. |
+| Extract a field | `cut -d : -f 2 report.txt` or `awk '$1 == "error" {print $2}' report.txt` |
+| Print numbered text | `pipe cat -n report.txt :: sed -n 10,30p` for BSD cat formatting or `pipe nl -ba report.txt :: sed -n 10,30p` for nl |
+| Identify lines longer than 120 bytes | `awk 'length($0)>120 {print NR}' report.txt` in C locale. Excludes LF and counts CR. |
+| Deduplicate paths | `awk '!seen[$0]++' paths.txt` preserves first occurrence, `sort -u paths.txt` sorts and `uniq -c paths.txt` counts adjacent runs. |
+
+Keep data out of awk programs and shell source. Use plain positive decimal line numbers without leading zeros. Prefer standalone tools for complex regular expressions, unusual operands or data that may need fallback. For the exact flag and size limits see the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility).
+
+## Keep delegation explicit
+
+`jutils --gnu TOOL ...` requests a corresponding installed GNU tool. Use it only for requested GNU semantics. `jutils git` invokes PATH Git. Prefer the intended Git directly. Use `jutils apple-git` only for approved reads with `DEVELOPER_DIR` unset and `xcrun --find git` resolving to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Both wrappers can execute mutations. Preserve normal Git approval checks.
