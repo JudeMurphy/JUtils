@@ -1,37 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
 <title id="title">cut -b · Extract bytes 8 to 19</title>
 <desc id="desc">Files per second on Apple M4. Paired bars compare JUtils with the fastest rival at 1, 8, 16 and 30 concurrent jobs.</desc>
-<rect width="1000" height="474" rx="18" fill="#101824"/>
+<rect width="1000" height="474" rx="18" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
 <text x="34" y="48" font-size="28" font-weight="700">cut -b · Extract bytes 8 to 19</text>
 <text x="34" y="79" font-size="18" fill="#becadc">Files per second · Higher is better</text>
-<rect x="578" y="35" width="15" height="15" rx="3" fill="#52e4bc"/>
-<rect x="578" y="64" width="15" height="15" rx="3" fill="#a3afff"/>
+<rect x="578" y="35" width="15" height="15" rx="3" fill="#b9a4ff"/>
+<rect x="578" y="64" width="15" height="15" rx="3" fill="#8596b1"/>
 <g font-size="18"><text x="605" y="49">JUtils on Apple M4</text>
 <text x="605" y="78">Fastest rival at each job count</text></g>
-<path d="M34 107H966" stroke="#374354"/>
+<path d="M34 107H966" stroke="#2b384d"/>
 <g font-size="15" font-weight="600" letter-spacing="1.4" fill="#aabace">
 <text x="34" y="139">JOBS</text><text x="966" y="139" text-anchor="end">SPEEDUP</text></g>
-<path d="M124 155V440" stroke="#304052"/><text x="124" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">0</text>
-<path d="M261 155V440" stroke="#304052"/><text x="261" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">700</text>
-<path d="M398 155V440" stroke="#304052"/><text x="398" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">1400</text>
-<path d="M535 155V440" stroke="#304052"/><text x="535" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">2100</text>
-<path d="M672 155V440" stroke="#304052"/><text x="672" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">2800</text>
-<path d="M809 155V440" stroke="#304052"/><text x="809" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">3500</text>
+<path d="M124 155V440" stroke="#273246"/><text x="124" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">0</text>
+<path d="M261 155V440" stroke="#273246"/><text x="261" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">700</text>
+<path d="M398 155V440" stroke="#273246"/><text x="398" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">1400</text>
+<path d="M535 155V440" stroke="#273246"/><text x="535" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">2100</text>
+<path d="M672 155V440" stroke="#273246"/><text x="672" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">2800</text>
+<path d="M809 155V440" stroke="#273246"/><text x="809" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">3500</text>
 <text x="57" y="192" text-anchor="middle" font-size="24" font-weight="600">1</text>
-<rect x="124" y="163" width="109.34" height="18" rx="4" fill="#52e4bc"/><text x="243.34" y="179" font-size="18" fill="#52e4bc">558.67</text>
-<rect x="124" y="189" width="89.24" height="18" rx="4" fill="#a3afff"/><text x="223.24" y="205" font-size="18" fill="#a3afff">455.95</text>
-<text x="966" y="193" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.23×</text>
+<rect x="124" y="163" width="109.34" height="18" rx="4" fill="#b9a4ff"/><text x="243.34" y="179" font-size="18" fill="#b9a4ff">558.67</text>
+<rect x="124" y="189" width="89.24" height="18" rx="4" fill="#8596b1"/><text x="223.24" y="205" font-size="18" fill="#8596b1">455.95</text>
+<text x="966" y="193" text-anchor="end" fill="#b9a4ff" font-size="25" font-weight="700">1.23×</text>
 <text x="57" y="266" text-anchor="middle" font-size="24" font-weight="600">8</text>
-<rect x="124" y="237" width="486.77" height="18" rx="4" fill="#52e4bc"/><text x="620.77" y="253" font-size="18" fill="#52e4bc">2487.17</text>
-<rect x="124" y="263" width="379.29" height="18" rx="4" fill="#a3afff"/><text x="513.29" y="279" font-size="18" fill="#a3afff">1937.96</text>
-<text x="966" y="267" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.28×</text>
+<rect x="124" y="237" width="486.77" height="18" rx="4" fill="#b9a4ff"/><text x="620.77" y="253" font-size="18" fill="#b9a4ff">2487.17</text>
+<rect x="124" y="263" width="379.29" height="18" rx="4" fill="#8596b1"/><text x="513.29" y="279" font-size="18" fill="#8596b1">1937.96</text>
+<text x="966" y="267" text-anchor="end" fill="#b9a4ff" font-size="25" font-weight="700">1.28×</text>
 <text x="57" y="340" text-anchor="middle" font-size="24" font-weight="600">16</text>
-<rect x="124" y="311" width="572.07" height="18" rx="4" fill="#52e4bc"/><text x="706.07" y="327" font-size="18" fill="#52e4bc">2922.97</text>
-<rect x="124" y="337" width="472.67" height="18" rx="4" fill="#a3afff"/><text x="606.67" y="353" font-size="18" fill="#a3afff">2415.12</text>
-<text x="966" y="341" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.21×</text>
+<rect x="124" y="311" width="572.07" height="18" rx="4" fill="#b9a4ff"/><text x="706.07" y="327" font-size="18" fill="#b9a4ff">2922.97</text>
+<rect x="124" y="337" width="472.67" height="18" rx="4" fill="#8596b1"/><text x="606.67" y="353" font-size="18" fill="#8596b1">2415.12</text>
+<text x="966" y="341" text-anchor="end" fill="#b9a4ff" font-size="25" font-weight="700">1.21×</text>
 <text x="57" y="414" text-anchor="middle" font-size="24" font-weight="600">30</text>
-<rect x="124" y="385" width="657.72" height="18" rx="4" fill="#52e4bc"/><text x="791.72" y="401" font-size="18" fill="#52e4bc">3360.63</text>
-<rect x="124" y="411" width="504.70" height="18" rx="4" fill="#a3afff"/><text x="638.70" y="427" font-size="18" fill="#a3afff">2578.74</text>
-<text x="966" y="415" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.30×</text>
+<rect x="124" y="385" width="657.72" height="18" rx="4" fill="#b9a4ff"/><text x="791.72" y="401" font-size="18" fill="#b9a4ff">3360.63</text>
+<rect x="124" y="411" width="504.70" height="18" rx="4" fill="#8596b1"/><text x="638.70" y="427" font-size="18" fill="#8596b1">2578.74</text>
+<text x="966" y="415" text-anchor="end" fill="#b9a4ff" font-size="25" font-weight="700">1.30×</text>
 </g></svg>

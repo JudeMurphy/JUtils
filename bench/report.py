@@ -55,29 +55,29 @@ def render_chart(name, title, filename):
         f"""<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
 <title id="title">{title}</title>
 <desc id="desc">Files per second on Apple M4. Paired bars compare JUtils with the fastest rival at 1, 8, 16 and 30 concurrent jobs.</desc>
-<rect width="1000" height="474" rx="18" fill="#101824"/>
+<rect width="1000" height="474" rx="18" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
 <text x="34" y="48" font-size="28" font-weight="700">{title}</text>
 <text x="34" y="79" font-size="18" fill="#becadc">Files per second · Higher is better</text>
-<rect x="578" y="35" width="15" height="15" rx="3" fill="#52e4bc"/>
-<rect x="578" y="64" width="15" height="15" rx="3" fill="#a3afff"/>
+<rect x="578" y="35" width="15" height="15" rx="3" fill="#b9a4ff"/>
+<rect x="578" y="64" width="15" height="15" rx="3" fill="#8596b1"/>
 <g font-size="18"><text x="605" y="49">JUtils on Apple M4</text>
 <text x="605" y="78">Fastest rival at each job count</text></g>
-<path d="M34 107H966" stroke="#374354"/>
+<path d="M34 107H966" stroke="#2b384d"/>
 <g font-size="15" font-weight="600" letter-spacing="1.4" fill="#aabace">
 <text x="34" y="139">JOBS</text><text x="966" y="139" text-anchor="end">SPEEDUP</text></g>"""
     ]
     for i in range(6):
         x = 124 + 137 * i
         svg.append(
-            f'<path d="M{x} 155V440" stroke="#304052"/><text x="{x}" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">{i * limit // 5}</text>'
+            f'<path d="M{x} 155V440" stroke="#273246"/><text x="{x}" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">{i * limit // 5}</text>'
         )
     for i, n in enumerate(jobs):
         y = 163 + 74 * i
         svg.append(
             f'<text x="57" y="{y + 29}" text-anchor="middle" font-size="24" font-weight="600">{n}</text>'
         )
-        series = (("JUtils", "#52e4bc"), (best_rival(name, n), "#a3afff"))
+        series = (("JUtils", "#b9a4ff"), (best_rival(name, n), "#8596b1"))
         for j, (key, color) in enumerate(series):
             value = rate(name, key, n)
             width = 685 * value / limit
@@ -88,7 +88,7 @@ def render_chart(name, title, filename):
             )
         gain = best_factor(name, n)
         svg.append(
-            f'<text x="966" y="{y + 30}" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">{gain}</text>'
+            f'<text x="966" y="{y + 30}" text-anchor="end" fill="#b9a4ff" font-size="25" font-weight="700">{gain}</text>'
         )
     svg.append("</g></svg>")
     (HERE / filename).write_text("\n".join(svg) + "\n")

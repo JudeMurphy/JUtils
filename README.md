@@ -1,12 +1,17 @@
-# JUtils
+<h1 align="center">
+  <img src="docs/images/jutils.webp" width="100%" alt="JUtils — 13 CLI tools for macOS by Jude Murphy">
+</h1>
 
-**13 macOS utilities in one Rust binary for Intel and Apple Silicon.** Count matching lines in a single scan. Batch independent reads so a coding agent pays the startup cost once.
+<p align="center">
+  <a href="#build-and-use">Get started</a> ·
+  <a href="#compatibility">Commands</a> ·
+  <a href="#measurements">Benchmarks</a> ·
+  <a href="#verification">Verify</a>
+</p>
 
-[Quick start](#build-and-use) · [Command support](#compatibility) · [Agent setup](#git-and-agents) · [Benchmarks](#measurements) · [Reproduce the results](#how-to-reproduce)
+**JUtils bundles 13 command-line tools in one Rust binary for Intel and Apple Silicon Macs.** Count matching lines in a single scan or [set up your coding agent](#git-and-agents) to batch independent file reads in one process.
 
-On an **M4 MacBook Air**, extracting columns 8 through 19 ran at **559 files per second** for one job and **3,361 files per second** across 30 jobs. That’s **17.61×** the previous JUtils rate and **1.23×** the fastest rival at one job. The same build ran a delimited `awk` field query **5.78×** as fast as GNU awk. macOS led on short byte reads. [Compare the latest results](#measurements) or [explore the earlier 13-tool matrix](#utility-throughput).
-
-![Extracting bytes 8 to 19 with JUtils and the fastest rival at 1, 8, 16 and 30 jobs. Speedups were 1.23×, 1.28×, 1.21× and 1.30×.](bench/slices.svg)
+On an M4 MacBook Air, JUtils extracted bytes 8 through 19 from **559 files per second** at one job and **3,361 files per second** at 30 jobs. At one job, that’s **1.23×** the fastest rival and **17.61×** the previous JUtils rate. [Compare all 13 tools](#utility-throughput).
 
 ## Build and use
 
@@ -148,6 +153,8 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 ## Measurements
 
+![Extracting bytes 8 to 19 with JUtils and the fastest rival at 1, 8, 16 and 30 jobs. Speedups were 1.23×, 1.28×, 1.21× and 1.30×.](bench/slices.svg)
+
 **Test machine** · Apple M4 MacBook Air (Mac16,13) · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · Xcode 26.4 · SDK 26.4
 
 Both universal binaries ran their ARM64 slices on December 25, 2026. The [previous build](https://github.com/JudeMurphy/JUtils/commit/99627eccbffdd83d7ce7e302305ea1c9633f006d) matched its published SHA-256. JUtils previously launched BSD tools for the new forms of `grep`, `cut`, `head`, `tail` and `sed`.
@@ -155,6 +162,8 @@ Both universal binaries ran their ARM64 slices on December 25, 2026. The [previo
 **Performance goals.** The goals are 3× the fastest competing rate on each command and up to 100× on suitable workloads. Many commands fall short. A gain over an older JUtils build can include the cost of a native fallback that the new build avoids.
 
 ### Inverted search, columns and byte ranges
+
+On the smaller file at one job, the delimited `awk` field query ran **5.78×** as fast as GNU awk. macOS led on short byte reads. [Reproduce these results](#how-to-reproduce).
 
 The new `cut` ranges improved **15.99–27.16×** over the previous build. Inverted grep improved **6.62–7.25×**, with GNU grep leading on printed output and essentially tied on counts. A single-line `sed` read improved **3.10–3.38×**. The existing field selector is unchanged in both `cut -f2` and `awk`. These controls varied between builds, including a 9% loss for `awk` at 30 jobs on the smaller file.
 
@@ -464,3 +473,12 @@ JUTILS=dist/jutils python3 tests/mac_suite.py ../JTerm/.build/JTerm.app ../JBash
 ```
 
 The [test](tests/mac_suite.py) opens a temporary copy of JTerm with isolated startup files. It runs JBash on a real PTY, checks a `case` filter and verifies the exact bytes of a five-command JUtils batch. It leaves the original app and shell configuration in place.
+
+---
+
+<p align="center">
+  <a href="https://github.com/JudeMurphy">Jude Murphy</a> &nbsp; / &nbsp;
+  <a href="https://github.com/JudeMurphy/JTerm">JTerm</a> ·
+  <a href="https://github.com/JudeMurphy/JBash">JBash</a> ·
+  <strong>JUtils</strong>
+</p>
