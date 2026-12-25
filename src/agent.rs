@@ -1,0 +1,359 @@
+//! One permission domain per stdio session. No socket, shell, native fallback or shared cache.
+const SESSION: bool = true;
+mod diff;
+mod excerpts;
+mod files;
+mod index;
+mod mcp;
+mod paths;
+#[cfg(target_os = "macos")]
+mod ps;
+#[allow(dead_code)] // The worker never starts a fallback pipeline.
+mod records;
+mod session_git;
+
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env,
+    io::{self, BufRead, Read, Write},
+    path::PathBuf,
+    process::ExitCode,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+const FRAME: usize = 64 * 1024;
+const OUTPUT: usize = 256 * 1024;
+const MAX_READS: usize = 128;
+
+#[derive(Default)]
+struct Buffer(Vec<u8>);
+
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > OUTPUT - self.0.len() {
+            return Err(io::Error::other("output exceeds 256 KiB, narrow the read"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn failure(message: impl ToString) -> Value {
+    json!({"status":2, "error":message.to_string()})
+}
+
+fn bytes(result: &mut Value, key: &str, buf: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(buf) {
+        result[key] = Value::from(text);
+    } else {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut encoded = String::with_capacity(2 * buf.len());
+        for &b in buf {
+            encoded.push(HEX[(b >> 4) as usize] as char);
+            encoded.push(HEX[(b & 15) as usize] as char);
+        }
+        result[format!("{key}_hex")] = Value::String(encoded);
+    }
+}
+
+fn result(code: u8, buf: &[u8]) -> Value {
+    let mut row = json!({"status":code});
+    bytes(&mut row, "out", buf);
+    row
+}
+
+struct Session {
+    index: index::Index,
+    git: Option<session_git::Git>,
+    jobs: usize,
+}
+
+impl Session {
+    fn one(&self, command: &[&str], out: &mut Buffer) -> Value {
+        let Some((&tool, args)) = command.split_first() else {
+            return failure("empty read");
+        };
+        out.0.clear();
+        let read = match tool {
+            "git" => {
+                return match &self.git {
+                    Some(git) => git.read(args).unwrap_or_else(failure),
+                    None => failure("Git disabled for this session"),
+                };
+            }
+            "index" => Some(self.index.run(args, out)),
+            "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
+            "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
+            | "wc" | "sort" | "uniq" | "basename" | "dirname" => files::run(tool, args, true, out),
+            _ => None,
+        };
+        match read {
+            Some(Ok(code)) => result(code, &out.0),
+            Some(Err(err)) => failure(err),
+            None => failure("unsupported read or inaccessible input, run separately"),
+        }
+    }
+
+    // An explicit read set can share work. Never merge across request boundaries.
+    fn reads(&self, input: &Value, scratch: &mut Buffer) -> Result<Vec<Value>, &'static str> {
+        let list = input
+            .as_array()
+            .filter(|v| (1..=MAX_READS).contains(&v.len()))
+            .ok_or("expected 1..128 reads")?;
+        let mut commands = Vec::with_capacity(list.len());
+        for row in list {
+            let words = row
+                .as_array()
+                .filter(|a| (1..=64).contains(&a.len()))
+                .ok_or("expected argv arrays with 1..64 words")?;
+            let argv = words
+                .iter()
+                .map(|s| {
+                    s.as_str()
+                        .filter(|w| !w.contains('\0'))
+                        .ok_or("expected string arguments without NUL")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            commands.push(argv);
+        }
+        if commands.len() == 1 {
+            return Ok(vec![self.one(&commands[0], scratch)]);
+        }
+        if commands.iter().any(|args| args == &["git", "changes"]) {
+            return Err("send git changes alone so its acknowledgement is unambiguous");
+        }
+
+        let mut ids = HashMap::new();
+        let mut unique = Vec::new();
+        let mut positions = Vec::with_capacity(commands.len());
+        for argv in &commands {
+            positions.push(*ids.entry(argv).or_insert_with(|| {
+                unique.push(argv.as_slice());
+                unique.len() - 1
+            }));
+        }
+        let mut rows = vec![Value::Null; unique.len()];
+        let mut groups = HashMap::<_, Vec<usize>>::new();
+        let mut normal = vec![];
+        let mut files = HashMap::<_, Vec<usize>>::new();
+        for (i, cmd) in unique.iter().enumerate() {
+            let key = match *cmd {
+                ["index", "files", root, ..] if cmd.len() <= 4 => Some(("files", *root, None)),
+                ["index", "lines", root, _, ..] if cmd.len() <= 5 => {
+                    Some(("lines", *root, cmd.get(4)))
+                }
+                _ => None,
+            };
+            if let Some(key) = key {
+                groups.entry(key).or_default().push(i);
+            } else if let Some(p) = excerpts::path(cmd) {
+                files.entry(p).or_default().push(i);
+            } else {
+                normal.push(i);
+            }
+        }
+        for (path, group) in files {
+            if group.len() >= 2
+                && let Some(file) = excerpts::Snapshot::load(path)
+            {
+                for i in group {
+                    match file.read(unique[i], scratch) {
+                        Some(row) => rows[i] = row,
+                        None => normal.push(i),
+                    }
+                }
+            } else {
+                normal.extend(group);
+            }
+        }
+        for group in groups.values() {
+            let queries: Vec<_> = group.iter().map(|&i| &unique[i][1..]).collect();
+            let mut buffers: Vec<_> = group.iter().map(|_| Buffer::default()).collect();
+            match self.index.run_many(&queries, &mut buffers) {
+                Ok(codes) => {
+                    for ((&i, out), code) in group.iter().zip(buffers).zip(codes) {
+                        rows[i] = result(code, &out.0);
+                    }
+                }
+                // Preserve independent failures, even when one selection exceeded its limit.
+                Err(_) => normal.extend(group),
+            }
+        }
+
+        // Small reads cost less than spawning a thread. Dynamically distribute larger sets.
+        let git = normal.iter().filter(|&&i| unique[i][0] == "git").count();
+        let width = normal.len().div_ceil(8).max(git.min(2)).min(self.jobs);
+        if width <= 1 {
+            for i in normal {
+                rows[i] = self.one(unique[i], scratch);
+            }
+        } else {
+            let next = AtomicUsize::new(0);
+            let run = || {
+                let mut buf = Buffer::default();
+                let mut local = Vec::new();
+                while let Some(&i) = normal.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    local.push((i, self.one(unique[i], &mut buf)));
+                }
+                local
+            };
+            thread::scope(|scope| {
+                let handles: Vec<_> = (1..width)
+                    .filter_map(|_| thread::Builder::new().spawn_scoped(scope, run).ok())
+                    .collect();
+                for (i, row) in run()
+                    .into_iter()
+                    .chain(handles.into_iter().flat_map(|h| h.join().unwrap()))
+                {
+                    rows[i] = row;
+                }
+            });
+        }
+        // Enforce a total response budget before expanding repeated large reads.
+        let mut left = 2usize << 20;
+        for &i in &positions {
+            let size = rows[i]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .sum();
+            left = left
+                .checked_sub(size)
+                .ok_or("combined output exceeds 2 MiB, split the read set")?;
+        }
+        if unique.len() == commands.len() {
+            return Ok(rows);
+        }
+        Ok(positions.into_iter().map(|i| rows[i].clone()).collect())
+    }
+}
+
+fn serve(session: &Session, protocol: bool) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut line = Vec::with_capacity(4096);
+    let mut answer = Vec::with_capacity(4096);
+    let mut scratch = Buffer::default();
+    let mut server = mcp::Server::default();
+    loop {
+        line.clear();
+        let n = input
+            .by_ref()
+            .take(FRAME as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let request = if n > FRAME {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            None
+        } else {
+            serde_json::from_slice::<Value>(&line).ok()
+        };
+        let response = match request {
+            None if protocol => mcp::error(&Value::Null, -32700, "malformed or oversized request"),
+            None => failure("invalid JSON or frame larger than 64 KiB"),
+            Some(req) if protocol => {
+                let Some(response) = server.handle(&req, session, &mut scratch) else {
+                    continue;
+                };
+                response
+            }
+            Some(req) => {
+                let mut reply = match session.reads(&req["reads"], &mut scratch) {
+                    Ok(rows) => {
+                        let mut object = json!({});
+                        object["results"] = Value::Array(rows);
+                        object
+                    }
+                    Err(msg) => failure(msg),
+                };
+                reply["id"] = req["id"].clone();
+                reply
+            }
+        };
+        answer.clear();
+        serde_json::to_writer(&mut answer, &response)?;
+        answer.push(b'\n');
+        output.write_all(&answer)?;
+        output.flush()?;
+        if answer.capacity() > 2 << 20 {
+            answer = Vec::new();
+        }
+    }
+}
+
+fn start() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mut mcp = false;
+    let mut git = None;
+    let mut root = None;
+    let mut jobs = None;
+    let invalid = || {
+        io::Error::other(
+            "usage: jutils-agent [--root DIR] [--jobs 1..4] [--mcp | --git /absolute/path/to/git]",
+        )
+    };
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{}", invalid());
+                return Ok(());
+            }
+            Some("--version") => {
+                println!("jutils-agent {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--mcp") if !mcp && git.is_none() => mcp = true,
+            Some("--root") if root.is_none() => root = Some(args.next().ok_or_else(invalid)?),
+            Some("--git") if !mcp && git.is_none() => {
+                let path = PathBuf::from(args.next().ok_or_else(invalid)?);
+                if !path.is_absolute() || !path.is_file() {
+                    return Err(invalid());
+                }
+                git = Some(session_git::Git::new(path));
+            }
+            Some("--jobs") if jobs.is_none() => {
+                jobs = Some(
+                    args.next()
+                        .and_then(|n| n.to_str()?.parse::<usize>().ok())
+                        .filter(|n| (1..=4).contains(n))
+                        .ok_or_else(invalid)?,
+                );
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if let Some(path) = root {
+        env::set_current_dir(path)?;
+    }
+    if env::var_os("COMMAND_MODE").is_some() {
+        return Err(io::Error::other("COMMAND_MODE must be unset"));
+    }
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    let session = Session {
+        index: index::Index::default(),
+        git,
+        jobs: jobs.unwrap_or_else(|| (cores / 2).clamp(1, 4)).min(cores),
+    };
+    serve(&session, mcp)
+}
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("jutils-agent: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

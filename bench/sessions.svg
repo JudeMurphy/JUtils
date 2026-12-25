@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="302" viewBox="0 0 1000 302" role="img" aria-labelledby="title desc">
+<title id="title">JUtils file reviews per second with 100 sessions</title>
+<desc id="desc">The worker delivers 13.50× the throughput of macOS utilities and 3.99× JUtils batch with process startup included.</desc>
+<rect width="1000" height="302" rx="20" fill="#090e1b"/>
+<g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
+<text x="36" y="54" font-size="32" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>100 concurrent sessions</text>
+<text x="964" y="51" text-anchor="end" font-size="18" letter-spacing="1.4" font-weight="700" fill="#b9a4ff">APPLE M4</text>
+<text x="36" y="92" font-size="20" fill="#becadc">Five reads per file review  ·  Reviews per second including startup  ·  Higher is better</text>
+<text x="964" y="92" text-anchor="end" font-size="16" letter-spacing="1" font-weight="600" fill="#b4c4db">WORKER SPEEDUP</text>
+<path d="M36 115H964" stroke="#2b384d"/>
+<g transform="translate(36 159)" font-size="23" font-weight="600">
+<text>JUtils worker</text>
+<rect x="182" y="-19" width="466" height="22" rx="5" fill="#1b263a"/>
+<rect x="182" y="-19" width="466.00" height="22" rx="5" fill="#b9a4ff"/>
+<text x="790" text-anchor="end">14,559.6</text>
+<text x="928" text-anchor="end" fill="#b9a4ff"></text>
+</g>
+<g transform="translate(36 211)" font-size="23" font-weight="600">
+<text>JUtils batch</text>
+<rect x="182" y="-19" width="466" height="22" rx="5" fill="#1b263a"/>
+<rect x="182" y="-19" width="116.70" height="22" rx="5" fill="#94c6ff"/>
+<text x="790" text-anchor="end">3,646.2</text>
+<text x="928" text-anchor="end" fill="#b9a4ff">3.99×</text>
+</g>
+<g transform="translate(36 263)" font-size="23" font-weight="600">
+<text>macOS tools</text>
+<rect x="182" y="-19" width="466" height="22" rx="5" fill="#1b263a"/>
+<rect x="182" y="-19" width="34.51" height="22" rx="5" fill="#90a3be"/>
+<text x="790" text-anchor="end">1,078.3</text>
+<text x="928" text-anchor="end" fill="#b9a4ff">13.50×</text>
+</g>
+</g></svg>

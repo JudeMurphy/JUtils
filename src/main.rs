@@ -1,4 +1,5 @@
 //! Explicit multicall entry point. Never parse a shell command or install shims.
+const SESSION: bool = false;
 mod diff;
 mod files;
 mod mutations;

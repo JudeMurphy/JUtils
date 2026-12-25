@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="#build-and-use">Get started</a> ·
+  <a href="#agent-sessions">Agent sessions</a> ·
   <a href="#inspect-a-checkout">Inspect files</a> ·
   <a href="#deduplicate-a-path-list">Deduplicate paths</a> ·
   <a href="#git-and-agents">Agent skill</a> ·
@@ -16,22 +17,57 @@
 
 | M4 MacBook Air | JUtils | Relative throughput |
 | --- | ---: | --- |
-| [Unified diff, one changed line](#file-and-process-commands) | **378.1 files/s** | 6.67× macOS diff · 2.01× GNU diff |
-| [Number a 21-line excerpt in 112 MiB](#repository-traversal) | **87.4 files/s** | 288.37× macOS cat + sed · 18.47× GNU cat + sed |
-| [Deduplicate 1.2M paths, cycling](#filtering-and-deduplication) | **215.7 files/s** | 59.65× macOS sort · 11.94× GNU sort |
-| [Deduplicate 1.2M paths, shuffled](#filtering-and-deduplication) | **48.9 files/s** | 10.89× macOS sort · 3.26× GNU sort |
-| [Six path checks, 30 jobs](#path-checks-in-one-process) | **3,850.0 runs/s** | 4.19× macOS utilities |
-| [Review six reads, 30 jobs](#concurrent-file-and-process-commands) | **1,546.2 runs/s** | 18.73× macOS tools · 5.35× GNU diff, ripgrep and four macOS tools |
-| [Seven file reads, 30 jobs](#agent-workflows) | **2,321.7 runs/s** | 20.70× macOS utilities |
-| [Inspect files and Git, 30 jobs](#agent-workflows) | **245.3 runs/s** | 3.57× macOS tools and Apple Git |
+| [Unified diff, one changed line](#file-and-process-commands) | **406.2 files/s** | 7.03× macOS diff · 2.16× GNU diff |
+| [Number a 21-line excerpt in 112 MiB](#repository-traversal) | **87.8 files/s** | 331.33× macOS cat + sed · 18.54× GNU cat + sed |
+| [Deduplicate 1.2M paths, cycling](#filtering-and-deduplication) | **212.5 files/s** | 57.69× macOS sort · 11.87× GNU sort |
+| [Deduplicate 1.2M paths, shuffled](#filtering-and-deduplication) | **48.7 files/s** | 10.62× macOS sort · 3.30× GNU sort |
+| [Six path checks, 30 jobs](#path-checks-in-one-process) | **4,020.9 runs/s** | 4.37× macOS utilities |
+| [Review six reads, 30 jobs](#concurrent-file-and-process-commands) | **1,539.3 runs/s** | 18.99× macOS tools · 5.44× GNU diff, ripgrep and four macOS tools |
+| [Seven file reads, 30 jobs](#agent-workflows) | **2,180.8 runs/s** | 19.86× macOS utilities |
+| [Inspect files and Git, 30 jobs](#agent-workflows) | **249.4 runs/s** | 3.63× macOS tools and Apple Git |
 
 The first four rows use one job. The last four show total throughput across 30 jobs. Both `sort -u` tests use the same paths in different orders.
 
 The [six-read review](#file-and-process-commands) combines a comparison, a process check and four file reads. For a single `ps`, `mkdir`, `cp` or `rm`, the macOS executable won at one job.
 
+## Agent sessions
+
+For repeated reads, keep one [`jutils-agent`](docs/worker.md) running in the approved project. It groups identical reads within a call and reads a small file once for compatible previews, counts and searches. Each new request checks the filesystem again. [Configure Codex or Claude Code](docs/worker.md#codex-and-claude-code) for the optional read-only MCP tool, or send JSON lines directly.
+
+```sh
+./dist/jutils-agent <<'READS'
+{"id":1,"reads":[["index","files","src","agent"],["index","lines","src","fn serve(","agent.rs"]]}
+{"id":2,"reads":[["head","-n","3","src/main.rs"],["wc","-l","src/main.rs"],["grep","-Fn","mod files","src/main.rs"]]}
+READS
+```
+
+Every read has its own status. Combine only independent reads that share the same approvals, working directory and sandbox. The worker accepts relative paths to physical files and rejects symlinks, writes and shell programs. Its literal index includes hidden and ignored files and excludes `.git`. Use ripgrep for ignore-aware searches. Close stdin to release the session.
+
+### Session throughput
+
+![JUtils reviews with 100 simultaneous workers compared with JUtils batch and macOS utilities. See the rates and ratios below.](bench/sessions.svg)
+
+Requests per second on the M4, including startup and shutdown. The last column compares total throughput with the indicated alternative at 100 sessions. Below 1× the alternative was faster.
+
+| Task | 1 | 8 | 16 | 30 | 100 | Ratio at 100 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| First three lines | 7,047.3 | 9,193.3 | 11,621.6 | 14,949.0 | 15,021.7 | 2.56× macOS head |
+| Five file reads | 7,156.9 | 11,479.0 | 12,866.5 | 13,883.4 | 14,559.6 | 3.99× JUtils batch |
+| List 128 paths | 6,131.5 | 7,285.8 | 11,095.5 | 12,739.4 | 11,071.3 | 3.88× ripgrep |
+| One literal | 847.8 | 1,109.7 | 1,111.5 | 1,115.5 | 1,145.5 | 1.07× ripgrep |
+| Eight literals | 766.7 | 1,048.1 | 1,104.7 | 1,139.2 | 1,147.9 | 1.08× ripgrep |
+| Check eight objects | 180.8 | 828.0 | 954.8 | 951.6 | 944.5 | 0.93× Git batch |
+| Five reads + status + diff | 134.6 | 330.2 | 327.5 | 319.5 | 324.0 | 1.24× macOS + Git |
+
+A review runs `head`, `wc -l`, `grep -Fn`, `tail` and `sed` on one 4 KiB file. At **100 sessions** the worker delivered **13.50×** the throughput of the five macOS commands (1,078.3 reviews/s). Warm p95 was 7.28 ms for the worker, 49.54 ms for a JUtils batch and 155.54 ms for macOS.
+
+With **one session**, median review latency was 1.38 ms on the worker’s first request and **24.13 µs** on repeat requests. The warm medians were 1.47 ms for JUtils batch and 4.79 ms for macOS. The **198.57×** warm latency ratio against macOS applies only to this repeated read set. Launching a new worker for every request loses the reuse benefit.
+
+At 100 sessions, a single literal had a slower warm median than ripgrep (52.09 versus 45.88 ms). For the checkout workflow, first-request p95 reached 960 ms versus 622 ms with macOS tools and Git. Prefer Git’s own batch mode for object checks. See [all timings and memory](bench/m4-sessions.csv) and [how to reproduce them](#how-to-reproduce).
+
 ## Build and use
 
-JUtils is experimental. It runs only when you call it. It installs no hooks, changes no global settings, and keeps no background process or cached Git results.
+JUtils is experimental. The CLI exits after each command. The optional worker runs only while its caller keeps the session open. Neither installs hooks or changes global settings.
 
 Install rustup and Xcode or the Command Line Tools on macOS. The checkout pins [Rust 1.100.0](rust-toolchain.toml).
 
@@ -40,6 +76,7 @@ git clone https://github.com/JudeMurphy/JUtils.git
 cd JUtils
 cargo build --locked --release
 ./target/release/jutils --help
+./target/release/jutils-agent --help
 ```
 
 <details>
@@ -62,9 +99,9 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 | File | Architecture | Validation |
 | --- | --- | --- |
-| `dist/jutils` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
-| `dist/jutils-aarch64` | Apple Silicon | Executed on M4. |
-| `dist/jutils-x86_64` | Intel | Cross-built and signature checked. Intel execution pending. |
+| `dist/jutils` · `dist/jutils-agent` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
+| `dist/jutils-aarch64` · `dist/jutils-agent-aarch64` | Apple Silicon | Executed on M4. |
+| `dist/jutils-x86_64` · `dist/jutils-agent-x86_64` | Intel | Cross-built and signature checked. Intel execution pending. |
 
 Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26.6.2 on an M4 MacBook Air. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified.
 
@@ -225,7 +262,7 @@ For the shapes above, other locales, missing inputs and special files use native
 
 ### Git and agents
 
-The [JUtils skill](.agents/skills/jutils/SKILL.md) helps Codex and Claude Code inspect directories, extract numbered source and batch compatible reads. See the [command guide](docs/agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash#agent-skill) for shell control flow and [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session. Both agents share the same skill in this checkout.
+The [JUtils skill](.agents/skills/jutils/SKILL.md) helps Codex and Claude Code inspect directories, extract numbered source and batch compatible reads. See the [command guide](docs/agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](docs/worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
 
 | Agent | Example prompt |
 | --- | --- |
@@ -284,13 +321,13 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 <!-- headline -->
 
-On an M4 MacBook Air, JUtils ran **48.9 nine-command workflows per second** at one job and **245.3** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.70× at one job** and **3.57× at 30 jobs**. [See the workloads](#agent-workflows) or [compare traversal commands](#repository-traversal).
+On an M4 MacBook Air, JUtils ran **48.6 nine-command workflows per second** at one job and **249.4** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.68× at one job** and **3.63× at 30 jobs**. [See the workloads](#agent-workflows) or [compare traversal commands](#repository-traversal).
 
 <!-- end headline -->
 
 The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The bars measure `awk 'END {print NR}'` on 1.75 MiB of generated source. The panels compare numbered excerpts from 112 MiB of source. Each command selects lines 1,900,000 through 1,900,020 using `cat -n` or `nl -ba` followed by `sed -n`. Each multiplier divides JUtils throughput by the throughput of the named competitor at the same job count.
 
-![JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk. At 1 job, 3.64× GNU awk and 19.14× macOS awk. At 8 jobs, 3.52× GNU awk and 16.90× macOS awk. At 16 jobs, 3.45× GNU awk and 18.03× macOS awk. At 30 jobs, 3.54× GNU awk and 18.33× macOS awk. 21 numbered lines in 112 MiB at one job, 87.4 files per second, 18.47× GNU cat + sed and 288.37× macOS cat + sed. 21 numbered lines in 112 MiB at one job, 73.9 files per second, 27.06× GNU nl + sed and 26.20× macOS nl + sed.](bench/counts.svg)
+![JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk. At 1 job, 3.58× GNU awk and 20.65× macOS awk. At 8 jobs, 3.52× GNU awk and 17.48× macOS awk. At 16 jobs, 3.31× GNU awk and 17.39× macOS awk. At 30 jobs, 3.53× GNU awk and 18.10× macOS awk. 21 numbered lines in 112 MiB at one job, 87.8 files per second, 18.54× GNU cat + sed and 331.33× macOS cat + sed. 21 numbered lines in 112 MiB at one job, 70.6 files per second, 25.96× GNU nl + sed and 23.76× macOS nl + sed.](bench/counts.svg)
 
 <!-- results -->
 
@@ -300,17 +337,17 @@ Completed operations per second with one job. Each file contains 131,072 generat
 
 | Operation | JUtils | macOS | GNU | uutils | Mixed | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `diff -q` equal | 429.4 | 297.9 | 302.1 | — | — | 1.42× |
-| `diff -q` changed | 563.8 | 496.7 | 450.3 | — | — | 1.14× |
-| `diff -u` changed | 378.1 | 56.7 | 188.0 | — | — | 2.01× |
-| `ps` one PID | 705.6 | 985.0 | — | — | — | 0.72× |
-| `cp -c` | 655.1 | 900.3 | 655.5 | 248.1 | — | 0.73× |
-| `mkdir` | 731.9 | 1,078.1 | 806.8 | 288.2 | — | 0.68× |
-| `rm -f` | 717.6 | 1,013.2 | 800.3 | 281.8 | — | 0.71× |
-| `mkdir` × 32 paths | 481.4 | 577.5 | 511.3 | 230.8 | — | 0.83× |
-| `rm -f` × 32 paths | 475.2 | 440.4 | 505.9 | 231.4 | — | 0.94× |
-| Stage and clean up | 96.1 | 116.0 | — | — | — | 0.83× |
-| Review six reads | 304.6 | 13.1 | — | — | 56.2 | 5.42× |
+| `diff -q` equal | 436.6 | 306.4 | 308.4 | — | — | 1.42× |
+| `diff -q` changed | 573.4 | 508.6 | 466.5 | — | — | 1.13× |
+| `diff -u` changed | 406.2 | 57.8 | 187.7 | — | — | 2.16× |
+| `ps` one PID | 717.4 | 1,017.2 | — | — | — | 0.71× |
+| `cp -c` | 671.0 | 933.5 | 679.3 | 259.2 | — | 0.72× |
+| `mkdir` | 710.8 | 1,033.5 | 767.4 | 271.5 | — | 0.69× |
+| `rm -f` | 718.4 | 1,008.7 | 791.9 | 282.0 | — | 0.71× |
+| `mkdir` × 32 paths | 484.5 | 576.2 | 506.8 | 230.4 | — | 0.84× |
+| `rm -f` × 32 paths | 474.9 | 439.5 | 503.3 | 228.4 | — | 0.94× |
+| Stage and clean up | 95.7 | 114.9 | — | — | — | 0.83× |
+| Review six reads | 298.8 | 13.3 | — | — | 57.1 | 5.23× |
 
 **Review six reads** compares two equal files, checks the runner’s PID, reads the first and last five lines, counts lines and searches for one symbol. JUtils runs one batch. macOS launches six tools. Mixed uses GNU diff and ripgrep with macOS `ps`, `head`, `tail` and `wc`.
 
@@ -322,32 +359,32 @@ The first three columns show JUtils operations per second. The remaining columns
 
 | Operation | 8 jobs | 16 jobs | 30 jobs | vs best | p95 ms | CPU ms | Cores | Peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `diff -q` equal | 1,971.3 | 2,380.0 | 2,452.9 | 3.86× | 15.93 | 3.21 | 7.87 | 1.77 |
-| `diff -q` changed | 2,424.4 | 2,901.5 | 3,105.9 | 2.62× | 13.78 | 2.45 | 7.61 | 1.81 |
-| `diff -u` changed | 1,792.9 | 2,120.6 | 2,159.7 | 2.28× | 19.61 | 3.51 | 7.59 | 2.20 |
-| `ps` one PID | 3,368.8 | 3,892.5 | 4,004.4 | 0.77× | 11.00 | 1.73 | 6.94 | 1.83 |
-| `cp -c` | 2,745.0 | 3,405.7 | 3,697.5 | 0.91× | 10.18 | 1.78 | 6.59 | 1.53 |
-| `mkdir` | 3,355.8 | 3,279.3 | 3,661.0 | 0.78× | 10.65 | 1.77 | 6.49 | 1.52 |
-| `rm -f` | 3,244.1 | 3,741.0 | 3,974.7 | 0.89× | 11.43 | 1.72 | 6.82 | 1.52 |
-| `mkdir` × 32 paths | 1,518.3 | 1,519.3 | 1,312.9 | 1.02× | 37.14 | 5.37 | 7.05 | 1.53 |
-| `rm -f` × 32 paths | 1,313.9 | 1,565.9 | 1,402.0 | 0.88× | 33.08 | 4.86 | 6.82 | 1.53 |
-| Stage and clean up | 366.5 | 417.8 | 435.2 | 1.06× | 89.26 | 9.89 | 4.30 | 1.83 |
-| Review six reads | 1,299.3 | 1,515.9 | 1,546.2 | 5.35× | 25.78 | 5.20 | 8.05 | 2.05 |
+| `diff -q` equal | 2,003.7 | 2,326.2 | 2,360.8 | 3.78× | 18.07 | 3.19 | 7.53 | 1.77 |
+| `diff -q` changed | 2,580.2 | 2,872.4 | 3,079.4 | 2.63× | 14.09 | 2.46 | 7.59 | 1.80 |
+| `diff -u` changed | 1,798.1 | 2,190.5 | 2,213.9 | 2.38× | 17.82 | 3.50 | 7.75 | 2.19 |
+| `ps` one PID | 3,386.1 | 3,744.6 | 4,087.5 | 0.76× | 9.38 | 1.71 | 6.99 | 1.81 |
+| `cp -c` | 2,942.1 | 3,491.7 | 3,723.6 | 0.87× | 10.06 | 1.77 | 6.58 | 1.53 |
+| `mkdir` | 2,993.3 | 3,580.5 | 3,944.5 | 0.73× | 9.80 | 1.73 | 6.81 | 1.52 |
+| `rm -f` | 3,283.7 | 3,687.1 | 3,935.9 | 0.87× | 10.73 | 1.70 | 6.70 | 1.52 |
+| `mkdir` × 32 paths | 1,257.1 | 1,547.8 | 971.0 | 1.10× | 49.94 | 8.37 | 8.12 | 1.53 |
+| `rm -f` × 32 paths | 1,521.2 | 1,629.1 | 1,643.1 | 1.12× | 24.30 | 4.35 | 7.15 | 1.53 |
+| Stage and clean up | 379.7 | 400.8 | 404.6 | 0.90× | 98.36 | 9.72 | 3.93 | 1.81 |
+| Review six reads | 1,282.3 | 1,468.0 | 1,539.3 | 5.44× | 24.76 | 5.37 | 8.27 | 2.06 |
 
 The [agent runner](bench/agents.rs) checks output, diagnostics and exit status, including status 1 for a difference. Every write gets a private directory. Five shuffled batches collected 50, 80, 160 and 300 samples per variant at the four widths. Timing includes launches and draining stdout. The [CSV](bench/m4-agents.csv) records one preliminary single-job timing per variant in `first_ms`, repeated at all widths. This probe uses normal OS caches.
 
 ### Agent workflows
 
-The [workflow benchmark](bench/m4-tools.csv) models an existing checkout with one tracked edit and three untracked files. The [fresh checkout control](bench/m4-git-created.csv) keeps the original creation times so Git may need to check the contents of recently indexed files. At 30 jobs the fresh checkout reached **91.9 workflows/s** with batching and **53.4/s** with macOS tools and Apple Git (**1.72×**). The p95 time per workflow was 479 ms versus 849 ms.
+The [workflow benchmark](bench/m4-tools.csv) models an existing checkout with one tracked edit and three untracked files. The [fresh checkout control](bench/m4-git-created.csv) keeps the original creation times so Git may need to check the contents of recently indexed files. At 30 jobs the fresh checkout reached **88.3 workflows/s** with batching and **52.1/s** with macOS tools and Apple Git (**1.69×**). The p95 time per workflow was 455 ms versus 863 ms.
 
 Each file batch runs grep, head, sed, cut, tail, find and a cat/grep/wc pipeline. The first two rate columns cover these seven operations. The remaining rates include the two Git reads, which JUtils runs through `apple-git`. Rates are completed workflows per second. The last column shows p95 latency for all nine operations.
 
 | Jobs | BSD files | JUtils batch | BSD + Apple Git | BSD + Xcode Git | JUtils + Git | vs stock macOS | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 21.0 | 452.6 | 13.2 | 15.4 | 48.9 | 3.70× | 21.0 ms |
-| 8 | 100.4 | 2,009.8 | 62.5 | 77.4 | 233.6 | 3.74× | 36.2 ms |
-| 16 | 108.5 | 2,194.7 | 67.5 | 81.3 | 249.8 | 3.70× | 67.4 ms |
-| 30 | 112.2 | 2,321.7 | 68.7 | 83.4 | 245.3 | 3.57× | 182.4 ms |
+| 1 | 21.0 | 452.6 | 13.2 | 15.3 | 48.6 | 3.68× | 21.1 ms |
+| 8 | 98.0 | 2,005.4 | 61.0 | 76.2 | 229.5 | 3.77× | 38.5 ms |
+| 16 | 104.4 | 1,932.5 | 67.7 | 82.8 | 243.2 | 3.59× | 70.5 ms |
+| 30 | 109.8 | 2,180.8 | 68.8 | 82.0 | 249.4 | 3.63× | 168.1 ms |
 
 ### Path checks in one process
 
@@ -355,10 +392,10 @@ Each run calls `pwd -P`, `realpath`, `readlink`, `stat`, `dirname` and `basename
 
 | Jobs | JUtils | BSD | GNU | uutils | vs best | JUtils p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 699.8 | 177.8 | 137.5 | 49.1 | 3.94× | 1.50 ms |
-| 8 | 3,374.3 | 884.2 | 693.4 | 259.7 | 3.82× | 2.52 ms |
-| 16 | 3,543.8 | 979.1 | 747.3 | 297.0 | 3.62× | 5.33 ms |
-| 30 | 3,850.0 | 919.1 | 747.0 | 256.9 | 4.19× | 10.74 ms |
+| 1 | 691.4 | 177.0 | 135.5 | 47.9 | 3.91× | 1.55 ms |
+| 8 | 3,222.3 | 802.6 | 659.3 | 232.8 | 4.02× | 2.91 ms |
+| 16 | 3,682.7 | 944.4 | 781.3 | 273.0 | 3.90× | 5.38 ms |
+| 30 | 4,020.9 | 921.0 | 758.6 | 274.6 | 4.37× | 9.20 ms |
 
 ### Repository traversal
 
@@ -368,20 +405,20 @@ The [directory benchmarks](bench/m4-discovery.csv) use a small tree of 512 files
 
 | Command | JUtils | BSD | GNU | uutils | Search | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pwd -P` | 726.0 | 1,088.9 | 825.7 | 290.9 | — | 0.67× |
-| `realpath code.link` | 708.5 | 1,085.3 | 816.1 | 287.6 | — | 0.65× |
-| `readlink code.link` | 723.0 | 1,013.8 | 823.0 | 288.7 | — | 0.71× |
-| `stat -f %z code` | 711.3 | 981.5 | 796.3 | 278.5 | — | 0.72× |
-| `dirname tree/file123.rs` | 716.9 | 1,100.3 | 826.3 | 289.2 | — | 0.65× |
-| `basename -s .rs tree/file123.rs` | 711.0 | 1,093.2 | 836.7 | 283.0 | — | 0.65× |
-| `ls -a tree` | 628.0 | 647.5 | 565.9 | 236.0 | — | 0.97× |
-| `nl -ba code` | 434.0 | 153.1 | 131.8 | 193.1 | — | 2.25× |
-| `batch rg -nF needle logs` | 69.5 | 2.003 | 19.1 | — | 58.2 | 1.20× |
-| `find tree -type f -name '*.rs'` | 610.4 | 655.3 | 577.9 | — | 226.5 | 0.93× |
-| `find project -name '*.rs' -type f` | 135.1 | 53.9 | 102.4 | — | 72.3 | 1.32× |
-| `find project -type f -name Cargo.toml` | 139.2 | 58.5 | 108.4 | — | 77.6 | 1.28× |
-| `pipe cat -n logs :: sed -n 1900000,1900020p` | 87.4 | 0.303 | 4.731 | — | — | 18.47× |
-| `pipe nl -ba logs :: sed -n 1900000,1900020p` | 73.9 | 2.820 | 2.730 | — | — | 26.20× |
+| `pwd -P` | 720.9 | 1,065.2 | 824.0 | 287.3 | — | 0.68× |
+| `realpath code.link` | 704.9 | 1,069.9 | 808.9 | 275.4 | — | 0.66× |
+| `readlink code.link` | 660.6 | 940.3 | 779.1 | 254.2 | — | 0.70× |
+| `stat -f %z code` | 659.1 | 924.1 | 718.6 | 235.9 | — | 0.71× |
+| `dirname tree/file123.rs` | 679.3 | 1,075.0 | 798.0 | 259.4 | — | 0.63× |
+| `basename -s .rs tree/file123.rs` | 663.2 | 1,074.0 | 826.5 | 263.3 | — | 0.62× |
+| `ls -a tree` | 621.1 | 688.0 | 622.4 | 241.0 | — | 0.90× |
+| `nl -ba code` | 458.3 | 151.7 | 134.8 | 191.9 | — | 2.39× |
+| `batch rg -nF needle logs` | 69.3 | 1.966 | 19.2 | — | 58.3 | 1.19× |
+| `find tree -type f -name '*.rs'` | 635.5 | 716.7 | 605.4 | — | 244.3 | 0.89× |
+| `find project -name '*.rs' -type f` | 136.2 | 51.9 | 102.5 | — | 71.1 | 1.33× |
+| `find project -type f -name Cargo.toml` | 141.1 | 56.6 | 110.0 | — | 77.7 | 1.28× |
+| `pipe cat -n logs :: sed -n 1900000,1900020p` | 87.8 | 0.265 | 4.736 | — | — | 18.54× |
+| `pipe nl -ba logs :: sed -n 1900000,1900020p` | 70.6 | 2.973 | 2.721 | — | — | 23.76× |
 
 ### Pipeline throughput
 
@@ -389,10 +426,10 @@ The runner compares `cat code | grep -aF needle | wc -l` with `jutils pipe cat c
 
 | Jobs | BSD runs/s | JUtils runs/s | vs BSD | BSD p95 | JUtils p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 100.3 | 665.9 | 6.64× | 15.12 ms | 1.64 ms |
-| 8 | 424.9 | 3,097.9 | 7.29× | 21.55 ms | 3.01 ms |
-| 16 | 498.9 | 3,498.7 | 7.01× | 35.21 ms | 6.07 ms |
-| 30 | 493.9 | 3,664.3 | 7.42× | 87.58 ms | 11.57 ms |
+| 1 | 90.8 | 657.7 | 7.24× | 15.10 ms | 1.67 ms |
+| 8 | 438.1 | 3,042.5 | 6.94× | 20.21 ms | 3.14 ms |
+| 16 | 436.1 | 3,484.9 | 7.99× | 39.98 ms | 5.92 ms |
+| 30 | 469.1 | 3,477.9 | 7.41× | 97.24 ms | 10.62 ms |
 
 ### Utility throughput
 
@@ -400,19 +437,19 @@ Invocations per second at one job. The inputs are 1.75 MiB of generated source (
 
 | Command | JUtils | BSD | GNU | uutils | Search | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `grep -aF needle code` | 666.3 | 112.8 | 691.7 | — | 353.6 | 0.96× |
-| `cut -d : -f 2 code` | 560.1 | 43.3 | 404.0 | 243.3 | — | 1.39× |
-| `head -n 100 code` | 706.1 | 1,098.3 | 820.7 | 286.4 | — | 0.64× |
-| `tail -n 100 code` | 709.0 | 1,029.8 | 785.8 | 286.2 | — | 0.69× |
-| `cat code` | 670.0 | 992.1 | 777.9 | 279.3 | — | 0.68× |
-| `sed -n 30,100p code` | 691.5 | 293.5 | 312.7 | — | — | 2.21× |
-| `ls -1 tree` | 644.5 | 746.4 | 655.6 | 255.4 | — | 0.86× |
-| `find tree -maxdepth 1 -type f -print` | 643.3 | 772.0 | 653.5 | — | 262.1 | 0.83× |
-| `wc -l lines` | 513.8 | 112.6 | — | — | — | 4.57× |
-| `sort code` | 323.5 | 118.2 | 137.8 | 167.4 | — | 1.93× |
-| `uniq code` | 540.2 | 256.3 | 260.0 | 235.7 | — | 2.08× |
-| `tr : , < code` | 663.9 | 19.8 | 428.9 | 286.5 | — | 1.55× |
-| `awk '{print $1}' code` | 542.5 | 32.2 | 110.0 | — | — | 4.93× |
+| `grep -aF needle code` | 639.4 | 110.6 | 673.0 | — | 328.5 | 0.95× |
+| `cut -d : -f 2 code` | 548.7 | 43.5 | 400.0 | 235.6 | — | 1.37× |
+| `head -n 100 code` | 691.6 | 1,057.9 | 778.2 | 260.0 | — | 0.65× |
+| `tail -n 100 code` | 666.8 | 1,030.7 | 732.4 | 267.9 | — | 0.65× |
+| `cat code` | 646.9 | 948.6 | 752.0 | 264.3 | — | 0.68× |
+| `sed -n 30,100p code` | 673.0 | 289.3 | 310.9 | — | — | 2.16× |
+| `ls -1 tree` | 639.6 | 735.9 | 643.4 | 241.3 | — | 0.87× |
+| `find tree -maxdepth 1 -type f -print` | 610.4 | 722.2 | 619.5 | — | 254.9 | 0.85× |
+| `wc -l lines` | 401.3 | 103.4 | — | — | — | 3.88× |
+| `sort code` | 321.6 | 118.4 | 137.0 | 157.7 | — | 2.04× |
+| `uniq code` | 535.4 | 255.8 | 257.1 | 230.0 | — | 2.08× |
+| `tr : , < code` | 650.7 | 20.5 | 421.1 | 265.4 | — | 1.55× |
+| `awk '{print $1}' code` | 519.2 | 31.3 | 104.2 | — | — | 4.98× |
 
 ### Filtering and deduplication
 
@@ -424,18 +461,18 @@ The [first-seen example](#deduplicate-a-path-list) streams the list with awk. On
 
 | Command | JUtils | BSD | GNU | uutils | vs best | Peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `awk '/needle/' logs` | 76.6 | 0.446 | 6.270 | — | 12.21× | 2.97 |
-| `awk '/needle/ {print $2}' logs` | 81.3 | 0.450 | 6.275 | — | 12.95× | 2.38 |
-| `awk '/needle/ {n++} END {print n+0}' logs` | 81.6 | 0.451 | 6.334 | — | 12.88× | 2.03 |
-| `awk '!seen[$0]++' paths` | 278.3 | 2.361 | 10.6 | — | 26.16× | 2.20 |
-| `sort -u paths` | 163.6 | 7.711 | 26.2 | 35.1 | 4.66× | 22.58 |
-| `sort -u cycling` | 215.7 | 3.616 | 18.1 | 16.8 | 11.94× | 22.30 |
-| `awk '!seen[$0]++' cycling` | 205.7 | 2.267 | 8.674 | — | 23.71× | 2.20 |
-| `sort -u shuffled` | 48.9 | 4.486 | 15.0 | 15.2 | 3.22× | 22.59 |
-| `awk '!seen[$0]++' shuffled` | 55.6 | 2.274 | 8.274 | — | 6.72× | 2.20 |
-| `cat -n large` | 85.0 | 1.291 | 34.5 | 60.9 | 1.40× | 2.05 |
-| `nl -ba large` | 66.4 | 11.6 | 10.2 | 38.6 | 1.72× | 30.02 |
-| `uniq -c paths` | 212.5 | 16.4 | — | — | 12.99× | 22.34 |
+| `awk '/needle/' logs` | 79.1 | 0.454 | 6.321 | — | 12.51× | 3.00 |
+| `awk '/needle/ {print $2}' logs` | 81.1 | 0.448 | 6.306 | — | 12.87× | 2.41 |
+| `awk '/needle/ {n++} END {print n+0}' logs` | 80.4 | 0.448 | 6.390 | — | 12.59× | 2.02 |
+| `awk '!seen[$0]++' paths` | 276.0 | 2.298 | 10.7 | — | 25.90× | 2.22 |
+| `sort -u paths` | 164.4 | 7.852 | 26.5 | 34.8 | 4.72× | 22.59 |
+| `sort -u cycling` | 212.5 | 3.683 | 17.9 | 16.5 | 11.87× | 22.31 |
+| `awk '!seen[$0]++' cycling` | 207.6 | 2.276 | 8.653 | — | 23.99× | 2.22 |
+| `sort -u shuffled` | 48.7 | 4.586 | 14.7 | 15.0 | 3.24× | 22.61 |
+| `awk '!seen[$0]++' shuffled` | 55.3 | 2.300 | 8.236 | — | 6.72× | 2.22 |
+| `cat -n large` | 86.5 | 1.295 | 37.6 | 59.7 | 1.45× | 2.03 |
+| `nl -ba large` | 68.1 | 11.8 | 10.2 | 38.8 | 1.76× | 30.02 |
+| `uniq -c paths` | 194.5 | 16.5 | — | — | 11.81× | 22.33 |
 
 ### Record counts and case-insensitive search
 
@@ -443,19 +480,19 @@ Files per second at one job. The `code` fixture contains 1.75 MiB of generated s
 
 | Command | JUtils | BSD | GNU | rg | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `awk 'END {print NR}' code` | 655.9 | 34.3 | 180.0 | — | 3.64× |
-| `sed -n '$=' code` | 641.3 | 196.9 | 260.5 | — | 2.46× |
-| `grep -c '^' code` | 659.4 | 369.9 | 465.0 | 289.9 | 1.42× |
-| `awk 'END {print NR}' lines` | 448.0 | 2.064 | 6.583 | — | 68.05× |
-| `sed -n '$=' lines` | 460.7 | 1.005 | 4.042 | — | 113.99× |
-| `grep -c '^' lines` | 474.0 | 2.848 | 6.231 | 6.820 | 69.51× |
-| `grep -i NeEDLe code` | 618.0 | 33.9 | 483.2 | 319.0 | 1.28× |
-| `grep -ic NeEDLe large` | 207.7 | 2.419 | 100.5 | 134.8 | 1.54× |
-| `awk 'END {print NR}' logs` | 87.5 | 0.547 | 11.3 | — | 7.72× |
-| `sed -n '$=' logs` | 88.9 | 4.220 | 6.207 | — | 14.33× |
-| `grep -Fc needle logs` | 83.2 | 1.977 | 28.3 | 71.9 | 1.16× |
-| `grep -c '^$' lines` | 440.6 | 2.873 | 6.300 | 6.915 | 63.71× |
-| `sed -n '$=' dense-log` | 200.1 | 0.223 | 0.928 | — | 215.66× |
+| `awk 'END {print NR}' code` | 654.8 | 31.7 | 183.1 | — | 3.58× |
+| `sed -n '$=' code` | 661.9 | 207.7 | 266.9 | — | 2.48× |
+| `grep -c '^' code` | 667.1 | 370.0 | 464.1 | 294.9 | 1.44× |
+| `awk 'END {print NR}' lines` | 448.2 | 2.073 | 6.274 | — | 71.44× |
+| `sed -n '$=' lines` | 462.3 | 0.998 | 4.019 | — | 115.02× |
+| `grep -c '^' lines` | 460.1 | 2.746 | 6.218 | 6.823 | 67.43× |
+| `grep -i NeEDLe code` | 627.6 | 36.6 | 485.2 | 321.0 | 1.29× |
+| `grep -ic NeEDLe large` | 205.2 | 2.378 | 99.3 | 134.1 | 1.53× |
+| `awk 'END {print NR}' logs` | 88.8 | 0.553 | 11.2 | — | 7.90× |
+| `sed -n '$=' logs` | 89.1 | 4.246 | 6.239 | — | 14.27× |
+| `grep -Fc needle logs` | 83.4 | 1.930 | 27.9 | 72.9 | 1.14× |
+| `grep -c '^$' lines` | 447.5 | 2.674 | 6.445 | 6.858 | 65.25× |
+| `sed -n '$=' dense-log` | 188.0 | 0.237 | 0.960 | — | 195.82× |
 
 ### Record excerpts and anchors
 
@@ -463,13 +500,13 @@ Files per second at one job. The 112 MiB log has 2,097,152 records. The 28 MiB f
 
 | Command | JUtils | BSD | GNU | ripgrep | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `awk 'NR>=1900000 && NR<=1900020' logs` | 91.3 | 0.540 | 6.953 | — | 13.13× |
-| `awk 'NR==30000 {print $2}' code` | 677.1 | 32.7 | 164.0 | — | 4.13× |
-| `awk '{n+=NF} END {print n+0}' large` | 254.9 | 2.221 | 14.6 | — | 17.43× |
-| `awk 'END {print $0}' large` | 305.5 | 2.228 | 38.7 | — | 7.88× |
-| `sed -n '$p' lines` | 492.1 | 0.978 | 3.975 | — | 123.81× |
-| `sed -n '/^needle/p' large` | 247.7 | 10.0 | 21.9 | — | 11.30× |
-| `grep -c '^needle' logs` | 83.7 | 3.695 | 32.9 | 70.9 | 1.18× |
+| `awk 'NR>=1900000 && NR<=1900020' logs` | 86.2 | 0.549 | 6.990 | — | 12.33× |
+| `awk 'NR==30000 {print $2}' code` | 646.3 | 34.2 | 155.6 | — | 4.15× |
+| `awk '{n+=NF} END {print n+0}' large` | 235.7 | 2.188 | 14.7 | — | 16.04× |
+| `awk 'END {print $0}' large` | 256.1 | 2.221 | 38.0 | — | 6.74× |
+| `sed -n '$p' lines` | 478.7 | 0.994 | 3.997 | — | 119.76× |
+| `sed -n '/^needle/p' large` | 232.2 | 9.950 | 21.9 | — | 10.59× |
+| `grep -c '^needle' logs` | 80.7 | 3.711 | 32.1 | 67.5 | 1.20× |
 
 ### Field lookups and line numbers
 
@@ -477,16 +514,16 @@ Operations per second at one job. Input sizes are 112 MiB for `logs`, 28 MiB for
 
 | Command | JUtils | BSD | GNU | uutils | Search | vs best |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `awk '$1 == "needle" {print $2}' logs` | 79.0 | 0.537 | 4.794 | — | — | 16.48× |
-| `awk '$1 == "needle" {n++} END {print n+0}' large` | 218.7 | 2.166 | 17.7 | — | — | 12.34× |
-| `awk '/needle/ {print NR}' large` | 198.4 | 1.809 | 22.4 | — | — | 8.84× |
-| `sed -n '/^needle/=' large` | 216.2 | 9.852 | 22.1 | — | — | 9.78× |
-| `grep -n needle logs` | 69.5 | 1.961 | 19.0 | — | 58.0 | 1.20× |
-| `grep -Fxc src/module_7.rs paths` | 269.1 | 3.624 | 140.4 | — | 178.1 | 1.51× |
-| `ls -1A wide` | 234.1 | 117.3 | 181.2 | 115.0 | — | 1.29× |
-| `find wide -maxdepth 1 -type f -print` | 278.0 | 163.5 | 231.8 | — | 120.5 | 1.20× |
+| `awk '$1 == "needle" {print $2}' logs` | 76.5 | 0.542 | 4.798 | — | — | 15.95× |
+| `awk '$1 == "needle" {n++} END {print n+0}' large` | 213.7 | 2.166 | 17.4 | — | — | 12.26× |
+| `awk '/needle/ {print NR}' large` | 194.5 | 1.816 | 22.1 | — | — | 8.80× |
+| `sed -n '/^needle/=' large` | 208.2 | 9.655 | 22.0 | — | — | 9.48× |
+| `grep -n needle logs` | 66.7 | 1.962 | 18.7 | — | 56.4 | 1.18× |
+| `grep -Fxc src/module_7.rs paths` | 264.3 | 3.444 | 143.9 | — | 166.3 | 1.59× |
+| `ls -1A wide` | 259.9 | 118.4 | 183.8 | 114.5 | — | 1.41× |
+| `find wide -maxdepth 1 -type f -print` | 282.6 | 156.4 | 231.3 | — | 116.3 | 1.22× |
 
-For [numbered fixed-string searches](bench/m4-sparse.csv) at 30 jobs, JUtils scanned **1,448 path lists/s** with a peak of **2.25 MiB** per process. GNU grep handled 3,435/s, ripgrep 1,044/s and macOS grep 23/s. Each invocation ran `grep -Fn src/module_7.rs paths` against 1.2 million paths in groups of 256. JUtils reads blocks, counts skipped lines and keeps only the matching output until the entire input passes its text checks.
+For [numbered fixed-string searches](bench/m4-sparse.csv) at 30 jobs, JUtils scanned **1,389 path lists/s** with a peak of **2.25 MiB** per process. GNU grep handled 3,244/s, ripgrep 993/s and macOS grep 22/s. Each invocation ran `grep -Fn src/module_7.rs paths` against 1.2 million paths in groups of 256. JUtils reads blocks, counts skipped lines and keeps only the matching output until the entire input passes its text checks.
 
 ### Record lengths
 
@@ -494,30 +531,30 @@ Files per second at one job. The `diagnostics` fixture contains 1,048,576 genera
 
 | Command | JUtils | BSD | GNU | vs best |
 | --- | ---: | ---: | ---: | ---: |
-| `awk 'length($0)>120 {print NR}' diagnostics` | 182.3 | 2.418 | 11.9 | 15.34× |
-| `awk 'length>120 {n++} END {print n+0}' diagnostics` | 196.5 | 2.433 | 11.9 | 16.47× |
-| `awk '{if(length>max)max=length} END {print max+0}' diagnostics` | 239.2 | 2.423 | 11.7 | 20.37× |
-| `awk '{n+=length($0)} END {print n+0}' diagnostics` | 258.9 | 2.404 | 12.9 | 20.08× |
-| `awk '{n+=length($0)} END {print n+0}' code` | 629.7 | 32.9 | 137.7 | 4.57× |
-| `awk '{n+=length($0)} END {print n+0}' large` | 231.5 | 2.078 | 20.7 | 11.20× |
-| `awk '{n+=length($0)} END {print n+0}' logs` | 85.4 | 0.509 | 5.721 | 14.93× |
+| `awk 'length($0)>120 {print NR}' diagnostics` | 177.3 | 2.336 | 11.9 | 14.93× |
+| `awk 'length>120 {n++} END {print n+0}' diagnostics` | 201.4 | 2.413 | 11.9 | 16.95× |
+| `awk '{if(length>max)max=length} END {print max+0}' diagnostics` | 240.6 | 2.378 | 11.8 | 20.38× |
+| `awk '{n+=length($0)} END {print n+0}' diagnostics` | 257.5 | 2.406 | 13.0 | 19.83× |
+| `awk '{n+=length($0)} END {print n+0}' code` | 604.0 | 31.7 | 135.5 | 4.46× |
+| `awk '{n+=length($0)} END {print n+0}' large` | 229.5 | 2.117 | 20.6 | 11.16× |
+| `awk '{n+=length($0)} END {print n+0}' logs` | 84.2 | 0.530 | 5.715 | 14.74× |
 
 ### Git throughput
 
-Reads per second at one job. `apple-git` calls Xcode Git directly. The `git` wrapper calls the Git on PATH, which was Homebrew Git on this Mac. Both wrappers add launch overhead. Direct Xcode Git beat the `apple-git` wrapper on all ten single-job reads. If the project already uses the intended Git executable, call it directly.
+Reads per second at one job. `apple-git` calls Xcode Git directly. The `git` wrapper calls the Git on PATH, which was Homebrew Git on this Mac. Both wrappers add launch overhead. Direct Xcode Git beat the `apple-git` wrapper on 10 of 10 single-job reads. If the project already uses the intended Git executable, call it directly.
 
 | Read | Apple Git | Xcode Git | `apple-git` | Homebrew Git | `git` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain` | 100.6 | 236.2 | 170.5 | 208.3 | 151.6 |
-| `diff -- code` | 62.4 | 96.9 | 83.2 | 104.5 | 89.8 |
-| `log -1 --format=%s` | 110.4 | 278.6 | 197.0 | 240.3 | 174.1 |
-| `show HEAD:code` | 100.4 | 227.6 | 169.7 | 203.3 | 151.3 |
-| `grep -F needle -- code` | 94.1 | 197.4 | 154.5 | 199.1 | 150.7 |
-| `cat-file -p HEAD:code` | 101.4 | 232.8 | 169.8 | 206.7 | 154.1 |
-| `-C tree rev-parse --show-toplevel` | 117.2 | 332.8 | 222.4 | 290.6 | 193.6 |
-| `-C tree ls-files` | 116.8 | 316.3 | 214.4 | 273.6 | 191.2 |
-| `--no-pager ls-tree --name-only HEAD` | 111.5 | 281.0 | 198.9 | 243.3 | 174.7 |
-| `blame -L 1,20 HEAD -- code` | 94.4 | 197.0 | 153.0 | 180.9 | 139.5 |
+| `status --porcelain` | 96.6 | 219.7 | 166.9 | 195.5 | 144.4 |
+| `diff -- code` | 60.8 | 94.1 | 82.2 | 101.6 | 87.5 |
+| `log -1 --format=%s` | 101.4 | 236.8 | 191.4 | 224.6 | 161.9 |
+| `show HEAD:code` | 97.3 | 222.7 | 168.1 | 197.6 | 147.3 |
+| `grep -F needle -- code` | 92.8 | 200.8 | 152.9 | 197.8 | 151.4 |
+| `cat-file -p HEAD:code` | 101.4 | 229.7 | 170.9 | 204.5 | 153.6 |
+| `-C tree rev-parse --show-toplevel` | 118.7 | 329.8 | 222.6 | 288.7 | 196.6 |
+| `-C tree ls-files` | 116.3 | 316.4 | 215.0 | 279.3 | 192.5 |
+| `--no-pager ls-tree --name-only HEAD` | 108.8 | 280.2 | 196.1 | 240.4 | 172.8 |
+| `blame -L 1,20 HEAD -- code` | 92.9 | 197.5 | 154.4 | 180.9 | 137.3 |
 
 ### Startup and short reads
 
@@ -525,10 +562,10 @@ The first four timings are median launch and empty-file copy times in millisecon
 
 | Jobs | JUtils fresh | JUtils repeat | BSD installed warm | JUtils installed warm | Head batches/s | Tail batches/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 136.198 | 7.550 | 0.879 | 1.347 | 483.0 | 433.8 |
-| 8 | 139.874 | 7.555 | 1.426 | 1.989 | 1,839.0 | 1,234.8 |
-| 16 | 140.203 | 5.480 | 2.602 | 3.531 | 1,959.5 | 1,427.0 |
-| 30 | 142.288 | 7.017 | 4.231 | 5.828 | 1,875.1 | 1,802.8 |
+| 1 | 134.624 | 7.179 | 0.933 | 1.419 | 471.2 | 452.3 |
+| 8 | 135.561 | 7.463 | 1.429 | 1.902 | 1,889.3 | 1,838.0 |
+| 16 | 140.292 | 5.464 | 2.726 | 3.661 | 1,943.0 | 1,876.2 |
+| 30 | 140.386 | 7.316 | 4.365 | 6.133 | 1,854.8 | 1,831.1 |
 
 <!-- end results -->
 
@@ -569,12 +606,22 @@ export JUTILS="$PWD/dist/jutils"
 "$bench" --startup --out target/m4-counts-startup.csv
 ```
 
-For a benchmark refresh, provide `gdiff` and `rg` for the opening comparisons, replace the fifteen report CSVs in `bench/` together, update machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the opening comparisons, workflow summary, chart and tables under [Measurements](#measurements). `cargo test --locked --example benchmark` checks them against the CSVs.
+To reproduce the [session benchmark](examples/sessions.rs), use ripgrep 16.0.0 and Homebrew Git 2.56.1 on PATH. These tests time local Rust processes communicating over pipes. They exclude agent reasoning, MCP client overhead and network calls.
+
+```sh
+cargo build --release --locked --example sessions
+RG="$(command -v rg)" GIT_BIN="$(command -v git)" REPEATS=3 \
+  target/release/examples/sessions 1 8 16 30 100 >target/m4-sessions.csv
+```
+
+The fixture holds 128 generated Rust files and a tracked edit. Each lane starts one worker and sends one initial request plus `max(3, ceil(12 / lanes))` repeat requests. Each comparison uses fresh commands on the same data, including one multi-pattern ripgrep command for the eight distinct literals. Ripgrep includes hidden and ignored paths and sorts by path. Three batches rotate the order. The runner checks success and concatenated bytes on every request. Wall time includes launch, replies, JSON decoding, shutdown and reaping. The first request includes process startup with normal OS caches. The CSV reports first and warm median and p95, mean CPU milliseconds per request, average busy cores and peak single-child RSS using `wait4`. CPU and memory exclude the driver.
+
+For a benchmark refresh, provide `gdiff` and `rg` for the opening comparisons, replace the sixteen report CSVs in `bench/` together, update machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the opening comparisons, workflow summary, [session results](#session-throughput) and the chart and tables under [Measurements](#measurements). Review the surrounding prose after refreshing. `cargo test --locked --example benchmark` checks them against the CSVs.
 
 <details>
 <summary>Inputs, timing and competitor versions</summary>
 
-The [Rust runner](bench/main.rs) uses seeded inputs and shuffles variant order. For the `previous` rows in the selector CSV, add `--baseline "$CONTROL"` to the `--selectors` command. Set `CONTROL` to the path of the universal binary built from [72811a5](https://github.com/JudeMurphy/JUtils/commit/72811a572361f61f14c09e3c496d89d0c2ffbbb1). Four regression checks use the same control. The control rows stay out of the comparison tables. At 30 jobs the numbered path search improved 2.17× against the control, with about 90% less peak memory. At one job the 200-launch checks showed a 2.8% throughput loss for `grep -aF` and a 0.4% loss for the awk field extraction.
+The [Rust runner](bench/main.rs) uses seeded inputs and shuffles variant order. For the `previous` rows in the selector CSV, add `--baseline "$CONTROL"` to the `--selectors` command. Set `CONTROL` to the path of the universal binary built from [0874f4d](https://github.com/JudeMurphy/JUtils/commit/0874f4d9d838e378a214ea570b179044e9a14f27). Four regression checks use the same control. The control rows stay out of the comparison tables. At 30 jobs, throughput for the numbered path search was 2.3% lower than the control. At one job the 200-launch checks measured 0.2% lower throughput for `grep -aF` and 0.3% lower throughput for awk field extraction. Small differences can reflect run-to-run variation.
 
 ```sh
 "$bench" --baseline "$CONTROL" --jobs 1 --out target/m4-controls.csv \
@@ -606,10 +653,12 @@ Run from the checkout after building `dist/jutils` with the release script.
 rustup component add rustfmt clippy
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --bin jutils --examples
+cargo test --locked --all-targets
+JUTILS_AGENT="$PWD/dist/jutils-agent" cargo test --locked --test session
 JUTILS=dist/jutils DIFF_CASES=2000 cargo test --locked --test inspect --test mutations
 JUTILS=dist/jutils FUZZ=125 SEED=4903 cargo test --locked --test differential --test directory
 # On Apple Silicon, also test the standalone ARM64 executable.
+JUTILS_AGENT="$PWD/dist/jutils-agent-aarch64" cargo test --locked --test session
 JUTILS=dist/jutils-aarch64 FUZZ=10 SEED=1987 cargo test --locked --test differential --test directory
 ```
 

@@ -505,9 +505,109 @@ fn chart(
     svg
 }
 
+fn sessions(readme: &mut String, csv: &str) -> io::Result<String> {
+    let mut rates = HashMap::new();
+    for line in csv.lines().skip(1) {
+        let invalid = || io::Error::other(format!("invalid session measurement {line}"));
+        let cols: Vec<_> = line.split(',').collect();
+        if cols.len() != 14 {
+            return Err(invalid());
+        }
+        let rate = cols[10].parse::<f64>().map_err(|_| invalid())?;
+        let key = (
+            cols[0],
+            cols[1],
+            cols[2].parse::<usize>().map_err(|_| invalid())?,
+        );
+        if rate <= 0. || !rate.is_finite() || rates.insert(key, rate).is_some() {
+            return Err(invalid());
+        }
+    }
+    let get = |case: &str, route: &str, jobs| {
+        rates
+            .get(&(case, route, jobs))
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("missing {case} {route} at {jobs} sessions")))
+    };
+    let mut rows = String::new();
+    for (case, task, route, baseline) in [
+        ("preview", "First three lines", "macOS", "macOS head"),
+        ("review", "Five file reads", "batch", "JUtils batch"),
+        ("files", "List 128 paths", "rg", "ripgrep"),
+        ("search", "One literal", "rg", "ripgrep"),
+        ("symbols", "Eight literals", "rg", "ripgrep"),
+        ("objects", "Check eight objects", "git-batch", "Git batch"),
+        (
+            "checkout",
+            "Five reads + status + diff",
+            "macOS-git",
+            "macOS + Git",
+        ),
+    ] {
+        write!(rows, "| {task} |").unwrap();
+        for jobs in [1, 8, 16, 30, 100] {
+            write!(rows, " {} |", value(get(case, "worker", jobs)?)).unwrap();
+        }
+        let ratio = get(case, "worker", 100)? / get(case, route, 100)?;
+        writeln!(rows, " {ratio:.2}× {baseline} |").unwrap();
+    }
+    table(readme, "Session throughput", &rows)?;
+
+    let worker = get("review", "worker", 100)?;
+    let batch = get("review", "batch", 100)?;
+    let mac = get("review", "macOS", 100)?;
+    let peak = worker.max(batch).max(mac);
+    let mut svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="302" viewBox="0 0 1000 302" role="img" aria-labelledby="title desc">
+<title id="title">JUtils file reviews per second with 100 sessions</title>
+<desc id="desc">The worker delivers {:.2}× the throughput of macOS utilities and {:.2}× JUtils batch with process startup included.</desc>
+<rect width="1000" height="302" rx="20" fill="#090e1b"/>
+<g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
+<text x="36" y="54" font-size="32" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>100 concurrent sessions</text>
+<text x="964" y="51" text-anchor="end" font-size="18" letter-spacing="1.4" font-weight="700" fill="#b9a4ff">APPLE M4</text>
+<text x="36" y="92" font-size="20" fill="#becadc">Five reads per file review  ·  Reviews per second including startup  ·  Higher is better</text>
+<text x="964" y="92" text-anchor="end" font-size="16" letter-spacing="1" font-weight="600" fill="#b4c4db">WORKER SPEEDUP</text>
+<path d="M36 115H964" stroke="#2b384d"/>
+"##,
+        worker / mac,
+        worker / batch
+    );
+    for (label, rate, y, color) in [
+        ("JUtils worker", worker, 159, "#b9a4ff"),
+        ("JUtils batch", batch, 211, "#94c6ff"),
+        ("macOS tools", mac, 263, "#90a3be"),
+    ] {
+        let ratio = if rate == worker {
+            String::new()
+        } else {
+            format!("{:.2}×", worker / rate)
+        };
+        writeln!(
+            svg,
+            r##"<g transform="translate(36 {y})" font-size="23" font-weight="600">
+<text>{label}</text>
+<rect x="182" y="-19" width="466" height="22" rx="5" fill="#1b263a"/>
+<rect x="182" y="-19" width="{:.2}" height="22" rx="5" fill="{color}"/>
+<text x="790" text-anchor="end">{}</text>
+<text x="928" text-anchor="end" fill="#b9a4ff">{ratio}</text>
+</g>"##,
+            466. * rate / peak,
+            value(rate)
+        )
+        .unwrap();
+    }
+    svg.push_str("</g></svg>\n");
+    Ok(svg)
+}
+
 pub fn render(root: &Path) -> io::Result<()> {
     let path = root.join("README.md");
-    let (doc, svg) = generate(root, fs::read_to_string(&path)?)?;
+    let (mut doc, svg) = generate(root, fs::read_to_string(&path)?)?;
+    let agent = sessions(
+        &mut doc,
+        &fs::read_to_string(root.join("bench/m4-sessions.csv"))?,
+    )?;
+    fs::write(root.join("bench/sessions.svg"), agent)?;
     fs::write(root.join("bench/counts.svg"), svg)?;
     fs::write(path, doc)
 }
@@ -516,7 +616,16 @@ pub fn render(root: &Path) -> io::Result<()> {
 fn published_results_match_csv() {
     let root = Path::new(crate::ROOT);
     let doc = fs::read_to_string(root.join("README.md")).unwrap();
-    let (rendered, svg) = generate(root, doc.clone()).unwrap();
+    let (mut rendered, svg) = generate(root, doc.clone()).unwrap();
+    let agent = sessions(
+        &mut rendered,
+        &fs::read_to_string(root.join("bench/m4-sessions.csv")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agent,
+        fs::read_to_string(root.join("bench/sessions.svg")).unwrap()
+    );
     assert_eq!(rendered, doc);
     assert_eq!(
         svg,

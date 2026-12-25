@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Write},
 };
 
-pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
+pub fn run(tool: &str, args: &[&str], out: &mut impl Write, snapshot: Option<&[u8]>) -> Outcome {
     match (tool, args) {
         ("rg", [flags @ .., needle, path]) => {
             let flags = match flags {
@@ -103,7 +103,6 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 return None;
             }
             let finder = pattern(needle)?;
-            let (f, meta) = crate::files::regular_info(path)?;
             let mode = if flag.contains('n') {
                 Mode::Number
             } else if flag.contains('c') {
@@ -111,6 +110,13 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             } else {
                 Mode::Print
             };
+            if let Some(data) = snapshot {
+                if flag.contains('a') || memchr(0, data).is_some() {
+                    return None;
+                }
+                return search.in_memory(data, &finder, mode, out);
+            }
+            let (f, meta) = crate::files::regular_info(path)?;
             if flag.contains('a') {
                 return Some(grep(f, finder, mode, out));
             }
@@ -129,11 +135,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if matches!(mode, Mode::Count) || (!search.invert && (size > MAX_TEXT || fits)) {
                 return search.collect(f, finder, mode, tool, out);
             }
-            let data = text(f)?;
-            if let Err(error) = search.scan(&data, &finder, mode, out) {
-                return Some(Err(error));
-            }
-            Some(search.finish(mode, out))
+            search.in_memory(&text(f)?, &finder, mode, out)
         }
         ("cut", ["-b" | "-c", range, path]) => slice(range, path, out),
         ("cut", [arg, path]) if arg.starts_with("-b") || arg.starts_with("-c") => {
@@ -495,6 +497,11 @@ fn scan_chunks(
         let mut rest = buf;
         if !pending.is_empty() {
             let n = memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
+            if crate::SESSION && pending.len() + n > MAX_TEXT as usize {
+                return Err(io::Error::other(
+                    "input record exceeds the worker's 32 MiB limit",
+                ));
+            }
             pending.extend_from_slice(&rest[..n]);
             if !pending.ends_with(b"\n") {
                 return Ok(true);
@@ -799,6 +806,19 @@ struct Search {
 }
 
 impl Search {
+    fn in_memory(
+        mut self,
+        data: &[u8],
+        finder: &Finder<'_>,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> Outcome {
+        if let Err(error) = self.scan(data, finder, mode, out) {
+            return Some(Err(error));
+        }
+        Some(self.finish(mode, out))
+    }
+
     fn literal<'a>(&mut self, pattern: &'a str) -> Option<&'a str> {
         self.prefix = pattern.starts_with('^');
         self.suffix = pattern.ends_with('$');

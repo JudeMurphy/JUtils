@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="864" viewBox="0 0 1000 864" role="img" aria-labelledby="title desc">
 <title id="title">JUtils throughput compared with GNU and macOS awk, cat, nl and sed</title>
-<desc id="desc">JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk. At 1 job, 3.64× GNU awk and 19.14× macOS awk. At 8 jobs, 3.52× GNU awk and 16.90× macOS awk. At 16 jobs, 3.45× GNU awk and 18.03× macOS awk. At 30 jobs, 3.54× GNU awk and 18.33× macOS awk. 21 numbered lines in 112 MiB at one job, 87.4 files per second, 18.47× GNU cat + sed and 288.37× macOS cat + sed. 21 numbered lines in 112 MiB at one job, 73.9 files per second, 27.06× GNU nl + sed and 26.20× macOS nl + sed.</desc>
+<desc id="desc">JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk. At 1 job, 3.58× GNU awk and 20.65× macOS awk. At 8 jobs, 3.52× GNU awk and 17.48× macOS awk. At 16 jobs, 3.31× GNU awk and 17.39× macOS awk. At 30 jobs, 3.53× GNU awk and 18.10× macOS awk. 21 numbered lines in 112 MiB at one job, 87.8 files per second, 18.54× GNU cat + sed and 331.33× macOS cat + sed. 21 numbered lines in 112 MiB at one job, 70.6 files per second, 25.96× GNU nl + sed and 23.76× macOS nl + sed.</desc>
 <!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-numbered.csv (cat-window, nl-window) -->
 <rect width="1000" height="864" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
@@ -21,66 +21,66 @@
 <g transform="translate(0 179)">
 <text x="138" y="7" fill="#b9a4ff" font-size="21" font-weight="600">JUtils</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="67.03" height="14" rx="3" fill="#b9a4ff"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">655.9</text>
+<rect x="310" y="-7" width="67.01" height="14" rx="3" fill="#b9a4ff"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">654.8</text>
 </g>
 <g transform="translate(0 211)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">GNU awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="18.40" height="14" rx="3" fill="#98b4d8"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">180.0</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.64×</text>
+<rect x="310" y="-7" width="18.73" height="14" rx="3" fill="#98b4d8"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">183.1</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.58×</text>
 </g>
 <g transform="translate(0 243)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">macOS awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="3.50" height="14" rx="3" fill="#8496b3"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">34.3</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">19.14×</text>
+<rect x="310" y="-7" width="3.24" height="14" rx="3" fill="#8496b3"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">31.7</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">20.65×</text>
 </g>
 <path d="M36 269H964" stroke="#2b384d"/>
 <text x="60" y="335" text-anchor="middle" font-size="27" font-weight="700">8</text>
 <g transform="translate(0 295)">
 <text x="138" y="7" fill="#b9a4ff" font-size="21" font-weight="600">JUtils</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="307.95" height="14" rx="3" fill="#b9a4ff"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">3,013.3</text>
+<rect x="310" y="-7" width="306.66" height="14" rx="3" fill="#b9a4ff"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">2,996.5</text>
 </g>
 <g transform="translate(0 327)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">GNU awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="87.38" height="14" rx="3" fill="#98b4d8"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">855.0</text>
+<rect x="310" y="-7" width="87.13" height="14" rx="3" fill="#98b4d8"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">851.4</text>
 <text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.52×</text>
 </g>
 <g transform="translate(0 359)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">macOS awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="18.22" height="14" rx="3" fill="#8496b3"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">178.3</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">16.90×</text>
+<rect x="310" y="-7" width="17.55" height="14" rx="3" fill="#8496b3"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">171.5</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">17.48×</text>
 </g>
 <path d="M36 385H964" stroke="#2b384d"/>
 <text x="60" y="451" text-anchor="middle" font-size="27" font-weight="700">16</text>
 <g transform="translate(0 411)">
 <text x="138" y="7" fill="#b9a4ff" font-size="21" font-weight="600">JUtils</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="352.26" height="14" rx="3" fill="#b9a4ff"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">3,446.9</text>
+<rect x="310" y="-7" width="334.38" height="14" rx="3" fill="#b9a4ff"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">3,267.4</text>
 </g>
 <g transform="translate(0 443)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">GNU awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="102.12" height="14" rx="3" fill="#98b4d8"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">999.2</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.45×</text>
+<rect x="310" y="-7" width="101.16" height="14" rx="3" fill="#98b4d8"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">988.5</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.31×</text>
 </g>
 <g transform="translate(0 475)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">macOS awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="19.54" height="14" rx="3" fill="#8496b3"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">191.2</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">18.03×</text>
+<rect x="310" y="-7" width="19.23" height="14" rx="3" fill="#8496b3"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">187.9</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">17.39×</text>
 </g>
 <path d="M36 501H964" stroke="#2b384d"/>
 <text x="60" y="567" text-anchor="middle" font-size="27" font-weight="700">30</text>
@@ -88,21 +88,21 @@
 <text x="138" y="7" fill="#b9a4ff" font-size="21" font-weight="600">JUtils</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
 <rect x="310" y="-7" width="365.00" height="14" rx="3" fill="#b9a4ff"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">3,571.5</text>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#b9a4ff">3,566.6</text>
 </g>
 <g transform="translate(0 559)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">GNU awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="103.06" height="14" rx="3" fill="#98b4d8"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">1,008.4</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.54×</text>
+<rect x="310" y="-7" width="103.54" height="14" rx="3" fill="#98b4d8"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">1,011.7</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">3.53×</text>
 </g>
 <g transform="translate(0 591)">
 <text x="138" y="7" fill="#d3deef" font-size="21" font-weight="600">macOS awk</text>
 <rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
-<rect x="310" y="-7" width="19.91" height="14" rx="3" fill="#8496b3"/>
-<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">194.8</text>
-<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">18.33×</text>
+<rect x="310" y="-7" width="20.16" height="14" rx="3" fill="#8496b3"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="#d3deef">197.0</text>
+<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">18.10×</text>
 </g>
 <g transform="translate(0 0)">
 <rect x="28" y="629" width="944" height="99" rx="12" fill="#1b1c35"/>
@@ -112,9 +112,9 @@
 <text x="835" y="663" text-anchor="middle">vs macOS cat + sed</text>
 </g>
 <g font-size="30" font-weight="700" fill="#b9a4ff">
-<text x="52" y="705">87.4 files/s</text>
-<text x="560" y="705" text-anchor="middle">18.47×</text>
-<text x="835" y="705" text-anchor="middle">288.37×</text>
+<text x="52" y="705">87.8 files/s</text>
+<text x="560" y="705" text-anchor="middle">18.54×</text>
+<text x="835" y="705" text-anchor="middle">331.33×</text>
 </g>
 </g>
 <g transform="translate(0 110)">
@@ -125,9 +125,9 @@
 <text x="835" y="663" text-anchor="middle">vs macOS nl + sed</text>
 </g>
 <g font-size="30" font-weight="700" fill="#b9a4ff">
-<text x="52" y="705">73.9 files/s</text>
-<text x="560" y="705" text-anchor="middle">27.06×</text>
-<text x="835" y="705" text-anchor="middle">26.20×</text>
+<text x="52" y="705">70.6 files/s</text>
+<text x="560" y="705" text-anchor="middle">25.96×</text>
+<text x="835" y="705" text-anchor="middle">23.76×</text>
 </g>
 </g>
 </g></svg>

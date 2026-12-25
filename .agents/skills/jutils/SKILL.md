@@ -1,13 +1,25 @@
 ---
 name: jutils
-description: Use JUtils on macOS to compare files, inspect paths, traverse a physical source tree, print numbered excerpts, count matches or combine compatible reads in an opted-in project.
+description: Use JUtils on macOS to compare files, inspect paths, traverse a physical source tree, print numbered excerpts, count matches or combine compatible reads through the CLI or jutils_read MCP tool in an opted-in project.
 ---
 
 # JUtils
 
-Choose JUtils for multiple path checks, physical directory walks or supported reads of named files. Use `rg` for ignore-aware discovery and `ast-grep` for syntax queries. Use JBash or the project shell for conditions, loops and general pipelines. Use JTerm only for a requested visible session.
+Choose JUtils for multiple path checks, physical directory walks or supported reads of named files. Use `rg` for ignore-aware discovery and `ast-grep` for syntax queries. Use JBash or the project shell for conditions, loops and general pipelines. Use JTerm for requested visible sessions. Prefer direct argv for noninteractive commands. Use `jterm-exec` if the runner requires a JTerm entry point.
 
 Use a trusted project binary or check `command -v jutils` and `jutils --help`. In the JUtils checkout, a trusted `./dist/jutils` or `./target/release/jutils` works too. If unavailable, use the usual tools unless the user specifically needs JUtils. Respect the sandbox and approvals for every underlying command.
+
+## Repeated project reads
+
+When the host already exposes the approved `jutils_read` MCP tool, send independent reads together in one call. Use a private `jutils-agent` process only when the runner can keep its stdin and stdout open and enforce the same approvals throughout. Keep reads requiring separate approvals separate. Never change host configuration automatically.
+
+```json
+{"reads":[["index","files","src",".rs"],["index","lines","src","fn run",".rs"],["head","-n","5","README.md"]]}
+```
+
+Use relative physical paths. The index includes hidden and ignored files and skips symlinks and `.git`. It matches literal text. Leave semantic references to syntax-aware tools. Send a fresh request after each edit. Results are ordered, with a separate status for every read. Check errors, binary `out_hex` and misses. Narrow oversized requests. Never retry writes or bypass authorization on failure.
+
+MCP accepts no Git, writes or shell commands. Use direct Git for object batches. A trusted runner may explicitly enable Git for the [raw worker protocol](https://github.com/JudeMurphy/JUtils/blob/main/docs/worker.md) when Git and its helpers are approved. A status delta cannot tell whether the contents of an already dirty file changed.
 
 ## Choose a form
 
@@ -19,7 +31,8 @@ Use a trusted project binary or check `command -v jutils` and `jutils --help`. I
 | Compare files | `diff -q A B` for equality, `diff -u A B` for patches. Status 1 means different and stops the batch. Use standalone calls for general patches and Git for repository diffs. |
 | Read a process ID with other checks | `batch ps -p PID -o pid=,ppid=,pgid= ::: head -n 5 FILE`. Use macOS `ps` for a single lookup or a full listing. |
 | Several reads in one process | `batch` with `:::` between commands. It appends output without separators and stops at the first nonzero status. Named files reopen and stdin is shared. |
-| Independent failures, output boundaries, separate approvals or an operand equal to `:::` | Use separate calls. Keep ordinary shell pipes for other stages, `pipefail` or per-stage status. |
+| Independent failures or output boundaries | Use the approved worker for supported reads or separate calls. |
+| Separate approvals or an operand equal to `:::` | Use separate calls. Keep ordinary shell pipes for other stages, `pipefail` or per-stage status. |
 
 Capture stdout. Standalone Rust paths and batches expect non-terminal output, UTF-8 arguments and unset `COMMAND_MODE`. Prefer regular files. Set `LC_ALL=C` per command only when byte semantics are right. Preserve the locale for language-sensitive work. Bounded text means at most 32 MiB without NUL bytes.
 
@@ -47,6 +60,8 @@ LC_ALL=C jutils sed -n '/^error/=' report.txt
 LC_ALL=C jutils awk '$1 == "error" {print $2}' report.txt
 LC_ALL=C jutils grep -Fxc 'src/main.rs' paths.txt
 ```
+
+For approved in-process reads in byte mode with captured output, JBash can fuse pipelines such as `LC_ALL=C jbash --fuse -c 'find src -name "*.rs" | sort | head -20'`. Keep individual launches when required by the sandbox or audit policy.
 
 Use shell builtins for a single `pwd`, `cd` or existence check. Use `realpath` for an existing physical path and `readlink` for the stored target. Use `find DIR -name '*.rs' -type f -print0` with a NUL-aware reader for arbitrary names. Avoid unbounded walks from a home directory when the project root is known.
 

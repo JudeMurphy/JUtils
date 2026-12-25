@@ -16,15 +16,32 @@ pub fn regular(path: &str) -> Option<File> {
 }
 
 pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
-    if path.starts_with(['-', '+'])
-        || path.starts_with("/dev/")
-        || !fs::metadata(path).ok()?.is_file()
-    {
+    if path.starts_with(['-', '+']) || path.starts_with("/dev/") {
+        return None;
+    }
+    let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+    if crate::SESSION {
+        // The worker only accepts physical paths under its fixed working directory.
+        if std::path::Path::new(path).components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            flags |= libc::O_NOFOLLOW_ANY;
+        }
+        #[cfg(not(target_os = "macos"))]
+        return None;
+    } else if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .custom_flags(flags)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -230,21 +247,23 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         ("sed", ["-n", range, path])
             if c && range.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
         {
-            let range = range.strip_suffix('p')?;
-            let (start, end) = range.split_once(',').unwrap_or((range, range));
-            let (start, end) = (number(start)?, number(end)?);
-            if start > end {
-                return None;
-            }
+            let (start, end) = sed_range(range)?;
             let mut f = regular(path)?;
             Some(lines(&mut f, false, start, end, out).and_then(|_| {
                 // BSD sed still reads past the selected range and can encounter errors.
                 blocks(f, |_| Ok(())).map(|_| 0)
             }))
         }
-        _ if c => records::run(tool, args, out),
+        _ if c => records::run(tool, args, out, None),
         _ => None,
     }
+}
+
+pub(crate) fn sed_range(s: &str) -> Option<(usize, usize)> {
+    let range = s.strip_suffix('p')?;
+    let (start, end) = range.split_once(',').unwrap_or((range, range));
+    let (start, end) = (number(start)?, number(end)?);
+    (start <= end).then_some((start, end))
 }
 
 fn literal(s: &str) -> bool {
