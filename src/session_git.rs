@@ -107,6 +107,7 @@ impl Git {
                 "--no-color",
                 "--no-renames",
                 "--unified=0",
+                "--inter-hunk-context=0",
                 "--patch",
                 "--raw",
                 "-z",
@@ -116,10 +117,14 @@ impl Git {
             ],
             &mut warnings,
         )?;
+        // "diff HEAD" alone reports merge conflicts as ordinary modifications.
+        // Ask for tagged records so even untracked names containing tabs are unambiguous.
         let other = self.inspect(
             &[
                 "ls-files",
+                "-t",
                 "--others",
+                "--unmerged",
                 "--exclude-standard",
                 "-z",
                 "--",
@@ -265,10 +270,14 @@ impl Impact {
                     .push((first.max(1), end));
             }
         }
-        if sections.len() != tracked.len() {
-            return Err(bad());
-        }
-        for ((name, kind), mut spans) in tracked.into_iter().zip(sections) {
+        let mut sections = sections.into_iter();
+        for (name, kind) in tracked {
+            // One raw T record corresponds to a deletion plus an addition.
+            // Only the latter describes line numbers in the working copy.
+            if kind == b'T' {
+                sections.next().ok_or_else(bad)?;
+            }
+            let mut spans = sections.next().ok_or_else(bad)?;
             if kind == b'D' {
                 spans = vec![(0, 0)]
             }
@@ -281,8 +290,11 @@ impl Impact {
             }
             summary.push(json!({"path":name,"kind":kind as char,"ranges":spans}));
         }
+        if sections.next().is_some() {
+            return Err(bad());
+        }
         for raw in other.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let name = path(raw)?;
+            let name = path(raw.strip_prefix(b"? ").ok_or_else(bad)?)?;
             ranges.push((name.clone(), 1, usize::MAX));
             summary.push(json!({"path":name,"kind":"?","ranges":[]}));
         }

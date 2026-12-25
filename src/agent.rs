@@ -183,6 +183,11 @@ impl Session {
         let mut files = HashMap::<_, Vec<usize>>::new();
         for (i, cmd) in unique.iter().enumerate() {
             let key = match *cmd {
+                ["understand", root, text] | ["understand", root, text, "full"]
+                    if text.len() <= 4096 && !text.trim().is_empty() =>
+                {
+                    Some(("understand", *root, None))
+                }
                 ["index", "files", root, ..] if cmd.len() <= 4 => Some(("files", *root, None)),
                 ["index", "lines", root, _, ..] if cmd.len() <= 5 => {
                     Some(("lines", *root, cmd.get(4)))
@@ -211,7 +216,11 @@ impl Session {
                 normal.extend(group);
             }
         }
-        for group in groups.values() {
+        for (&(mode, root, _), group) in &groups {
+            if mode == "understand" {
+                self.context_group(root, group, &unique, &mut rows);
+                continue;
+            }
             let queries: Vec<_> = group.iter().map(|&i| &unique[i][1..]).collect();
             let mut buffers: Vec<_> = group.iter().map(|_| Buffer::default()).collect();
             match self.index.run_many(&queries, &mut buffers) {
@@ -278,9 +287,9 @@ impl Session {
 
 fn serve(session: &Session, protocol: bool) -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    // Escaping control bytes can expand a 2 MiB read set sixfold.
+    let mut output = io::BufWriter::with_capacity(FRAME, io::stdout().lock());
     let mut line = Vec::with_capacity(4096);
-    let mut answer = Vec::with_capacity(4096);
     let mut scratch = Buffer::default();
     let mut server = mcp::Server::default();
     loop {
@@ -311,14 +320,9 @@ fn serve(session: &Session, protocol: bool) -> io::Result<()> {
             }
             Some(req) => session.request(&req, &mut scratch),
         };
-        answer.clear();
-        serde_json::to_writer(&mut answer, &response)?;
-        answer.push(b'\n');
-        output.write_all(&answer)?;
+        serde_json::to_writer(&mut output, &response)?;
+        output.write_all(b"\n")?;
         output.flush()?;
-        if answer.capacity() > 2 << 20 {
-            answer = Vec::new();
-        }
     }
 }
 

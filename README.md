@@ -55,7 +55,7 @@ Start with a function name or keywords. One call returns definitions, snippets o
 ./dist/jutils impact --git /usr/bin/git --root src
 ```
 
-In Codex or Claude Code, call `jutils_understand` with `{"root":"src","query":"context_row"}`. For many literal searches, send `{"reads":[["index","many","src","fn request","fn worker"]]}` to `jutils_read`. One pass handles up to 512 patterns.
+In Codex or Claude Code, call `jutils_understand` with `{"root":"src","query":"context_row"}`. To look up independent symbols together, send `{"reads":[["understand","src","context_row"],["understand","src","with_sources"]]}` to `jutils_read`. For many literal searches, send `{"reads":[["index","many","src","fn request","fn worker"]]}` to `jutils_read`. One pass handles up to 512 patterns.
 
 Treat [syntax matches and test suggestions](docs/worker.md#code-context) as leads. Check `parse_errors`, `truncated` and `omitted`. Use `--full` or `"full":true` when needed. Verify the source and run the required tests. Git impact compares with `HEAD` and includes non-ignored untracked paths. Only the CLI and an explicitly Git-enabled raw session can request it.
 
@@ -73,22 +73,25 @@ Requests per second on the M4, including startup and shutdown. The last column c
 
 | Task | 1 | 8 | 16 | 30 | 100 | Ratio at 100 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| First three lines | 6,589.9 | 10,206.8 | 12,743.9 | 13,040.9 | 13,133.1 | 2.38× macOS head |
-| Five file reads | 6,933.8 | 11,215.2 | 11,961.3 | 13,423.3 | 13,236.1 | 3.83× JUtils batch |
-| List 128 paths | 6,490.5 | 10,348.8 | 11,343.9 | 11,936.4 | 12,561.0 | 4.34× ripgrep |
-| One literal | 870.0 | 1,110.9 | 1,081.1 | 1,118.7 | 1,124.0 | 1.09× ripgrep |
-| Eight literals | 785.8 | 1,107.9 | 1,086.5 | 1,109.4 | 1,112.3 | 1.12× ripgrep |
-| 256 literals | 557.4 | 1,018.5 | 1,093.7 | 1,109.4 | 1,122.1 | 1.32× ripgrep |
-| Code context | 493.1 | 805.2 | 842.8 | 873.5 | 919.2 | 2.08× fresh JUtils |
-| Git impact | 74.8 | 284.1 | 307.3 | 313.2 | 322.0 | 1.42× fresh JUtils |
-| Check eight objects | 180.0 | 796.7 | 924.6 | 926.6 | 920.7 | 0.92× Git batch |
-| Five reads + status + diff | 114.5 | 319.6 | 319.9 | 308.3 | 317.1 | 1.24× macOS + Git |
+| First three lines | 6,364.9 | 6,473.6 | 11,366.7 | 11,313.6 | 12,218.8 | 2.43× macOS head |
+| Five file reads | 6,378.2 | 10,446.9 | 12,431.7 | 13,080.4 | 13,210.3 | 3.69× JUtils batch |
+| List 128 paths | 6,587.0 | 10,161.5 | 11,389.5 | 12,500.0 | 12,669.0 | 4.22× ripgrep |
+| One literal | 867.7 | 1,103.2 | 1,082.6 | 1,125.5 | 1,141.7 | 1.09× ripgrep |
+| Eight literals | 814.9 | 1,101.8 | 1,101.3 | 1,117.6 | 1,137.8 | 1.11× ripgrep |
+| 256 literals | 510.0 | 1,092.4 | 1,076.0 | 1,130.7 | 1,142.3 | 1.30× ripgrep |
+| Code context | 418.6 | 764.4 | 847.2 | 892.9 | 941.3 | 2.06× fresh JUtils |
+| Eight code lookups | 515.5 | 856.2 | 879.7 | 925.6 | 929.7 | 6.55× separate worker requests |
+| Git impact | 83.0 | 293.5 | 315.1 | 320.9 | 315.3 | 1.39× fresh JUtils |
+| Check eight objects | 208.8 | 869.8 | 945.9 | 945.4 | 930.9 | 0.94× Git batch |
+| Five reads + status + diff | 144.9 | 324.9 | 320.9 | 318.0 | 325.2 | 1.24× macOS + Git |
 
-A review runs `head`, `wc -l`, `grep -Fn`, `tail` and `sed` on one 4 KiB file. At **100 sessions** the worker delivered **13.15×** the throughput of the five macOS commands (1,006.2 reviews/s). Warm p95 was 8.22 ms for the worker, 52.27 ms for a JUtils batch and 170.16 ms for macOS.
+A review runs `head`, `wc -l`, `grep -Fn`, `tail` and `sed` on one 4 KiB file. At **100 sessions** the worker delivered **12.00×** the throughput of the five macOS commands (1,100.7 reviews/s). Warm p95 was 6.37 ms for the worker, 50.58 ms for a JUtils batch and 152.63 ms for macOS.
 
-With **one session**, median review latency was 1.38 ms on the worker’s first request and **23.58 µs** on repeat requests. The warm medians were 1.55 ms for JUtils batch and 4.74 ms for macOS. The **201.17×** warm latency ratio against macOS applies only to this repeated read set. Launching a new worker for every request loses the reuse benefit.
+With **one session**, median review latency was 1.52 ms on the worker’s first request and **23.12 µs** on repeat requests. The warm medians were 1.71 ms for JUtils batch and 5.10 ms for macOS. The **220.60×** warm latency ratio against macOS applies only to this repeated read set. Launching a new worker for every request loses the reuse benefit.
 
-For **code context**, warm p95 at 100 sessions was 114.21 ms versus 382.81 ms for a fresh CLI. Git’s own batch check had higher throughput for eight objects. For the checkout workflow, first-request p95 reached 1,060 ms versus 710 ms for macOS tools and Git. Check [worker timings](bench/m4-sessions.csv), [search and context timings](bench/m4-core.csv) and [how to reproduce them](#how-to-reproduce) before choosing a route.
+For **eight distinct symbols**, one grouped worker request delivered **6.55×** the throughput of eight sequential requests to the same worker at 100 sessions. Warm p95 for the complete set fell from 884.54 ms to 121.77 ms. The grouped request checks the files once, then runs all eight queries against the verified bytes.
+
+For **code context**, warm p95 at 100 sessions was 90.96 ms versus 346.95 ms for a fresh CLI. Git’s own batch check had higher throughput for eight objects. For the checkout workflow, first-request p95 reached 965 ms versus 745 ms for macOS tools and Git. Check [worker timings](bench/m4-sessions.csv), [search and context timings](bench/m4-core.csv) and [how to reproduce them](#how-to-reproduce) before choosing a route.
 
 ## Build and use
 
@@ -641,9 +644,9 @@ CORE_ONLY=1 RG="$(command -v rg)" GIT_BIN="$(command -v git)" REPEATS=3 \
   target/release/examples/sessions 1 8 16 30 100 >target/m4-core.csv
 ```
 
-The fixture holds 128 generated Rust files and a tracked edit. Each lane starts one worker and sends one initial request plus `max(3, ceil(12 / lanes))` repeat requests. Each comparison uses fresh commands on the same data, including one multi-pattern ripgrep command for the eight distinct literals. Ripgrep includes hidden and ignored paths and sorts by path. Three batches rotate the order. The runner checks success and concatenated bytes on every request. Wall time includes launch, replies, JSON decoding, shutdown and reaping. The first request includes process startup with normal OS caches. The CSV reports first and warm median and p95, mean CPU milliseconds per request, average busy cores and peak single-child RSS using `wait4`. CPU and memory exclude the driver.
+The fixture holds 128 generated Rust files and a tracked edit. Each lane starts one worker and sends one initial request plus `max(3, ceil(12 / lanes))` repeat requests. External comparisons use fresh commands on the same data, including one multi-pattern ripgrep command for the eight distinct literals. Ripgrep includes hidden and ignored paths and sorts by path. Three batches rotate the order. The runner checks success and concatenated bytes on every request. Wall time includes launch, replies, JSON decoding, shutdown and reaping. The first request includes process startup with normal OS caches. The CSV reports first and warm median and p95, mean CPU milliseconds per request, average busy cores and peak single-child RSS using `wait4`. CPU and memory exclude the driver.
 
-The [code context tests](bench/m4-core.csv) add one untracked test file. Each 256-pattern search combines 128 present and 128 absent literals in a single invocation. Context looks up one function. Impact checks both the tracked edit and untracked test against fresh Git output. The comparison for those two tasks is the same JUtils query in a new process. The driver compares the complete JSON answers except for `index.parsed`, which measures cache reuse. The [live Codex test](docs/tasks.md) is separate and opt-in.
+The [code context tests](bench/m4-core.csv) add one untracked test file. The eight-symbol workload sends the same eight distinct function names as separate requests and as one grouped request. Each route keeps its worker open. The timed unit is a complete set of eight answers. Eight independent CLI calls provide the untimed reference. Each 256-pattern search combines 128 present and 128 absent literals in a single invocation. Context looks up one function. Impact checks both the tracked edit and untracked test against fresh Git output. The comparison for those two tasks is the same JUtils query in a new process. The driver compares the complete JSON answers except for `index.parsed`, which measures cache reuse. The [live Codex test](docs/tasks.md) is separate and opt-in.
 
 For a benchmark refresh, provide `gdiff` and `rg` for the opening comparisons, refresh the report CSVs in `bench/` for the measured build, update machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the opening comparisons, workflow summary, [session results](#session-throughput) and the chart and tables under [Measurements](#measurements). Review the surrounding prose after refreshing. `cargo test --locked --example benchmark` checks them against the CSVs.
 
@@ -696,6 +699,26 @@ JUTILS=dist/jutils-aarch64 FUZZ=10 SEED=1987 cargo test --locked --test differen
 Rust tests compare word and line counts for every pair of byte values across eight block sizes. They check adjacent newline counts against a scalar loop at every vector alignment, including short reads and dense inputs. They compare folded searches with a scalar reference at every supported literal length and across 65 alignments. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [directory tests](tests/directory.rs) check traversal order, hidden entries, broken links, permission errors, symlink cycles and a directory move between reads. Generated paths exercise BSD basename and dirname behavior. Numbered excerpts cover page breaks across reads and transitions past six digits. The counter tests check every decimal width up to 20 digits. Deduplication tests include paths with matching suffixes, mutations at block boundaries and partial final repetitions. The [differential suite](tests/differential.rs) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, unterminated duplicates, anchored matches, record ranges, byte lengths, field totals, the 32 MiB limit, word boundaries across reads, case folding, inverted matches, incomplete final columns, octal tail counts, byte ranges, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
 
 ### Check all three tools together
+
+The [agent stress test](tests/agent_stack.rs) queues 100 isolated workflows through the JTerm job runner, each with a private JBash session. It checks JCore reads on both sides of an atomic file replacement, rejects a symlink outside each project, verifies CLI output and checks every dependent result and private log. The test passed at file descriptor limits of 64, 128, 256, 1,024 and 4,096 on the M4. JTerm adjusts simultaneous job count to the available descriptors. Choose trusted builds and adjust paths for your checkouts.
+
+```sh
+JUTILS="$PWD/dist/jutils" JCORE="$PWD/dist/libjcore.dylib" \
+  JBASH="$PWD/../JBash/target/universal/jbash" JTERM_JOBS="$PWD/../JTerm/.build/jterm-jobs" \
+  cargo test --locked --test agent_stack -- --ignored
+```
+
+To repeat the descriptor checks, run the compiled test harness in a subshell so each limit applies only to that run. Set `JUTILS`, `JCORE`, `JBASH` and `JTERM_JOBS` as exported absolute paths first. These commands require `jq`.
+
+```sh
+suite=$(cargo test --locked --test agent_stack --no-run --message-format=json | \
+  jq -r 'select(.executable and .target.name=="agent_stack") | .executable')
+for limit in 64 128 256 1024 4096; do
+  (ulimit -n "$limit" && "$suite" --ignored) || break
+done
+```
+
+[Session regressions](tests/session.rs) exercise code lookups and listings under a 24-descriptor limit, invalid frames, mixed successes and failures, type changes and unresolved Git merges. See the [large-reply memory check](docs/worker.md#large-replies) for the peak RSS experiment.
 
 With a logged-in Mac desktop and trusted builds of [JTerm](https://github.com/JudeMurphy/JTerm) and [JBash](https://github.com/JudeMurphy/JBash), run this optional check from the JUtils root. Adjust the two paths for your checkouts.
 

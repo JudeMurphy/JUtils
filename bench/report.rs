@@ -540,6 +540,12 @@ fn sessions(readme: &mut String, root: &Path) -> io::Result<String> {
         ("symbols", "Eight literals", "rg", "ripgrep"),
         ("many", "256 literals", "rg", "ripgrep"),
         ("understand", "Code context", "cli", "fresh JUtils"),
+        (
+            "context8",
+            "Eight code lookups",
+            "separate",
+            "separate worker requests",
+        ),
         ("impact", "Git impact", "cli", "fresh JUtils"),
         ("objects", "Check eight objects", "git-batch", "Git batch"),
         (

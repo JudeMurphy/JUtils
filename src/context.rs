@@ -12,7 +12,47 @@ const HELP: &str = "usage: jutils understand [--root DIR] [--full] [--git /path/
        jutils impact --git /path/to/git [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] [--] TEXT ...";
 
+fn bounded(answer: Value) -> io::Result<Value> {
+    if serde_json::to_vec(&answer)?.len() > OUTPUT {
+        return Err(io::Error::other(
+            "context exceeds 256 KiB, narrow the project or query",
+        ));
+    }
+    Ok(answer)
+}
+
+fn row(answer: Value) -> Value {
+    let mut result = json!({"status":0});
+    result["context"] = answer;
+    result
+}
+
 impl Session {
+    pub(crate) fn context_group(
+        &self,
+        root: &str,
+        group: &[usize],
+        commands: &[&[&str]],
+        rows: &mut [Value],
+    ) {
+        let result = self.index.with_sources(root, |sources| {
+            for &i in group {
+                let cmd = commands[i];
+                rows[i] = sources
+                    .query(cmd[2], &[], cmd.len() == 4)
+                    .and_then(bounded)
+                    .map(row)
+                    .unwrap_or_else(crate::failure);
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            for &i in group {
+                rows[i] = crate::failure(&e);
+            }
+        }
+    }
+
     pub(crate) fn understand(
         &self,
         root: &str,
@@ -21,6 +61,9 @@ impl Session {
         impact: bool,
     ) -> io::Result<Value> {
         index::validate_root(root)?;
+        if query.len() > 4096 {
+            return Err(io::Error::other("query exceeds 4096 bytes"));
+        }
         if query.trim().is_empty() && !impact {
             return Err(io::Error::other("expected a non-empty context query"));
         }
@@ -38,7 +81,8 @@ impl Session {
         let mut answer = if impact && ranges.is_empty() && query.trim().is_empty() {
             json!({"tests":[],"impacted":[],"definitions":[],"advisory":true,"truncated":false})
         } else {
-            self.index.context(root, query, ranges, full)?
+            self.index
+                .with_sources(root, |sources| sources.query(query, ranges, full))?
         };
         if let Some(change) = change {
             answer["changes"] = change.summary;
@@ -46,12 +90,7 @@ impl Session {
                 answer["git_stderr"] = Value::String(change.warnings);
             }
         }
-        if serde_json::to_vec(&answer)?.len() > OUTPUT {
-            return Err(io::Error::other(
-                "context exceeds 256 KiB, narrow the project or query",
-            ));
-        }
-        Ok(answer)
+        bounded(answer)
     }
 
     pub(crate) fn context_row(&self, args: &[&str], impact: bool) -> io::Result<Value> {
@@ -61,10 +100,7 @@ impl Session {
             [root, query, "full"] => (*root, *query, true),
             _ => return Err(io::Error::other("expected DIR QUERY [full]")),
         };
-        let context = self.understand(dir, query, full, impact)?;
-        let mut result = json!({"status":0});
-        result["context"] = context;
-        Ok(result)
+        self.understand(dir, query, full, impact).map(row)
     }
 }
 

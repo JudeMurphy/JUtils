@@ -113,7 +113,30 @@ fn setup(
             search.push(key);
         }
         flags.push("src");
+        let lookups: Vec<_> = keys
+            .iter()
+            .take(8)
+            .map(|key| vec!["understand", "src", key.as_str()])
+            .collect();
+        let mut separate = worker(agent, git, &lookups);
+        separate.name = "separate";
+        separate.input = lookups
+            .iter()
+            .flat_map(|q| worker(agent, git, std::slice::from_ref(q)).input)
+            .collect();
+        let cli_lookups = lookups
+            .iter()
+            .map(|q| vec![cli, "understand", "--root", "src", q[2]])
+            .collect();
         return vec![
+            (
+                "context8",
+                vec![
+                    plan("reference", cli_lookups),
+                    separate,
+                    worker(agent, git, &lookups),
+                ],
+            ),
             (
                 "many",
                 vec![
@@ -339,19 +362,21 @@ fn native(root: &Path, plan: &Plan, usage: &mut Usage) -> Vec<u8> {
 }
 
 fn query(child: &mut Child, rx: &mut impl BufRead, req: &[u8]) -> Vec<u8> {
-    child.stdin.as_mut().unwrap().write_all(req).unwrap();
-    let mut answer = vec![];
-    rx.read_until(b'\n', &mut answer).unwrap();
-    let reply: Value = serde_json::from_slice(&answer).unwrap();
-    assert_eq!(reply["id"], 1);
     let mut out = vec![];
-    for entry in reply["results"].as_array().unwrap() {
-        assert_eq!(entry["status"], 0, "{entry}");
-        if let Some(context) = entry.get("context") {
-            serde_json::to_writer(&mut out, context).unwrap();
-            out.push(b'\n');
-        } else {
-            out.extend_from_slice(entry["out"].as_str().unwrap().as_bytes());
+    for line in req.split_inclusive(|b| *b == b'\n') {
+        child.stdin.as_mut().unwrap().write_all(line).unwrap();
+        let mut answer = vec![];
+        rx.read_until(b'\n', &mut answer).unwrap();
+        let reply: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(reply["id"], 1);
+        for entry in reply["results"].as_array().unwrap() {
+            assert_eq!(entry["status"], 0, "{entry}");
+            if let Some(context) = entry.get("context") {
+                serde_json::to_writer(&mut out, context).unwrap();
+                out.push(b'\n');
+            } else {
+                out.extend_from_slice(entry["out"].as_str().unwrap().as_bytes());
+            }
         }
     }
     out
@@ -384,10 +409,15 @@ fn lane(root: &Path, plan: &Plan, reference: &[u8], loops: usize, gate: &Barrier
         if data != reference {
             // A retained session reports how many files needed a new parse.
             let context = |bytes: &[u8]| {
-                let mut value: Value = serde_json::from_slice(bytes).unwrap();
-                assert!(value["index"]["parsed"].is_u64());
-                value["index"]["parsed"] = Value::Null;
-                value
+                serde_json::Deserializer::from_slice(bytes)
+                    .into_iter::<Value>()
+                    .map(|row| {
+                        let mut value = row.unwrap();
+                        assert!(value["index"]["parsed"].is_u64());
+                        value["index"]["parsed"] = Value::Null;
+                        value
+                    })
+                    .collect::<Vec<_>>()
             };
             assert!(
                 plan.session && data.starts_with(b"{"),
@@ -451,9 +481,13 @@ fn main() {
         "case,route,jobs,repeats,requests,wall_s,first_p50_ms,first_p95_ms,warm_p50_ms,warm_p95_ms,per_sec,cpu_ms_per_request,busy_cores,peak_mib"
     );
     for (case, plans) in tasks {
+        if env::var("SESSION_CASE").is_ok_and(|name| name != case) {
+            continue;
+        }
         let reference = native(root, &plans[0], &mut Usage::default());
         assert!(!reference.is_empty());
-        for plan in &plans {
+        let plans = &plans[usize::from(plans[0].name == "reference")..];
+        for plan in plans {
             lane(root, plan, &reference, 1, &Barrier::new(1));
         }
         for &n in &widths {

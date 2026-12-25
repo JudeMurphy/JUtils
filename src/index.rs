@@ -71,6 +71,25 @@ pub fn validate_root(root: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub struct Sources<'a> {
+    inputs: Vec<symbols::Source<'a>>,
+    stats: serde_json::Value,
+}
+
+impl Sources<'_> {
+    pub fn query(
+        &mut self,
+        text: &str,
+        changes: &[(String, usize, usize)],
+        full: bool,
+    ) -> io::Result<serde_json::Value> {
+        let mut answer = symbols::query(&self.inputs, text, changes, full)?;
+        answer["index"] = self.stats.clone();
+        self.stats["parsed"] = 0.into();
+        Ok(answer)
+    }
+}
+
 impl Index {
     fn tree(&self, root: &str, source: bool) -> io::Result<std::sync::MutexGuard<'_, Tree>> {
         validate_root(root)?;
@@ -81,6 +100,7 @@ impl Index {
         let path = Path::new(root);
         if tree.root != path || tree.coarse_clock() || !tree.current()? {
             let previous = std::mem::take(&mut *tree);
+            drop(previous.watch);
             *tree = Tree::load(path, source)?;
             if source && previous.root == path {
                 // Editors often replace a single file via rename. Keep parses for matching
@@ -102,18 +122,14 @@ impl Index {
         Ok(tree)
     }
 
-    pub fn context(
+    // The guard and all borrowed source bytes live only for this read set.
+    pub fn with_sources<T>(
         &self,
         root: &str,
-        text: &str,
-        changes: &[(String, usize, usize)],
-        full: bool,
-    ) -> io::Result<serde_json::Value> {
-        if text.len() > 4096 {
-            return Err(io::Error::other("query exceeds 4096 bytes"));
-        }
+        run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut tree = self.tree(root, true)?;
-        tree.verify(&Finder::new(""))?;
+        tree.verify(None)?;
         let mut remaining = 32usize << 20;
         for s in tree.files.iter().filter_map(|d| d.symbols.as_ref()) {
             remaining = remaining.saturating_sub(s.weight());
@@ -147,9 +163,8 @@ impl Index {
                 symbols,
             });
         }
-        let mut answer = symbols::query(&inputs, text, changes, full)?;
-        answer["index"] = serde_json::json!({"sources":inputs.len(),"parsed":parsed,"binary_skipped":binary,"root":root,"excluded_dirs":EXCLUDED});
-        Ok(answer)
+        let stats = serde_json::json!({"sources":inputs.len(),"parsed":parsed,"binary_skipped":binary,"root":root,"excluded_dirs":EXCLUDED});
+        run(&mut Sources { inputs, stats })
     }
 
     fn many(&self, root: &str, keys: &[&str], out: &mut impl Write) -> io::Result<u8> {
@@ -165,7 +180,7 @@ impl Index {
             ));
         }
         let mut tree = self.tree(root, false)?;
-        tree.verify(&Finder::new(""))?;
+        tree.verify(Some(&Finder::new("")))?;
         if tree
             .automaton
             .as_ref()
@@ -252,7 +267,7 @@ impl Index {
         }
 
         let name = Finder::new(filter);
-        tree.verify(&name)?;
+        tree.verify(Some(&name))?;
         let ids = tree.intern(&keys);
         let Tree { files, terms, .. } = &mut *tree;
         for doc in files {
@@ -390,7 +405,7 @@ impl Tree {
         Ok(true)
     }
 
-    fn verify(&mut self, name: &Finder<'_>) -> io::Result<()> {
+    fn verify(&mut self, name: Option<&Finder<'_>>) -> io::Result<()> {
         if let Err(err) = self.refresh(name) {
             *self = Self::default();
             return Err(err);
@@ -398,16 +413,18 @@ impl Tree {
         Ok(())
     }
 
-    fn refresh(&mut self, name: &Finder<'_>) -> io::Result<()> {
+    fn refresh(&mut self, name: Option<&Finder<'_>>) -> io::Result<()> {
         let mut remaining = MAX_TEXT;
         for doc in &mut self.files {
-            if name.find(doc.path.as_os_str().as_bytes()).is_none() {
-                doc.data = Vec::new();
-                doc.binary = false;
-                doc.misses = 0;
-                continue;
+            if let Some(name) = name {
+                if name.find(doc.path.as_os_str().as_bytes()).is_none() {
+                    doc.data = Vec::new();
+                    doc.binary = false;
+                    doc.misses = 0;
+                    continue;
+                }
+                doc.name(true)?;
             }
-            doc.name(true)?;
             // Never treat a filename, timestamp or quiet event queue as proof
             // of file permissions or contents. Every batch reopens and rereads.
             let mut f = open(&doc.path, false)?;
@@ -562,8 +579,14 @@ struct Watch {
 }
 impl Watch {
     fn new() -> Option<Self> {
-        // SAFETY: a successful kqueue creates a fresh owned descriptor.
+        // Two indexes can retain 130 descriptors. Leave small descriptor tables
+        // to the host's pipes, jobs and logs. Directory stamp checks always run.
+        // SAFETY: getrlimit writes one structure, kqueue returns an owned descriptor.
         unsafe {
+            let mut limit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 || limit.rlim_cur < 1024 {
+                return None;
+            }
             let fd = libc::kqueue();
             if fd < 0 {
                 return None;

@@ -32,7 +32,10 @@ fn agent() -> Command {
 
 impl Client {
     fn new(root: &Path, flags: &[&str]) -> Self {
-        let mut child = agent()
+        Self::launch(agent(), root, flags)
+    }
+    fn launch(mut cmd: Command, root: &Path, flags: &[&str]) -> Self {
+        let mut child = cmd
             .arg("--root")
             .arg(root)
             .args(flags)
@@ -556,27 +559,30 @@ fn impact_handles_spaces_untracked_files_and_deletions() {
     git(&["init", "-q"]);
     fs::write(
         dir.join("my api.rs"),
-        "fn kept() {}\nfn compute() { run(1); }\n",
+        "fn kept() {}\nfn compute() { run(1); }\nfn other() {}\n",
     )
     .unwrap();
     fs::write(dir.join("del.rs"), "fn deleted() {}\n").unwrap();
     fs::write(dir.join("test_api.py"), "def test_call():\n    compute()\n").unwrap();
     git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "base",
-    ]);
+    let commit = |message: &str| {
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qam",
+            message,
+        ]);
+    };
+    commit("base");
     let mut c = Client::new(dir, &["--git", "/usr/bin/git"]);
     let req = json!([["git", "impact", "."]]);
     assert_eq!(c.read(req.clone())[0]["context"]["changes"], json!([]));
     fs::write(
         dir.join("my api.rs"),
-        "fn kept() {}\nfn compute() { run(2); }\n",
+        "fn kept() {}\nfn compute() { run(2); }\nfn other() {}\n",
     )
     .unwrap();
     git(&["add", "my api.rs"]);
@@ -604,14 +610,46 @@ fn impact_handles_spaces_untracked_files_and_deletions() {
     );
     fs::write(
         dir.join("my api.rs"),
-        "fn kept() {}\nfn compute() { run(3); }\n",
+        "fn kept() {}\nfn compute() { run(3); }\nfn other() {}\n",
     )
     .unwrap();
-    let next = c.read(req);
+    let next = c.read(req.clone());
     assert!(
         next[0]["context"]["definitions"]
             .to_string()
             .contains("run(3)")
+    );
+
+    symlink("my api.rs", dir.join("del.rs")).unwrap();
+    fs::rename(dir.join("new.js"), dir.join("M tagged\tname.js")).unwrap();
+    git(&["config", "diff.interHunkContext", "8"]);
+    fs::write(
+        dir.join("my api.rs"),
+        "fn kept() { x(); }\nfn compute() { run(1); }\nfn other() { y(); }\n",
+    )
+    .unwrap();
+    let typed = c.read(req.clone());
+    let changes = &typed[0]["context"]["changes"];
+    assert_eq!(changes[0]["kind"], "T", "{typed}");
+    assert_eq!(changes[0]["ranges"], json!([[1, 1]]));
+    assert_eq!(changes[1]["ranges"], json!([[1, 1], [3, 3]]));
+    assert_eq!(changes[2]["path"], "M tagged\tname.js");
+
+    // Construct an unmerged index whose working copy still matches HEAD.
+    // Git diff HEAD alone would incorrectly report a clean tree.
+    git(&["add", "-A"]);
+    commit("ours");
+    fs::write(dir.join("my api.rs"), "fn theirs() {}\n").unwrap();
+    commit("theirs");
+    git(&["read-tree", "HEAD^"]);
+    git(&["read-tree", "-i", "-m", "HEAD^^", "HEAD^", "HEAD"]);
+    let conflict = c.read(req);
+    assert_eq!(conflict[0]["status"], 2, "{conflict}");
+    assert!(
+        conflict[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unresolved merge")
     );
 }
 
@@ -631,4 +669,92 @@ fn never_round_request_ids() {
     let error = mcp.receive();
     assert!(error["id"].is_null());
     assert_eq!(error["error"]["code"], -32600);
+}
+
+#[test]
+fn structured_paths_and_batched_context_survive_edits_and_errors() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let path = "odd:\nsource.rs";
+    fs::write(root.join(path), "fn alpha() { beta(); }\nfn beta() {}\n").unwrap();
+    fs::create_dir(root.join("lib")).unwrap();
+    fs::write(root.join("lib/other.rs"), "fn beta() { extra(); }\n").unwrap();
+    let mut client = Client::new(root, &[]);
+    let reads = json!([
+        ["understand", ".", "alpha"],
+        ["understand", ".", "!!!"],
+        ["understand", ".", "beta", "full"],
+        ["understand", ".", "alpha"],
+        ["understand", "lib", "beta"],
+        ["index", "lines", ".", "beta"],
+        ["index", "many", ".", "alpha", "beta"],
+        ["understand", ".", " "],
+        ["understand", ".", "alpha", "extra"],
+        ["understand", "..", "beta"]
+    ]);
+    let result = client.read(reads.clone());
+    assert_eq!(result[0]["context"]["definitions"][0]["path"], path);
+    assert_eq!(result[0], result[3]);
+    assert_eq!(
+        result[2]["context"]["definitions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(result[2]["context"]["index"]["parsed"], 0);
+    assert_eq!(
+        result[4]["context"]["definitions"][0]["path"],
+        "lib/other.rs"
+    );
+    for i in [1, 5, 6, 7, 8, 9] {
+        assert_eq!(result[i]["status"], 2, "{result}");
+    }
+    fs::write(root.join(path), "fn alpha() { zeta(); }\nfn zeta() {}\n").unwrap();
+    let next = client.read(reads);
+    assert_eq!(next[0]["context"]["callees"][0]["name"], "zeta");
+    assert_eq!(
+        next[2]["context"]["definitions"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn directory_watches_do_not_exhaust_small_descriptor_tables() {
+    use std::os::unix::process::CommandExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    for i in 0..84 {
+        fs::create_dir(root.join(format!("d{i}"))).unwrap();
+    }
+    let mut cmd = agent();
+    // SAFETY: only the child changes its descriptor limit before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 24,
+                rlim_max: 24,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut c = Client::launch(cmd, root, &[]);
+    for i in 0..10 {
+        let name = format!("d{i}/file.rs");
+        fs::write(root.join(&name), format!("fn entry{i}() {{}}")).unwrap();
+        let list = c.read(json!([["index", "files", "."]]));
+        assert!(list[0]["out"].as_str().unwrap().contains(&name));
+        let result = c.read(json!([
+            ["understand", ".", format!("entry{i}")],
+            ["cat", name]
+        ]));
+        assert_eq!(
+            result[0]["context"]["definitions"][0]["path"], name,
+            "{result}"
+        );
+        assert_eq!(result[1]["status"], 0);
+    }
 }

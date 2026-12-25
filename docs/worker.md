@@ -92,7 +92,7 @@ Select a physical relative directory such as `src` or `.`. The walk includes hid
 
 `index many DIR TEXT...` accepts 1–512 nonempty single-line literals, up to 64 KiB combined within the frame limit. A single Aho–Corasick automaton searches for all of them, emitting each matching line once in file order. Use separate `index lines` reads when each pattern needs its own status. The CLI equivalent is `jutils search-many --root DIR -- TEXT...`.
 
-The [index](../src/index.rs) remembers one literal search tree, the latest multi-pattern automaton and up to 128 individual compiled search patterns. It uses macOS vnode notifications for up to 64 directories, checks directory identity and timestamps even when the event queue is quiet, and rebuilds on changes. Every text search group reopens selected files, checks permissions and compares the current bytes before reusing negative matches. A changed file invalidates those misses. An interrupted refresh drops its state. This spends I/O to avoid assuming an unchanged timestamp means unchanged contents.
+The [index](../src/index.rs) remembers one literal search tree, the latest multi-pattern automaton and up to 128 individual compiled search patterns. The worker checks directory identity and timestamps on every request and rebuilds on changes. With a descriptor limit of at least 1,024, it also uses macOS vnode notifications for up to 64 directories per index. At lower limits, the optional watchers stay off to leave descriptors available for pipes and files. Every text search group reopens selected files, checks permissions and compares the current bytes before reusing negative matches. A changed file invalidates those misses. An interrupted refresh drops its state. This spends I/O to avoid assuming an unchanged timestamp means unchanged contents.
 
 Limits are 65,536 files, 4,096 directories, depth 64, 16 MiB of path bytes, 64 MiB of selected file data including binary input and 4,096 bytes per search key. Restrict the directory or filter to work on larger repositories. No index is saved after exit.
 
@@ -100,7 +100,15 @@ Streaming `cut` and text-mode `grep` reject records that would require buffering
 
 ## Code context
 
-Call `jutils_understand` with `{"root":"src","query":"payment processing"}` or send `["understand","src","payment processing"]` in a read set. The CLI equivalent is `jutils understand --root src "payment processing"`. Start with a symbol name. An exact declaration name wins. Otherwise up to 32 case-insensitive keyword fragments must all occur in a declaration name. A simple suffix rule handles words such as “processing”. The query limit is 4,096 UTF-8 bytes.
+Call `jutils_understand` with `{"root":"src","query":"payment processing"}` or send `["understand","src","payment processing"]` in a read set. The CLI equivalent is `jutils understand --root src "payment processing"`. When you already know several independent symbols, send one `jutils_read` request. Keep the same root for each related lookup.
+
+```json
+{"reads":[["understand","src","context_row"],["understand","src","with_sources"],["understand","src","valid_id","full"]]}
+```
+
+The worker verifies the selected files once per root in that request. Each query keeps its own ordered result and size limit. `index.parsed` counts new parses on the first answered query. Reissue the call after edits. JSON paths can include colons and newlines. Plain line searches reject ambiguous delimiters.
+
+Start with a symbol name. An exact declaration name wins. Otherwise up to 32 case-insensitive keyword fragments must all occur in a declaration name. A simple suffix rule handles words such as “processing”. The query limit is 4,096 UTF-8 bytes.
 
 [Tree-sitter](../src/symbols.rs) parses Rust, Python, JavaScript, JSX, TypeScript and TSX. The syntax index skips symlinks, NUL-bearing files and directories named `.git`, `target`, `node_modules`, `.build`, `__pycache__`, `.venv`, `graphify-out`, `.next` or `dist` below the selected root. Other hidden and ignored source is included. Each request reopens and compares selected bytes. Only changed or new files need parsing again. `index.parsed` counts new parses. Each source must fit 2 MiB, with 64 MiB for selected input and a 32 MiB symbol budget. Path and traversal limits above apply.
 
@@ -133,6 +141,8 @@ The [Git adapter](../src/session_git.rs) launches Git with optional locks, termi
 
 Run `jutils impact --root src --git /usr/bin/git` for a trusted checkout with a commit. `changes` records paths and change kinds. Ranges refer to the working copy. A deletion anchors to adjacent lines, `[0,0]` marks a removed file and empty ranges select a whole file. Renames appear as deletion and addition. Inspect `git_stderr` for warnings. Git and file reads can race with edits. Inspect the actual diff before acting. A missing `HEAD`, unresolved merge, malformed patch or excessive output requires separate Git inspection.
 
+Type changes use the added side of Git’s patch. Unresolved entries within the selected scope stop impact analysis. The impact command requests zero inter-hunk context to keep separate edits distinct.
+
 A status delta reports transitions in Git's status records. A second edit to an already modified file may leave its status unchanged. Use a fresh diff or read for content. Missing objects can be reported as `missing` in Git's output even on status 0. If a reply is lost, restart the worker or read full status again. No request can change the executable, working directory or permissions.
 
 ## Embed JCore
@@ -140,6 +150,20 @@ A status delta reports transitions in Git's status records. A second edit to an 
 The [C header](../include/jcore.h) describes the Rust library in `dist/libjcore.dylib`. Load only an explicitly approved absolute path. A dylib executes with the host's full privileges. Open a handle in the approved working directory. Send NUL-terminated UTF-8 JSON requests in the raw format above to `jcore_read_v1` and release each result with `jcore_free_v1`. Close each handle once. Check null returns and every response status. No Git or subprocess fallback is available.
 
 `jcore_share_v1` copies an idle handle for a second caller with the same permissions, sandbox, working directory and approvals. Handles have separate output buffers and share validated indexes inside one process. Calls on the same handle must be serial. Keep process cwd, environment and credentials fixed. A changed directory identity fails closed. Close and reopen handles when changing projects. There is no cross-process service or disk cache. Use the regular worker for isolation.
+
+## Large replies
+
+The stdio writer streams JSON through a 64 KiB buffer. In [five paired runs](../bench/m4-session-memory.csv) on an M4 MacBook Air with macOS 26.6.2, median maximum RSS for the raw protocol fell from 19.72 MiB at `29aa256` to 4.75 MiB. This stress case repeats a 256 KiB NUL file eight times. The 2 MiB of payload expands to about 12 MiB of JSON. Both builds emitted the same SHA-256 digest of `f28d9accbc40d7ea8a6e3ea85ae1be211c81bdd64b1175a1f23439ba9e7c1572`.
+
+Use each [universal build](../README.md#build-and-use) in turn and alternate the order across five pairs. Read the maximum resident set size in bytes from macOS `time`.
+
+```sh
+mkdir -p target/reply-test
+/usr/bin/head -c 262144 /dev/zero >target/reply-test/zeros
+jq -nc '{id:1,reads:[range(0;8)|["cat","zeros"]]}' >target/reply-test/input
+(cd target/reply-test && /usr/bin/time -l ../../dist/jutils-agent < input >/dev/null)
+(cd target/reply-test && ../../dist/jutils-agent < input | shasum -a 256)
+```
 
 ## Choosing between projects
 
