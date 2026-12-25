@@ -8,6 +8,17 @@ use std::{
 
 pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     match (tool, args) {
+        (
+            "awk",
+            [
+                "END {print NR}" | "END { print NR }" | "END{print NR}",
+                path,
+            ],
+        ) if !path.contains('=') => record_count(tool, regular(path)?, out),
+        ("sed", ["-n", "$=", path]) => record_count(tool, regular(path)?, out),
+        ("grep", ["-c", "^" | "$" | "", path]) if env::var_os("GREP_OPTIONS").is_none() => {
+            record_count(tool, regular(path)?, out)
+        }
         ("grep", [options @ .., needle, path]) => {
             let flag = match options {
                 [] => "",
@@ -185,6 +196,32 @@ fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) 
 
 // These BSD tools have different NUL conventions. Decide before emitting a byte.
 const MAX_TEXT: u64 = 32 * 1024 * 1024;
+// These expressions count records, including a final unterminated row. Delay all
+// output until EOF so binary input and growing files can still use the native tool.
+fn record_count(tool: &str, f: File, out: &mut impl Write) -> Outcome {
+    if f.metadata().ok()?.len() > MAX_TEXT {
+        return None;
+    }
+    let mut input = f.take(MAX_TEXT + 1);
+    let (mut lines, mut partial, mut binary) = (0, false, false);
+    if let Err(e) = blocks(&mut input, |buf| {
+        binary |= memchr(0, buf).is_some();
+        lines += memchr_iter(b'\n', buf).count();
+        partial = !buf.ends_with(b"\n");
+        Ok(())
+    }) {
+        return Some(Err(e));
+    }
+    if binary || input.limit() == 0 {
+        return None;
+    }
+    let total = lines + usize::from(partial);
+    if total == 0 && tool == "sed" {
+        return Some(Ok(0));
+    }
+    Some(writeln!(out, "{total}").map(|_| u8::from(tool == "grep" && total == 0)))
+}
+
 fn text(f: File) -> Option<Vec<u8>> {
     let size = f.metadata().ok()?.len();
     if size > MAX_TEXT {
@@ -395,6 +432,43 @@ fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) 
     search.finish(mode, out)
 }
 
+#[inline]
+fn pair_mask(buf: &[u8], end: usize, first: u8, last: u8) -> u16 {
+    let a = buf.first_chunk::<16>().unwrap();
+    let b = buf[end..].first_chunk::<16>().unwrap();
+    // SAFETY: a and b are full blocks. Both targets guarantee the SIMD used here.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let eq = |p, c| vceqq_u8(vorrq_u8(vld1q_u8(p), vdupq_n_u8(32)), vdupq_n_u8(c));
+        let hits = vandq_u8(eq(a.as_ptr(), first), eq(b.as_ptr(), last));
+        if vmaxvq_u8(hits) == 0 {
+            return 0;
+        }
+        let bits = vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        let flags = vandq_u8(hits, bits);
+        u16::from_le_bytes([vaddv_u8(vget_low_u8(flags)), vaddv_u8(vget_high_u8(flags))])
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        let eq = |p, c| {
+            _mm_cmpeq_epi8(
+                _mm_or_si128(_mm_loadu_si128(p), _mm_set1_epi8(32)),
+                _mm_set1_epi8(c as i8),
+            )
+        };
+        _mm_movemask_epi8(_mm_and_si128(
+            eq(a.as_ptr().cast(), first),
+            eq(b.as_ptr().cast(), last),
+        )) as u16
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    (0..16).fold(0, |mask, i| {
+        mask | (u16::from(a[i] | 32 == first && b[i] | 32 == last) << i)
+    })
+}
+
 #[derive(Default)]
 struct Search {
     ignore_case: bool,
@@ -412,11 +486,29 @@ impl Search {
         let needle = finder.needle();
         let last = buf.len().checked_sub(needle.len())?;
         let b = needle[0];
+        let mut at = 0;
+        if needle.len() >= 2 {
+            // Fold two positions in parallel. Setting bit 5 also collides on
+            // some punctuation, so verify every candidate against the original.
+            let end = needle.len() - 1;
+            while last + 1 - at >= 16 {
+                let mut hits = pair_mask(&buf[at..], end, b | 32, needle[end] | 32);
+                while hits != 0 {
+                    let i = at + hits.trailing_zeros() as usize;
+                    if buf[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                        return Some(i);
+                    }
+                    hits &= hits - 1;
+                }
+                at += 16;
+            }
+        }
         memchr2_iter(
             b.to_ascii_lowercase(),
             b.to_ascii_uppercase(),
-            &buf[..=last],
+            &buf[at..last + 1],
         )
+        .map(|i| at + i)
         .find(|&i| buf[i..i + needle.len()].eq_ignore_ascii_case(needle))
     }
 
@@ -593,6 +685,33 @@ mod tests {
                     grep(&bytes[..], Finder::new("ab"), Mode::Number, &mut actual).unwrap();
                 assert_eq!(status, u8::from(expected.is_empty()));
                 assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn folded_search_matches_scalar_across_vectors() {
+        let search = Search {
+            ignore_case: true,
+            ..Default::default()
+        };
+        for len in 1..=64 {
+            let mut needle = vec![b'a'; len];
+            needle[len - 1] = b'_';
+            let f = Finder::new(&needle);
+            for pos in 0..65 {
+                let mut data = vec![b'A'; pos + len];
+                // DEL collides with '_' when folded using bit 5.
+                data[pos / 2] = 127;
+                data[pos..].copy_from_slice(&needle);
+                data[pos..].make_ascii_uppercase();
+                for buf in [&data[..], &data[..data.len() - 1]] {
+                    assert_eq!(
+                        search.find(&f, buf),
+                        buf.windows(len)
+                            .position(|s| s.eq_ignore_ascii_case(&needle))
+                    );
+                }
             }
         }
     }

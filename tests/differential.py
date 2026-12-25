@@ -20,6 +20,11 @@ ENV = {
 }
 COMMANDS = [
     ["grep", "a"],
+    ["grep", "-c", "^"],
+    ["grep", "-c", "$"],
+    ["grep", "-c", ""],
+    ["sed", "-n", "$="],
+    ["awk", "END {print NR}"],
     ["grep", "-i", "a"],
     ["grep", "-ni", "A"],
     ["grep", "-ic", "Ab"],
@@ -144,6 +149,21 @@ class Check(unittest.TestCase):
         ):
             with self.subTest(data=data[:16]):
                 self.check_bytes(data)
+
+    def test_record_boundaries(self):
+        for size in [8191, 8192, 8193, 131071, 131072, 131073]:
+            self.file.write_bytes(b"a" * size + b"bACa\n" + b"aBac\n" * 128 + b"abaC")
+            for cmd in (["grep", "-ic", "AbAc"], ["grep", "-in", "abaC"],
+                        ["grep", "-c", "^"], ["sed", "-n", "$="],
+                        ["awk", "END { print NR }"], ["awk", "END{print NR}"],
+                        ["head"], ["tail", "-n", "128"], ["sed", "-n", "1,2p"]):
+                self.compare([*cmd, "in"])
+        self.file.write_bytes(b"\n" * 131072 + b"x\0a")
+        for cmd in (["grep", "-c", "^"], ["sed", "-n", "$="], ["awk", "END {print NR}"]):
+            self.compare([*cmd, "in"])
+            code, text, err = invoke([BIN, "batch", *cmd, "in"], self.cwd)
+            self.assertEqual((code, text), (2, b""))
+            self.assertTrue(err)
 
     def test_fuzz(self):
         rng = random.Random(int(os.getenv("SEED", "4903")))
@@ -398,6 +418,13 @@ class Check(unittest.TestCase):
     def test_text_limit(self):
         for size in (8 << 20, 32 << 20, (32 << 20) + 1):
             self.file.write_bytes(b"x" * (size - 2) + b"a\n")
+            for args in (["awk", "END {print NR}"], ["sed", "-n", "$="], ["grep", "-c", "^"]):
+                code, text, err = invoke([BIN, "batch", *args, "in"], self.cwd)
+                if size <= 32 << 20:
+                    self.assertEqual((code, text, err), (0, b"1\n", b""))
+                else:
+                    self.assertEqual((code, text), (2, b""))
+                    self.assertTrue(err)
             self.compare(["grep", "-Fc", "a", "in"])
             code, text, err = invoke([BIN, "batch", "grep", "-Fc", "a", "in"], self.cwd)
             if size <= 32 << 20:

@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-fn sequence(plan: &[String], input: &str) -> (f64, f64, i64) {
+fn sequence(plan: &[String], input: &str, drain: bool) -> (f64, f64, i64) {
     let mut cpu = 0.;
     let mut rss = 0;
     let start = Instant::now();
@@ -21,7 +21,7 @@ fn sequence(plan: &[String], input: &str) -> (f64, f64, i64) {
                 .take()
                 .map(Stdio::from)
                 .unwrap_or_else(|| File::open(input).unwrap().into());
-            let stdout = if stages.peek().is_some() {
+            let stdout = if drain || stages.peek().is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -34,6 +34,11 @@ fn sequence(plan: &[String], input: &str) -> (f64, f64, i64) {
                 .unwrap();
             prev = p.stdout.take();
             children.push(p);
+        }
+        // A null destination lets some programs stop after a single match.
+        // Draining before wait4 also avoids filling the pipe on larger outputs.
+        if let Some(mut output) = prev {
+            std::io::copy(&mut output, &mut std::io::sink()).unwrap();
         }
         for p in children {
             let mut status = 0;
@@ -55,6 +60,8 @@ fn main() {
     let args: Vec<_> = env::args().collect();
     let jobs: usize = args[1].parse().unwrap();
     let rounds: usize = args[2].parse().unwrap();
+    let drain = args[4] == "--drain";
+    let plan = &args[4 + usize::from(drain)..];
     let gate = Barrier::new(jobs);
     thread::scope(|scope| {
         let handles: Vec<_> = (0..jobs)
@@ -63,7 +70,7 @@ fn main() {
                     gate.wait();
                     let start = Instant::now();
                     let samples: Vec<_> = (0..rounds)
-                        .map(|_| sequence(&args[4..], &args[3]))
+                        .map(|_| sequence(plan, &args[3], drain))
                         .collect();
                     (start, start.elapsed().as_secs_f64(), samples)
                 })

@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 from shlex import join
 
-from run import EXTRA, FILTERS, RECORDS, SCANS, SLICES, WORDS
+from run import COUNTERS, EXTRA, FILTERS, RECORDS, SCANS, SLICES, WORDS
 
 HERE = Path(__file__).resolve().parent
 
@@ -21,6 +21,7 @@ for suite in ("scans", "words"):
 data = {
     (r["case"], r["variant"], int(r["jobs"])): r
     for r in rows + scan_rows + load("m4-extra.csv") + load("m4-parallel.csv")
+    + load("m4-counts.csv") + load("m4-dense.csv")
 }
 
 
@@ -94,6 +95,7 @@ def render_chart(name, title, filename):
     (HERE / filename).write_text("\n".join(svg) + "\n")
 
 
+render_chart("awk-code", "awk · Count source records", "counts.svg")
 render_chart("byte-range", "cut -b · Extract bytes 8 to 19", "slices.svg")
 render_chart("strip-cr", "tr -d · Remove carriage returns", "filters.svg")
 
@@ -123,6 +125,29 @@ def command_table(cases):
     )
 
 
+table(
+    ["Command", "BSD", "GNU", "rg", "Previous", "JUtils", "vs best", "1 job", "8 jobs", "16 jobs", "30 jobs"],
+    [
+        [
+            "`" + join(argv) + "`",
+            *(value(name, v) for v in ("BSD", "GNU", "rg", "previous", "JUtils")),
+            best_factor(name),
+            *(factor(name, "previous", n) if (name, "previous", n) in data else "—"
+              for n in (1, 8, 16, 30)),
+        ]
+        for name, argv in COUNTERS.items()
+    ],
+)
+lines.extend([
+    "## Earlier measurements at d76c37b",
+    "",
+    "These [byte ranges and filters](https://github.com/JudeMurphy/JUtils/blob/d76c37b/README.md#measurements) compare d76c37b with 99627ec. Timed output went to `/dev/null`. The ratios in the last four columns use 99627ec as the baseline.",
+    "",
+    "![Extracting bytes 8 to 19 at 1, 8, 16 and 30 jobs.](bench/slices.svg)",
+    "",
+    "[Source file data](bench/m4-slices.csv) · [Large file data](bench/m4-fields-large.csv)",
+    "",
+])
 command_table(SLICES)
 lines.extend([
     "## Earlier measurements at 99627ec",

@@ -77,6 +77,15 @@ EXTRA = {
     "tail-dense": ["tail", "-n", "9000000", "lines"],
     "sed-dense": ["sed", "-n", "9000000,9000100p", "lines"],
 }
+COUNTERS = {
+    f"{tool}-{file}": [tool, *args, file]
+    for file in ("code", "lines")
+    for tool, args in (("awk", ["END {print NR}"]), ("sed", ["-n", "$="]), ("grep", ["-c", "^"]))
+}
+COUNTERS.update({
+    "fold-code": ["grep", "-i", "NeEDLe", "code"],
+    "fold-large": ["grep", "-ic", "NeEDLe", "large"],
+})
 SLICES = {
     "invert": ["grep", "-v", "needle", "code"],
     "invert-count": ["grep", "-vc", "needle", "code"],
@@ -258,9 +267,10 @@ def verify(plan, input_file):
     return data
 
 
-def measure(jobs, rounds, input_file, plan):
+def measure(jobs, rounds, input_file, plan, drain=False):
+    flags = ["--drain"] if drain else []
     raw = sp.check_output(
-        [MEASURE, str(jobs), str(rounds), input_file, *plan], env=ENV, text=True
+        [MEASURE, str(jobs), str(rounds), input_file, *flags, *plan], env=ENV, text=True
     )
     elapsed, *rows = raw.splitlines()
     return float(elapsed), [tuple(map(float, r.split())) for r in rows]
@@ -290,10 +300,10 @@ def run(args, writer):
             }
             for name, argv in cases.items()
         }
-    elif args.records or args.filters or args.slices:
+    elif args.records or args.filters or args.slices or args.counters:
         if args.filters:
             Path("crlf").write_bytes(Path("code").read_bytes().replace(b"\n", b"\r\n"))
-        cases = SLICES if args.slices else FILTERS if args.filters else RECORDS
+        cases = COUNTERS if args.counters else SLICES if args.slices else FILTERS if args.filters else RECORDS
         matrix = {
             name: {
                 label: plan[: -len(COMMANDS[tool])] + argv
@@ -343,6 +353,24 @@ def run(args, writer):
             matrix["sequence"][key] = (
                 join(git, git_variant) + [";"] + matrix["files"][file_variant]
             )
+    if args.counters and (not args.only or {"head-batch", "tail-batch"}.intersection(args.only)):
+        # Independent excerpts from separate files. Keep native process creation
+        # out of this test of the two batch implementations.
+        paths = [f"part-{i}" for i in range(64)]
+        sample = Path("code").read_bytes()
+        for i, path in enumerate(paths):
+            Path(path).write_bytes(sample[i * 112:i * 112 + 256 * 1024])
+        for tool in ("head", "tail"):
+            batch = [J, "batch"]
+            expected = bytearray()
+            for path in paths:
+                if len(batch) > 2:
+                    batch.append(":::")
+                batch.extend([tool, path])
+                expected.extend(verify([f"/usr/bin/{tool}", path], "/dev/null"))
+            if verify(batch, "/dev/null") != expected:
+                raise ValueError(f"{tool} batch differs from BSD")
+            matrix[f"{tool}-batch"] = {"JUtils": batch}
     if args.baseline:
         for variants in matrix.values():
             for label, old in (
@@ -365,7 +393,7 @@ def run(args, writer):
         first = {}
         for label, plan in variants.items():
             # A first observation per plan, without claiming OS cache eviction.
-            first[label] = measure(1, 1, input_file, plan)[1][0][0]
+            first[label] = measure(1, 1, input_file, plan, args.counters)[1][0][0]
             value = verify(plan, input_file)
             if name == "find":
                 value = sorted(value.splitlines())
@@ -383,7 +411,7 @@ def run(args, writer):
                 for label in order:
                     rounds = max(args.rounds, math.ceil(10 / jobs))
                     batches[label].append(
-                        measure(jobs, rounds, input_file, variants[label])
+                        measure(jobs, rounds, input_file, variants[label], args.counters)
                     )
             rates = {}
             for label, series in batches.items():
@@ -418,6 +446,7 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=2)
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--counters", action="store_true")
     suite.add_argument("--filters", action="store_true")
     suite.add_argument("--slices", action="store_true")
     suite.add_argument("--scans", action="store_true")

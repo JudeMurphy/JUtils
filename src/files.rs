@@ -179,7 +179,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             number(n)?,
             out,
         )),
-        ("sed", ["-n", range, path]) if c => {
+        ("sed", ["-n", range, path]) if c && *range != "$=" => {
             let range = range.strip_suffix('p')?;
             let (start, end) = range.split_once(',').unwrap_or((range, range));
             let (start, end) = (number(start)?, number(end)?);
@@ -317,15 +317,30 @@ fn lines(
     f: &mut File,
     tail: bool,
     start: usize,
-    mut end: usize,
+    end: usize,
     out: &mut impl Write,
 ) -> io::Result<u8> {
-    let mut buf = [0; BLOCK];
+    // For short excerpts, avoid reading 128 KiB just to return a few lines.
+    if end <= 128 {
+        window(f, tail, start, end, out, &mut [0; 8192])
+    } else {
+        window(f, tail, start, end, out, &mut [0; BLOCK])
+    }
+}
+
+fn window(
+    f: &mut File,
+    tail: bool,
+    start: usize,
+    mut end: usize,
+    out: &mut impl Write,
+    buf: &mut [u8],
+) -> io::Result<u8> {
     if tail {
         let len = f.seek(SeekFrom::End(0))?;
         let mut pos = len;
         while pos > 0 {
-            let n = pos.min(BLOCK as u64) as usize;
+            let n = pos.min(buf.len() as u64) as usize;
             pos -= n as u64;
             f.seek(SeekFrom::Start(pos))?;
             f.read_exact(&mut buf[..n])?;
@@ -355,7 +370,7 @@ fn lines(
     } else {
         let mut line = 1;
         loop {
-            let n = f.read(&mut buf)?;
+            let n = f.read(buf)?;
             if n == 0 {
                 break;
             }
