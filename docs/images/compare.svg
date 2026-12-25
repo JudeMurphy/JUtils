@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="688" viewBox="0 0 900 688" role="img" aria-labelledby="title desc">
+<title id="title">JUtils on the M4 MacBook Air</title>
+<desc id="desc">331.33× vs macOS cat + sed. 21 numbered lines from 112 MiB  ·  1 job. JUtils led in 70 of 90 vs macOS tools (median 16.85×), 63 of 81 vs GNU tools (median 3.40×), 28 of 28 vs uutils (median 2.53×), 11 of 11 vs ripgrep (median 1.59×), 5 of 5 vs fd with one thread (median 2.39×). Each bar shows the share of matched tests with higher JUtils throughput.</desc>
+<defs>
+  <clipPath id="bounds"><rect width="900" height="688" rx="22"/></clipPath>
+  <linearGradient id="meter"><stop stop-color="#8355ff"/><stop offset="1" stop-color="#bba5ff"/></linearGradient>
+  <linearGradient id="edge" x2="1" y2="1"><stop stop-color="#dfd6ff"/><stop offset=".62" stop-color="#bba5ff"/><stop offset="1" stop-color="#8355ff"/></linearGradient>
+  <radialGradient id="halo"><stop stop-color="#5124cc" stop-opacity=".43"/><stop offset="1" stop-color="#5124cc" stop-opacity="0"/></radialGradient>
+  <linearGradient id="signal"><stop stop-color="#5124cc" stop-opacity="0"/><stop offset=".32" stop-color="#8355ff"/><stop offset=".61" stop-color="#bba5ff"/><stop offset=".8" stop-color="#dfd6ff"/><stop offset="1" stop-color="#8355ff"/></linearGradient>
+  <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1.2" fill="#bba5ff" opacity=".23"/></pattern>
+</defs>
+<g clip-path="url(#bounds)" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" style="font-variant-numeric:tabular-nums">
+<rect width="900" height="688" fill="#080e1b"/>
+<rect x="0" y="0" width="900" height="245" fill="#050914" rx="0" opacity="1"/>
+<rect x="434" y="0" width="466" height="245" fill="url(#dots)" rx="0" opacity="1"/>
+<ellipse cx="755" cy="121" rx="345" ry="230" fill="url(#halo)"/>
+<g>
+<path d="M465 104C583 275 614 193 702 102 790 11 785 -87 950 97" fill="none" stroke="url(#signal)" stroke-width="6" opacity="0.08"/>
+<path d="M465 104C583 275 614 193 702 102 790 11 785 -87 950 97" fill="none" stroke="url(#signal)" stroke-width="2" opacity="0.96"/>
+<path d="M465 107.74C583 271.05 614 189.43 702 102.79 790 16.15 785 -78.58 950 99.21" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.95"/>
+<path d="M465 111.47C583 267.11 614 185.89 702 103.58 790 21.27 785 -70.19 950 101.42" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.94"/>
+<path d="M465 115.21C583 263.16 614 182.39 702 104.37 790 26.35 785 -61.85 950 103.63" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.91"/>
+<path d="M465 118.95C583 259.21 614 178.96 702 105.16 790 31.36 785 -53.57 950 105.84" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.88"/>
+<path d="M465 122.68C583 255.26 614 175.62 702 105.95 790 36.28 785 -45.39 950 108.05" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.83"/>
+<path d="M465 126.42C583 251.32 614 172.38 702 106.74 790 41.09 785 -37.33 950 110.26" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.78"/>
+<path d="M465 130.16C583 247.37 614 169.28 702 107.53 790 45.77 785 -29.4 950 112.47" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.72"/>
+<path d="M465 133.89C583 243.42 614 166.33 702 108.32 790 50.31 785 -21.62 950 114.68" fill="none" stroke="url(#signal)" stroke-width="6" opacity="0.08"/>
+<path d="M465 133.89C583 243.42 614 166.33 702 108.32 790 50.31 785 -21.62 950 114.68" fill="none" stroke="url(#signal)" stroke-width="2" opacity="0.66"/>
+<path d="M465 137.63C583 239.47 614 163.54 702 109.11 790 54.67 785 -14.03 950 116.89" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.59"/>
+<path d="M465 141.37C583 235.53 614 160.94 702 109.89 790 58.85 785 -6.63 950 119.11" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.53"/>
+<path d="M465 145.11C583 231.58 614 158.54 702 110.68 790 62.83 785 0.56 950 121.32" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.46"/>
+<path d="M465 148.84C583 227.63 614 156.36 702 111.47 790 66.59 785 7.53 950 123.53" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.4"/>
+<path d="M465 152.58C583 223.68 614 154.4 702 112.26 790 70.13 785 14.25 950 125.74" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.34"/>
+<path d="M465 156.32C583 219.74 614 152.68 702 113.05 790 73.42 785 20.73 950 127.95" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.29"/>
+<path d="M465 160.05C583 215.79 614 151.22 702 113.84 790 76.46 785 26.93 950 130.16" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.24"/>
+<path d="M465 163.79C583 211.84 614 150.01 702 114.63 790 79.25 785 32.87 950 132.37" fill="none" stroke="url(#signal)" stroke-width="6" opacity="0.08"/>
+<path d="M465 163.79C583 211.84 614 150.01 702 114.63 790 79.25 785 32.87 950 132.37" fill="none" stroke="url(#signal)" stroke-width="2" opacity="0.21"/>
+<path d="M465 167.53C583 207.89 614 149.07 702 115.42 790 81.77 785 38.53 950 134.58" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.18"/>
+<path d="M465 171.26C583 203.95 614 148.4 702 116.21 790 84.02 785 43.91 950 136.79" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.17"/>
+<path d="M465 175C583 200 614 148 702 117 790 86 785 49 950 139" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.16"/>
+<path d="M465 178.74C583 196.05 614 147.87 702 117.79 790 87.71 785 53.8 950 141.21" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.17"/>
+<path d="M465 182.47C583 192.11 614 148.02 702 118.58 790 89.14 785 58.32 950 143.42" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.18"/>
+<path d="M465 186.21C583 188.16 614 148.43 702 119.37 790 90.3 785 62.56 950 145.63" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.21"/>
+<path d="M465 189.95C583 184.21 614 149.11 702 120.16 790 91.2 785 66.51 950 147.84" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.24"/>
+<path d="M465 193.68C583 180.26 614 150.05 702 120.95 790 91.84 785 70.2 950 150.05" fill="none" stroke="url(#signal)" stroke-width="6" opacity="0.08"/>
+<path d="M465 193.68C583 180.26 614 150.05 702 120.95 790 91.84 785 70.2 950 150.05" fill="none" stroke="url(#signal)" stroke-width="2" opacity="0.29"/>
+<path d="M465 197.42C583 176.32 614 151.24 702 121.74 790 92.23 785 73.62 950 152.26" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.34"/>
+<path d="M465 201.16C583 172.37 614 152.67 702 122.53 790 92.38 785 76.79 950 154.47" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.4"/>
+<path d="M465 204.89C583 168.42 614 154.33 702 123.32 790 92.3 785 79.72 950 156.68" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.46"/>
+<path d="M465 208.63C583 164.47 614 156.2 702 124.11 790 92.01 785 82.43 950 158.89" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.53"/>
+<path d="M465 212.37C583 160.53 614 158.28 702 124.89 790 91.51 785 84.92 950 161.11" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.59"/>
+<path d="M465 216.11C583 156.58 614 160.54 702 125.68 790 90.83 785 87.22 950 163.32" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.66"/>
+<path d="M465 219.84C583 152.63 614 162.96 702 126.47 790 89.98 785 89.34 950 165.53" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.72"/>
+<path d="M465 223.58C583 148.68 614 165.54 702 127.26 790 88.99 785 91.31 950 167.74" fill="none" stroke="url(#signal)" stroke-width="6" opacity="0.08"/>
+<path d="M465 223.58C583 148.68 614 165.54 702 127.26 790 88.99 785 91.31 950 167.74" fill="none" stroke="url(#signal)" stroke-width="2" opacity="0.78"/>
+<path d="M465 227.32C583 144.74 614 168.25 702 128.05 790 87.86 785 93.13 950 169.95" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.83"/>
+<path d="M465 231.05C583 140.79 614 171.06 702 128.84 790 86.62 785 94.85 950 172.16" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.88"/>
+<path d="M465 234.79C583 136.84 614 173.97 702 129.63 790 85.29 785 96.47 950 174.37" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.91"/>
+<path d="M465 238.53C583 132.89 614 176.94 702 130.42 790 83.9 785 98.02 950 176.58" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.94"/>
+<path d="M465 242.26C583 128.95 614 179.96 702 131.21 790 82.46 785 99.52 950 178.79" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.95"/>
+<path d="M465 246C583 125 614 183 702 132 790 81 785 101 950 181" fill="none" stroke="url(#signal)" stroke-width="1.35" opacity="0.96"/>
+</g>
+<rect x="35" y="34" width="18" height="4" fill="#bba5ff" rx="2" opacity="1"/>
+<rect x="35" y="42" width="18" height="4" fill="#bba5ff" rx="2" opacity="0.55"/>
+<text x="66" y="46" font-size="18" font-weight="650" text-anchor="start" fill="#bba5ff" letter-spacing="1.5" font-family="SFMono-Regular, Menlo, Consolas, monospace">JUTILS   /   APPLE M4</text>
+<text x="31" y="139" font-size="94" font-weight="730" text-anchor="start" fill="url(#edge)" letter-spacing="-4">331.33×</text>
+<text x="37" y="184" font-size="35" font-weight="650" text-anchor="start" fill="#f8faff" letter-spacing="-0.8">vs macOS cat + sed</text>
+<text x="38" y="220" font-size="22" font-weight="500" text-anchor="start" fill="#cad5e7">21 numbered lines from 112 MiB  ·  1 job</text>
+<path d="M0 245L900 245" fill="none" stroke="#35405a" stroke-width="1" opacity="1"/>
+<text x="36" y="295" font-size="32" font-weight="700" text-anchor="start" fill="#f8faff" letter-spacing="-0.6">Single-job CLI tests</text>
+<text x="37" y="338" font-size="20" font-weight="550" text-anchor="start" fill="#adbfd9">Baseline</text>
+<text x="656" y="338" font-size="20" font-weight="550" text-anchor="end" fill="#adbfd9">JUtils leads</text>
+<text x="863" y="338" font-size="20" font-weight="550" text-anchor="end" fill="#adbfd9">Median ratio</text>
+<path d="M36 353L864 353" fill="none" stroke="#293349" stroke-width="1" opacity="1"/>
+<text x="36" y="389" font-size="24" font-weight="610" text-anchor="start" fill="#f4f7ff" letter-spacing="-0.25">macOS tools</text>
+<rect x="242" y="373" width="241" height="14" fill="#1d2940" rx="4" opacity="1"/>
+<rect x="242" y="373" width="187.44" height="14" fill="url(#meter)" rx="4" opacity="1"/>
+<text x="656" y="389" font-size="23" font-weight="560" text-anchor="end" fill="#e1e9f5">70 / 90</text>
+<text x="863" y="389" font-size="28" font-weight="680" text-anchor="end" fill="#bba5ff" letter-spacing="-0.4">16.85×</text>
+<path d="M36 407L864 407" fill="none" stroke="#1e2a3e" stroke-width="1" opacity="1"/>
+<text x="36" y="443" font-size="24" font-weight="610" text-anchor="start" fill="#f4f7ff" letter-spacing="-0.25">GNU tools</text>
+<rect x="242" y="427" width="241" height="14" fill="#1d2940" rx="4" opacity="1"/>
+<rect x="242" y="427" width="187.44" height="14" fill="url(#meter)" rx="4" opacity="1"/>
+<text x="656" y="443" font-size="23" font-weight="560" text-anchor="end" fill="#e1e9f5">63 / 81</text>
+<text x="863" y="443" font-size="28" font-weight="680" text-anchor="end" fill="#bba5ff" letter-spacing="-0.4">3.40×</text>
+<path d="M36 461L864 461" fill="none" stroke="#1e2a3e" stroke-width="1" opacity="1"/>
+<text x="36" y="497" font-size="24" font-weight="610" text-anchor="start" fill="#f4f7ff" letter-spacing="-0.25">uutils</text>
+<rect x="242" y="481" width="241" height="14" fill="#1d2940" rx="4" opacity="1"/>
+<rect x="242" y="481" width="241" height="14" fill="url(#meter)" rx="4" opacity="1"/>
+<text x="656" y="497" font-size="23" font-weight="560" text-anchor="end" fill="#e1e9f5">28 / 28</text>
+<text x="863" y="497" font-size="28" font-weight="680" text-anchor="end" fill="#bba5ff" letter-spacing="-0.4">2.53×</text>
+<path d="M36 515L864 515" fill="none" stroke="#1e2a3e" stroke-width="1" opacity="1"/>
+<text x="36" y="551" font-size="24" font-weight="610" text-anchor="start" fill="#f4f7ff" letter-spacing="-0.25">ripgrep</text>
+<rect x="242" y="535" width="241" height="14" fill="#1d2940" rx="4" opacity="1"/>
+<rect x="242" y="535" width="241" height="14" fill="url(#meter)" rx="4" opacity="1"/>
+<text x="656" y="551" font-size="23" font-weight="560" text-anchor="end" fill="#e1e9f5">11 / 11</text>
+<text x="863" y="551" font-size="28" font-weight="680" text-anchor="end" fill="#bba5ff" letter-spacing="-0.4">1.59×</text>
+<path d="M36 569L864 569" fill="none" stroke="#1e2a3e" stroke-width="1" opacity="1"/>
+<text x="36" y="605" font-size="24" font-weight="610" text-anchor="start" fill="#f4f7ff" letter-spacing="-0.25">fd  -j1</text>
+<rect x="242" y="589" width="241" height="14" fill="#1d2940" rx="4" opacity="1"/>
+<rect x="242" y="589" width="241" height="14" fill="url(#meter)" rx="4" opacity="1"/>
+<text x="656" y="605" font-size="23" font-weight="560" text-anchor="end" fill="#e1e9f5">5 / 5</text>
+<text x="863" y="605" font-size="28" font-weight="680" text-anchor="end" fill="#bba5ff" letter-spacing="-0.4">2.39×</text>
+<path d="M36 623L864 623" fill="none" stroke="#1e2a3e" stroke-width="1" opacity="1"/>
+<text x="36" y="660" font-size="20" font-weight="460" text-anchor="start" fill="#bbcade" letter-spacing="-0.1">Each bar shows the share of matched tests with higher JUtils throughput.</text>
+</g>
+</svg>

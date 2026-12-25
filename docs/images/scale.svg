@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="464" viewBox="0 0 900 464" role="img" aria-labelledby="title desc">
+<title id="title">Inspect files and Git</title>
+<desc id="desc">JUtils at 30 jobs. 3.63× vs BSD + Apple Git. JUtils batch + Git 249.4 per second, BSD + Xcode Git 82.0 per second, BSD + Apple Git 68.8 per second.</desc>
+<defs>
+  <clipPath id="bounds"><rect width="900" height="464" rx="22"/></clipPath>
+  <linearGradient id="meter"><stop stop-color="#8355ff"/><stop offset="1" stop-color="#bba5ff"/></linearGradient>
+  <linearGradient id="edge" x2="1" y2="1"><stop stop-color="#dfd6ff"/><stop offset=".62" stop-color="#bba5ff"/><stop offset="1" stop-color="#8355ff"/></linearGradient>
+  <radialGradient id="halo"><stop stop-color="#5124cc" stop-opacity=".43"/><stop offset="1" stop-color="#5124cc" stop-opacity="0"/></radialGradient>
+  <linearGradient id="signal"><stop stop-color="#5124cc" stop-opacity="0"/><stop offset=".32" stop-color="#8355ff"/><stop offset=".61" stop-color="#bba5ff"/><stop offset=".8" stop-color="#dfd6ff"/><stop offset="1" stop-color="#8355ff"/></linearGradient>
+  <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1.2" fill="#bba5ff" opacity=".23"/></pattern>
+</defs>
+<g clip-path="url(#bounds)" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" style="font-variant-numeric:tabular-nums">
+<rect width="900" height="464" fill="#080e1b"/>
+<ellipse cx="264" cy="380" rx="500" ry="185" fill="url(#halo)" opacity=".4"/>
+<text x="33" y="44" font-size="18" font-weight="650" text-anchor="start" fill="#bba5ff" letter-spacing="1.5" font-family="SFMono-Regular, Menlo, Consolas, monospace">JUTILS   /   APPLE M4</text>
+<text x="32" y="95" font-size="33" font-weight="660" text-anchor="start" fill="#f8faff" letter-spacing="-0.8">Inspect files and Git</text>
+<text x="866" y="91" font-size="23" font-weight="660" text-anchor="end" fill="#bba5ff" letter-spacing="-0.25">3.63× vs BSD + Apple Git</text>
+<path d="M32 119L868 119" fill="none" stroke="#293349" stroke-width="1" opacity="1"/>
+<text x="34" y="157" font-size="20" font-weight="550" text-anchor="start" fill="#c6d5ed">Workflows / second</text>
+<text x="569" y="157" font-size="20" font-weight="550" text-anchor="start" fill="#c6d5ed">At 30 jobs</text>
+<text x="70" y="384" font-size="18" font-weight="510" text-anchor="end" fill="#a1b2cf">0</text>
+<path d="M83 378L529 378" fill="none" stroke="#485874" stroke-width="1" opacity="1"/>
+<text x="70" y="324" font-size="18" font-weight="510" text-anchor="end" fill="#a1b2cf">100</text>
+<path d="M83 318L529 318" fill="none" stroke="#273449" stroke-width="1" opacity="1"/>
+<text x="70" y="264" font-size="18" font-weight="510" text-anchor="end" fill="#a1b2cf">200</text>
+<path d="M83 258L529 258" fill="none" stroke="#273449" stroke-width="1" opacity="1"/>
+<text x="70" y="204" font-size="18" font-weight="510" text-anchor="end" fill="#a1b2cf">300</text>
+<path d="M83 198L529 198" fill="none" stroke="#273449" stroke-width="1" opacity="1"/>
+<text x="138.75" y="408" font-size="20" font-weight="570" text-anchor="middle" fill="#d7e3f7">1</text>
+<rect x="107.25" y="348.82" width="19" height="29.18" fill="url(#meter)" rx="3" opacity="1"/>
+<rect x="129.25" y="368.81" width="19" height="9.19" fill="#7ab7f9" rx="3" opacity="1"/>
+<rect x="151.25" y="370.08" width="19" height="7.92" fill="#d1d9eb" rx="2.6408" opacity="1"/>
+<text x="250.25" y="408" font-size="20" font-weight="570" text-anchor="middle" fill="#d7e3f7">8</text>
+<rect x="218.75" y="240.27" width="19" height="137.73" fill="url(#meter)" rx="3" opacity="1"/>
+<rect x="240.75" y="332.3" width="19" height="45.7" fill="#7ab7f9" rx="3" opacity="1"/>
+<rect x="262.75" y="341.43" width="19" height="36.57" fill="#d1d9eb" rx="3" opacity="1"/>
+<text x="361.75" y="408" font-size="20" font-weight="570" text-anchor="middle" fill="#d7e3f7">16</text>
+<rect x="330.25" y="232.05" width="19" height="145.95" fill="url(#meter)" rx="3" opacity="1"/>
+<rect x="352.25" y="328.3" width="19" height="49.7" fill="#7ab7f9" rx="3" opacity="1"/>
+<rect x="374.25" y="337.4" width="19" height="40.6" fill="#d1d9eb" rx="3" opacity="1"/>
+<text x="473.25" y="408" font-size="20" font-weight="570" text-anchor="middle" fill="#d7e3f7">30</text>
+<rect x="441.75" y="228.33" width="19" height="149.67" fill="url(#meter)" rx="3" opacity="1"/>
+<rect x="463.75" y="328.81" width="19" height="49.19" fill="#7ab7f9" rx="3" opacity="1"/>
+<rect x="485.75" y="336.75" width="19" height="41.25" fill="#d1d9eb" rx="3" opacity="1"/>
+<text x="305" y="442" font-size="19" font-weight="490" text-anchor="middle" fill="#acbfda">Concurrent jobs</text>
+<rect x="569" y="186" width="14" height="14" fill="#bba5ff" rx="3" opacity="1"/>
+<text x="596" y="200" font-size="20" font-weight="580" text-anchor="start" fill="#dce4f6">JUtils batch + Git</text>
+<text x="596" y="232" font-size="30" font-weight="680" text-anchor="start" fill="#bba5ff" letter-spacing="-0.5">249.4</text>
+<rect x="569" y="276" width="14" height="14" fill="#7ab7f9" rx="3" opacity="1"/>
+<text x="596" y="290" font-size="20" font-weight="580" text-anchor="start" fill="#dce4f6">BSD + Xcode Git</text>
+<text x="596" y="322" font-size="30" font-weight="680" text-anchor="start" fill="#7ab7f9" letter-spacing="-0.5">82.0</text>
+<rect x="569" y="366" width="14" height="14" fill="#d1d9eb" rx="3" opacity="1"/>
+<text x="596" y="380" font-size="20" font-weight="580" text-anchor="start" fill="#dce4f6">BSD + Apple Git</text>
+<text x="596" y="412" font-size="30" font-weight="680" text-anchor="start" fill="#d1d9eb" letter-spacing="-0.5">68.8</text>
+</g>
+</svg>
