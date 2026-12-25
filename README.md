@@ -1,12 +1,12 @@
 # JUtils
 
-**13 macOS utilities in one Rust binary for coding agents.** Count matching lines in a single scan. Batch independent reads to pay the process startup cost once.
+**13 macOS utilities in one Rust binary for Intel and Apple Silicon.** Count matching lines in a single scan. Batch independent reads so a coding agent pays the startup cost once.
 
 [Quick start](#build-and-use) · [Command support](#compatibility) · [Agent setup](#git-and-agents) · [Benchmarks](#measurements) · [Reproduce the results](#how-to-reproduce)
 
-![On Apple M4, batched JUtils completed 3.03× as many sequences per second as BSD tools with Apple Git at one job, 1.82× at eight, 1.61× at sixteen and 1.66× at thirty.](bench/throughput.svg)
+![JUtils batch throughput versus BSD tools and Apple Git on an M4 at 1, 8, 16 and 30 concurrent jobs.](bench/throughput.svg)
 
-On an **M4 MacBook Air** at 30 concurrent jobs, JUtils completed **87.53 workflows per second** against **52.78** for the stock tools and **91.33** for the previous JUtils batch. Each workflow runs two Git commands and seven file operations. [Compare the workflows](#nine-command-sequence) or [see which commands improved](#additional-command-forms).
+On an **M4 MacBook Air**, a workflow with two Git reads and seven batched file operations ran **3.22×** as fast as stock macOS tools at one job. At 30 jobs the batch completed **83.08 workflows per second** against **50.18** for the stock tools and **84.76** for the previous JUtils build. [See the workflow](#nine-command-sequence) and [per-command results](#utility-throughput).
 
 ## Build and use
 
@@ -71,13 +71,14 @@ The Rust paths below expect a single regular file or directory, non-terminal std
 | `head [-n N] FILE`, `tail [-n N] FILE` | Positive decimal counts, default 10. Tail scans backward. Both count blocks for deep ranges. |
 | `cat [-n] FILE` | Byte copy or BSD line numbering, including blank lines |
 | `sed -n 30,100p FILE` | Inclusive positive ascending line range. Reads to EOF to catch errors. |
+| `sed 's/old/new/g' FILE` | Global literal substitution on bounded text. ASCII letters, digits, spaces, underscores and hyphens. Search length 1–128 bytes, replacement may be empty. |
 | `ls -1 DIR` | Visible names in byte order. `-1A` and `-A1` include dotfiles. No color environment overrides. |
 | `find DIR -maxdepth 1 -type f [-print]` | Direct regular children, including dotfiles, without following symlinks |
 | `wc -l FILE` | Also `-c`, `-lc`, `-cl` and `wc -l < FILE`. In the C or POSIX locale, `wc FILE` and `wc -w FILE` also count words. |
-| `sort [-r] FILE` | Bounded text, at most 1,000,000 LF bytes, bytewise order |
+| `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bounded text, at most 1,000,000 LF bytes, bytewise order |
 | `uniq [-c] FILE` | Adjacent equal lines in bounded text |
 | `tr : , < FILE` | Single literal byte to byte, or the exact ASCII pairs `a-z A-Z` and `A-Z a-z`, with regular stdin. |
-| `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 with default separators on bounded text |
+| `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 on bounded text. Default whitespace or a single explicit `-F` separator from colon, comma, semicolon, vertical bar, slash or equals. Both `-F:` and `-F :` work. |
 
 **Bounded text** means at most 32 MiB with no NUL bytes. These commands can buffer the whole input per process to decide whether to delegate before emitting output. Sort also allocates a line index. Directory listings accept up to 65,536 selected names. Non-UTF-8 arguments and special inputs generally use native tools.
 
@@ -130,6 +131,8 @@ Use `apple-git` only when `xcrun --find git` returns `/Applications/Xcode.app/Co
 
 Streaming uses 128 KiB blocks. [memchr](https://docs.rs/memchr/) selects supported SIMD implementations for byte and substring searches, including runtime AVX2 detection on Intel, baseline NEON on Apple Silicon and portable fallbacks. Search and cut retain a split record across reads, so memory can grow with the longest line.
 
+Literal substitution scans for non-overlapping matches across the file and copies the gaps directly to the output buffer. Delimited `awk` and `cut` share a byte scanner but handle missing fields differently. Unique sorting skips adjacent repeats before sorting and removes the remaining duplicates afterwards.
+
 For deep ranges, `head`, `tail` and `sed` count newlines in whole blocks and locate individual line breaks at the boundaries. When neighboring lines frequently match in a sample, `sort` sorts repeated runs together and emits every original copy.
 
 Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
@@ -140,13 +143,11 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 **Test machine** · Apple M4 MacBook Air (Mac16,13) · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · Xcode 26.4 · SDK 26.4
 
-The universal binary ran natively on ARM64 on December 24, 2026. The tests used generated fixtures. The previous build at `f0bd2ba` ran alongside this one. Its binary matches the [published checksums from 0eeb889](https://github.com/JudeMurphy/JUtils/blob/0eeb8896247f15f8a1c60dcf6484a18c8b0ed515/bench/m4-SHA256SUMS). These results describe specific workloads on one machine.
+The universal binary ran natively on ARM64 on December 24, 2026 against the [previous build](https://github.com/JudeMurphy/JUtils/commit/39e70c55af729204e0c0ff6ec7b627a68e00c7aa). The baseline matched that commit’s published SHA-256 hashes. All fixtures are generated. Results describe this one Mac and these exact command forms.
 
-**The suite fell short of 2× across the board.** None of the 13 original utility cases or six Git reads doubled in throughput over the previous build at any tested job count. The biggest one-job gain in that set was `sort` at **1.23×**. For the nine-command batch at 30 jobs, throughput fell 4.2% while p95 latency fell from 470 to 460 ms.
+**3× is a target for each workload.** At one job, `awk -F:` reached **5.51×** the fastest competing throughput and literal `sed` reached **3.41×**. Both cleared 3× through 30 jobs. Unique sorting reached **2.26×** against uutils and **3.53×** against the previous JUtils. On 28 MiB, range selection with `sed` reached 11.86× the faster of BSD and GNU sed. Fixed-string `grep` managed 0.45× GNU grep’s throughput. BSD also won the one-job `head`, `tail` and `cat` cases.
 
-Of 17 additional cases, **13 reached 2×** at one job and **12 reached 2×** at each higher job count. On 28 MiB, extracting the first field with `awk` reached **51.64×** and counting fixed-string matches with `grep -Fc` reached **16.98×**. Both now buffer the input and peaked near 30 MiB RSS each. Deep `head`, `tail` and `sed` reads gained **1.45–1.68×** on that source file and **4.76–7.62×** on the newline-only stress file.
-
-[Per-command changes](#changes-since-f0bd2ba) · [Additional command forms](#additional-command-forms) · [Full matrix](bench/m4.csv) · [Additional forms, one job](bench/m4-extra.csv) · [Parallel runs](bench/m4-parallel.csv) · [Large files](bench/m4-large.csv) · [Startup](bench/m4-startup.csv)
+[New command forms](bench/m4-records.csv) · [All changes](#changes-since-39e70c5) · [Full matrix](bench/m4.csv) · [Additional forms](bench/m4-extra.csv) · [Parallel runs](bench/m4-parallel.csv) · [Large files](bench/m4-large.csv) · [Startup](bench/m4-startup.csv)
 
 <!-- results -->
 
@@ -156,101 +157,123 @@ Rates are complete sequences per second. All JUtils variants use `apple-git`. Th
 
 | Jobs | BSD + Apple Git | BSD + Xcode Git | Previous batch | Separate | Batch | vs Apple | vs previous | p95 | CPU | RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 11.63 | 13.74 | 35.48 | 27.36 | 35.28 | 3.03× | 0.99× | 30.2 ms | 24.3 ms | 13.6 MiB |
-| 8 | 41.40 | 46.00 | 74.84 | 68.16 | 75.34 | 1.82× | 1.01× | 112.5 ms | 95.0 ms | 13.5 MiB |
-| 16 | 52.34 | 51.56 | 84.93 | 77.50 | 84.28 | 1.61× | 0.99× | 296.5 ms | 104.8 ms | 13.5 MiB |
-| 30 | 52.78 | 60.12 | 91.33 | 82.52 | 87.53 | 1.66× | 0.96× | 460.3 ms | 105.8 ms | 13.5 MiB |
+| 1 | 11.61 | 12.88 | 34.99 | 27.60 | 37.39 | 3.22× | 1.07× | 27.6 ms | 23.5 ms | 13.5 MiB |
+| 8 | 31.55 | 32.55 | 54.29 | 46.33 | 61.42 | 1.95× | 1.13× | 265.3 ms | 92.0 ms | 13.5 MiB |
+| 16 | 46.69 | 47.19 | 80.35 | 72.66 | 80.94 | 1.73× | 1.01× | 277.4 ms | 109.8 ms | 13.5 MiB |
+| 30 | 50.18 | 58.46 | 84.76 | 83.96 | 83.08 | 1.66× | 0.98× | 480.8 ms | 109.9 ms | 13.5 MiB |
 
-### Changes since f0bd2ba
+### Seven file operations without Git
+
+The same workflow with both Git reads removed. One batch contains grep, head, sed, cut, tail, find and a cat/grep/wc pipeline. Rates count complete workflows per second. The comparison uses the stock macOS utilities.
+
+| Jobs | BSD | Separate | Batch | Batch vs BSD | Batch vs previous |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 18.05 | 93.10 | 419.30 | 23.23× | 1.00× |
+| 8 | 89.12 | 446.11 | 1,807.75 | 20.28× | 1.00× |
+| 16 | 103.35 | 524.46 | 2,171.97 | 21.02× | 1.01× |
+| 30 | 105.84 | 511.69 | 2,169.90 | 20.50× | 1.05× |
+
+### Literal substitutions, delimited fields and unique sorting
+
+Rates are invocations per second at one job on the 1.75 MiB fixture. Ratios compare JUtils with the fastest available competitor at **each** job count. The previous JUtils release delegated all three forms to macOS.
+
+| Command | BSD | GNU | uutils | JUtils | vs previous | 1 job | 8 jobs | 16 jobs | 30 jobs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sed s/needle/ready/g code` | 72.2 | 183.8 | — | 626.2 | 9.62× | 3.41× | 3.16× | 3.23× | 3.09× |
+| `awk -F: '{print $2}' code` | 35.5 | 99.7 | — | 549.7 | 15.88× | 5.51× | 5.16× | 4.90× | 5.07× |
+| `sort -u code` | 119.0 | 141.2 | 156.1 | 352.7 | 3.53× | 2.26× | 2.38× | 2.26× | 2.24× |
+
+### Changes since 39e70c5
 
 Each ratio divides current throughput by previous JUtils throughput for **identical arguments and invocation modes**. A ratio below 1.00× is a regression in this run. Small differences can reflect noise. The Git rows use the Xcode and PATH wrappers respectively.
 
 | Workload | 1 job | 8 jobs | 16 jobs | 30 jobs |
 | --- | ---: | ---: | ---: | ---: |
-| startup | 1.05× | 0.95× | 1.01× | 1.00× |
-| grep | 1.00× | 1.04× | 0.99× | 0.90× |
-| cut | 0.99× | 0.97× | 1.01× | 0.94× |
-| head | 1.01× | 0.97× | 0.97× | 0.99× |
-| tail | 1.03× | 1.00× | 1.06× | 1.05× |
-| cat | 1.03× | 1.02× | 0.98× | 0.87× |
-| sed | 1.08× | 1.02× | 1.01× | 0.98× |
-| ls | 0.99× | 1.02× | 1.02× | 1.04× |
-| find | 1.02× | 1.03× | 1.01× | 0.99× |
-| wc | 1.11× | 0.97× | 1.01× | 1.06× |
-| sort | 1.23× | 1.14× | 1.21× | 1.24× |
-| uniq | 1.06× | 1.06× | 0.98× | 0.98× |
-| tr | 1.01× | 0.97× | 1.04× | 1.02× |
-| awk | 1.03× | 1.03× | 1.04× | 1.01× |
-| pipeline | 1.04× | 1.04× | 0.99× | 0.98× |
-| git-status | 0.97× | 0.98× | 1.00× | 1.00× |
-| git-status (PATH) | 1.07× | 0.98× | 1.05× | 1.00× |
-| git-diff | 1.00× | 1.05× | 0.98× | 1.00× |
-| git-diff (PATH) | 1.00× | 1.01× | 0.99× | 0.98× |
-| git-log | 1.01× | 0.98× | 1.07× | 1.01× |
-| git-log (PATH) | 1.00× | 0.96× | 1.09× | 1.00× |
-| git-show | 1.01× | 0.98× | 1.07× | 0.99× |
-| git-show (PATH) | 1.01× | 1.01× | 1.02× | 1.00× |
-| git-grep | 1.00× | 0.97× | 1.02× | 0.97× |
-| git-grep (PATH) | 1.00× | 1.04× | 1.04× | 1.03× |
-| git-cat-file | 1.00× | 0.96× | 1.01× | 1.01× |
-| git-cat-file (PATH) | 1.01× | 1.01× | 1.09× | 0.97× |
-| files | 1.01× | 1.00× | 1.01× | 1.01× |
-| files (batch) | 0.99× | 0.99× | 0.94× | 1.01× |
-| sequence | 1.05× | 1.02× | 1.02× | 0.96× |
-| sequence (batch) | 0.99× | 1.01× | 0.99× | 0.96× |
-| large-grep | 1.00× | — | — | — |
-| large-cut | 1.00× | — | — | — |
-| large-tr | 0.98× | — | — | — |
+| startup | 1.03× | 0.92× | 0.98× | 0.99× |
+| grep | 0.98× | 1.05× | 1.00× | 1.05× |
+| cut | 1.01× | 1.04× | 1.01× | 0.99× |
+| head | 0.99× | 1.06× | 1.03× | 1.00× |
+| tail | 1.00× | 0.97× | 0.98× | 1.01× |
+| cat | 1.01× | 1.01× | 0.99× | 1.02× |
+| sed | 1.00× | 0.93× | 0.99× | 0.97× |
+| ls | 0.99× | 0.99× | 1.07× | 0.97× |
+| find | 1.01× | 0.97× | 1.00× | 0.97× |
+| wc | 0.95× | 1.02× | 1.00× | 1.03× |
+| sort | 0.99× | 0.93× | 0.96× | 0.98× |
+| uniq | 1.00× | 0.97× | 1.02× | 1.01× |
+| tr | 1.02× | 0.95× | 0.33× | 1.07× |
+| awk | 0.95× | 1.01× | 1.02× | 0.98× |
+| pipeline | 1.01× | 0.99× | 0.97× | 1.00× |
+| git-status | 0.99× | 1.00× | 1.03× | 1.01× |
+| git-status (PATH) | 1.01× | 1.00× | 0.99× | 0.97× |
+| git-diff | 0.95× | 1.00× | 1.01× | 0.97× |
+| git-diff (PATH) | 1.01× | 1.04× | 0.99× | 0.96× |
+| git-log | 0.97× | 1.01× | 1.03× | 1.08× |
+| git-log (PATH) | 0.96× | 1.09× | 1.09× | 0.98× |
+| git-show | 1.02× | 1.05× | 0.97× | 1.01× |
+| git-show (PATH) | 0.96× | 0.98× | 1.03× | 1.01× |
+| git-grep | 1.02× | 0.97× | 1.00× | 1.02× |
+| git-grep (PATH) | 0.94× | 1.07× | 0.99× | 1.05× |
+| git-cat-file | 1.02× | 1.01× | 1.00× | 1.01× |
+| git-cat-file (PATH) | 1.04× | 1.00× | 1.04× | 1.02× |
+| files | 1.02× | 1.00× | 1.00× | 1.03× |
+| files (batch) | 1.00× | 1.00× | 1.01× | 1.05× |
+| sequence | 1.05× | 0.71× | 0.98× | 1.02× |
+| sequence (batch) | 1.07× | 1.13× | 1.01× | 0.98× |
+| large-grep | 1.03× | — | — | — |
+| large-cut | 0.99× | — | — | — |
+| large-tr | 1.01× | — | — | — |
 | large-sed | 1.00× | — | — | — |
+| substitute | 9.62× | 8.13× | 8.96× | 8.32× |
+| column | 15.88× | 13.59× | 14.38× | 14.87× |
+| unique | 3.53× | 3.61× | 3.68× | 3.58× |
 
-The largest drops for individual utilities in the original 30-job run were `cat` and `grep`. A [longer run](bench/m4-repeat.csv) timed 2,100 invocations per build for each. It measured 0.99× for `cat` and 0.96× for `grep` relative to the previous build.
+Two measurements fell well below the previous release. In longer repeats, [`tr` at 16 jobs](bench/m4-tr16-repeat.csv) reached 0.86× the previous throughput over 1,120 invocations per variant. The [unbatched sequence at 8 jobs](bench/m4-sequence8-repeat.csv) reached 0.99× over 280 sequences per variant. The table retains the original runs.
 
 ### Additional command forms
 
-The three rates and peak RSS use one job. The ratios compare current throughput with previous JUtils at each job count. Most of these forms previously delegated to BSD. The last three rows stress line counting with a newline-only file.
+The three rates and peak RSS use one job. The ratios compare current throughput with previous JUtils at each job count. The last three rows stress line counting with a newline-only file.
 
 | Command | BSD/s | Previous/s | JUtils/s | 1 job | 8 jobs | 16 jobs | 30 jobs | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `grep -Fc needle large` | 7.4 | 7.5 | 127.1 | 16.98× | 8.33× | 9.53× | 11.18× | 29.7 MiB |
-| `cut -d: -f2 code` | 43.4 | 40.2 | 552.9 | 13.74× | 12.41× | 14.66× | 13.86× | 1.8 MiB |
-| `head -n 450000 large` | 52.1 | 169.0 | 284.5 | 1.68× | 1.46× | 1.36× | 1.37× | 1.7 MiB |
-| `tail -n 450000 large` | 22.4 | 141.2 | 221.7 | 1.57× | 1.23× | 1.32× | 1.34× | 1.8 MiB |
-| `cat -n code` | 21.3 | 20.0 | 449.6 | 22.51× | 21.72× | 19.74× | 21.40× | 1.8 MiB |
-| `sed -n 450000,450001p large` | 17.1 | 96.8 | 140.0 | 1.45× | 1.26× | 1.53× | 1.38× | 1.7 MiB |
-| `ls -1A wide` | 109.9 | 90.0 | 216.7 | 2.41× | 1.59× | 1.31× | 1.37× | 2.1 MiB |
-| `find wide -maxdepth 1 -type f` | 157.8 | 78.5 | 244.7 | 3.12× | 1.84× | 1.53× | 1.44× | 2.1 MiB |
-| `wc -w code` | 176.6 | 108.7 | 416.4 | 3.83× | 2.68× | 2.72× | 2.56× | 1.7 MiB |
-| `wc code` | 237.1 | 187.0 | 369.5 | 1.98× | 2.65× | 2.55× | 2.47× | 1.7 MiB |
-| `sort large` | 4.9 | 4.7 | 20.7 | 4.42× | 5.27× | 4.95× | 4.94× | 35.7 MiB |
-| `uniq large` | 20.5 | 19.6 | 102.1 | 5.21× | 4.46× | 4.40× | 4.37× | 29.7 MiB |
-| `tr a-z A-Z < code` | 19.5 | 19.3 | 610.1 | 31.65× | 3.72× | 35.43× | 31.92× | 1.7 MiB |
-| `awk '{print $1}' large` | 2.1 | 2.0 | 105.5 | 51.64× | 37.95× | 37.33× | 38.71× | 29.7 MiB |
-| `head -n 9000000 lines` | 3.8 | 61.1 | 465.6 | 7.62× | 8.69× | 8.31× | 7.86× | 1.7 MiB |
-| `tail -n 9000000 lines` | 66.3 | 90.7 | 431.8 | 4.76× | 5.73× | 5.75× | 5.81× | 1.8 MiB |
-| `sed -n 9000000,9000100p lines` | 1.6 | 61.8 | 466.8 | 7.55× | 7.84× | 7.94× | 8.39× | 1.7 MiB |
-
-The eight-job uppercase `tr` result was unusually low. A [repeat with 560 invocations per variant](bench/m4-upper-repeat.csv) measured 34.94× the previous throughput. The table retains the first run.
+| `grep -Fc needle large` | 7.6 | 159.6 | 163.3 | 1.02× | 1.00× | 1.07× | 0.97× | 29.7 MiB |
+| `cut -d: -f2 code` | 42.7 | 564.3 | 566.9 | 1.00× | 0.98× | 0.93× | 1.00× | 1.8 MiB |
+| `head -n 450000 large` | 52.5 | 302.5 | 303.4 | 1.00× | 0.96× | 0.98× | 0.99× | 1.7 MiB |
+| `tail -n 450000 large` | 22.3 | 230.7 | 237.5 | 1.03× | 1.13× | 1.01× | 1.05× | 1.8 MiB |
+| `cat -n code` | 20.9 | 467.4 | 468.7 | 1.00× | 0.95× | 0.97× | 0.97× | 1.8 MiB |
+| `sed -n 450000,450001p large` | 24.5 | 310.7 | 310.6 | 1.00× | 1.00× | 1.04× | 1.02× | 1.7 MiB |
+| `ls -1A wide` | 118.0 | 234.5 | 240.0 | 1.02× | 1.04× | 1.02× | 1.03× | 2.1 MiB |
+| `find wide -maxdepth 1 -type f` | 165.9 | 244.5 | 257.2 | 1.05× | 1.01× | 0.97× | 1.01× | 2.1 MiB |
+| `wc -w code` | 303.9 | 555.0 | 556.0 | 1.00× | 1.00× | 1.01× | 1.00× | 1.6 MiB |
+| `wc code` | 305.1 | 548.6 | 549.5 | 1.00× | 0.95× | 1.01× | 1.03× | 1.6 MiB |
+| `sort large` | 5.7 | 23.9 | 23.8 | 0.99× | 0.99× | 0.94× | 0.97× | 35.7 MiB |
+| `uniq large` | 21.4 | 120.3 | 120.0 | 1.00× | 1.04× | 1.03× | 0.99× | 29.7 MiB |
+| `tr a-z A-Z < code` | 19.3 | 703.0 | 699.2 | 0.99× | 1.03× | 1.00× | 0.95× | 1.7 MiB |
+| `awk '{print $1}' large` | 2.0 | 111.0 | 111.5 | 1.00× | 1.01× | 0.97× | 0.96× | 29.7 MiB |
+| `head -n 9000000 lines` | 3.7 | 516.5 | 514.8 | 1.00× | 0.98× | 0.92× | 0.98× | 1.7 MiB |
+| `tail -n 9000000 lines` | 68.0 | 474.4 | 472.7 | 1.00× | 1.06× | 0.99× | 1.03× | 1.8 MiB |
+| `sed -n 9000000,9000100p lines` | 1.6 | 520.6 | 508.8 | 0.98× | 0.97× | 0.92× | 1.03× | 1.7 MiB |
 
 ### Utility throughput
 
-The first five result columns are invocations per second at one job. Ratios compare JUtils to BSD at each concurrency. The search column uses ripgrep for grep and fd for find. A dash means no comparable measurement.
+The first five result columns are invocations per second at one job. The first ratio compares JUtils with the fastest listed rival at one job. The last four compare JUtils with BSD at each concurrency. The search column uses ripgrep for grep and fd for find. A dash means no comparable measurement.
 
-| Tool | BSD | JUtils | GNU | uutils | Search | 1 job | 8 jobs | 16 jobs | 30 jobs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| grep | 112.3 | 701.4 | 683.7 | — | 340.2 | 6.25× | 6.76× | 6.71× | 5.64× |
-| cut | 42.8 | 573.3 | 392.6 | 228.5 | — | 13.40× | 12.63× | 13.40× | 11.65× |
-| head | 1,030.4 | 715.7 | 776.2 | 261.5 | — | 0.69× | 0.72× | 0.83× | 0.76× |
-| tail | 1,016.8 | 708.9 | 773.8 | 262.3 | — | 0.70× | 0.70× | 0.77× | 0.79× |
-| cat | 916.3 | 667.7 | 713.7 | 248.4 | — | 0.73× | 0.77× | 0.73× | 0.70× |
-| sed | 260.7 | 604.7 | 281.3 | — | — | 2.32× | 2.34× | 2.54× | 2.41× |
-| ls | 692.3 | 596.3 | 599.5 | 223.8 | — | 0.86× | 1.00× | 1.03× | 1.02× |
-| find | 684.2 | 594.2 | 574.7 | — | 223.0 | 0.87× | 1.08× | 1.05× | 1.01× |
-| wc | 109.5 | 465.3 | — | — | — | 4.25× | 3.78× | 3.90× | 3.76× |
-| sort | 117.3 | 325.7 | 135.3 | 151.6 | — | 2.78× | 2.87× | 3.09× | 2.99× |
-| uniq | 243.5 | 529.2 | 235.1 | 209.2 | — | 2.17× | 2.22× | 2.15× | 2.12× |
-| tr | 19.8 | 619.3 | 391.5 | 223.4 | — | 31.20× | 29.27× | 31.32× | 30.85× |
-| awk | 30.8 | 532.8 | 104.6 | — | — | 17.31× | 14.10× | 15.90× | 15.43× |
-| pipeline | 90.7 | 627.3 | — | — | — | 6.92× | 6.52× | 7.51× | 7.74× |
+| Tool | BSD | JUtils | GNU | uutils | Search | vs best | 1 job | 8 jobs | 16 jobs | 30 jobs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| grep | 109.5 | 680.0 | 677.2 | — | 350.1 | 1.00× | 6.21× | 6.74× | 6.71× | 6.72× |
+| cut | 42.2 | 589.6 | 386.9 | 232.3 | — | 1.52× | 13.98× | 13.27× | 13.42× | 13.21× |
+| head | 1,061.7 | 735.8 | 807.1 | 278.2 | — | 0.69× | 0.69× | 0.76× | 0.75× | 0.73× |
+| tail | 1,031.8 | 731.2 | 792.4 | 280.1 | — | 0.71× | 0.71× | 0.72× | 0.73× | 0.82× |
+| cat | 923.6 | 652.5 | 712.1 | 219.9 | — | 0.71× | 0.71× | 0.76× | 0.75× | 0.76× |
+| sed | 294.6 | 713.2 | 311.8 | — | — | 2.29× | 2.42× | 2.28× | 2.43× | 2.57× |
+| ls | 725.2 | 647.8 | 644.6 | 250.4 | — | 0.89× | 0.89× | 1.06× | 1.06× | 0.98× |
+| find | 767.2 | 665.4 | 651.4 | — | 261.9 | 0.87× | 0.87× | 1.09× | 1.08× | 0.99× |
+| wc | 106.4 | 471.0 | — | — | — | 4.43× | 4.43× | 3.85× | 3.69× | 3.74× |
+| sort | 118.7 | 333.5 | 137.2 | 163.6 | — | 2.04× | 2.81× | 2.92× | 2.98× | 2.97× |
+| uniq | 250.3 | 571.7 | 255.4 | 226.5 | — | 2.24× | 2.28× | 2.26× | 2.40× | 2.23× |
+| tr | 19.0 | 681.0 | 406.0 | 240.3 | — | 1.68× | 35.84× | 33.08× | 11.07× | 34.93× |
+| awk | 32.1 | 537.4 | 109.8 | — | — | 4.89× | 16.74× | 15.51× | 16.33× | 16.11× |
+| pipeline | 99.2 | 688.4 | — | — | — | 6.94× | 6.94× | 7.67× | 7.26× | 7.80× |
 
 ### Git throughput
 
@@ -258,23 +281,23 @@ All five rates are invocations per second at one job. Apple is the system launch
 
 | Read | Apple | Xcode | apple-git | Homebrew | git | vs Apple | vs Xcode | vs Homebrew |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| status | 59.3 | 90.1 | 81.3 | 94.8 | 88.0 | 1.37× | 0.90× | 0.93× |
-| diff | 57.5 | 91.0 | 78.5 | 96.0 | 83.7 | 1.36× | 0.86× | 0.87× |
-| log | 101.0 | 240.2 | 176.1 | 210.0 | 153.5 | 1.74× | 0.73× | 0.73× |
-| show | 87.3 | 194.1 | 147.4 | 171.6 | 132.6 | 1.69× | 0.76× | 0.77× |
-| grep | 83.3 | 174.6 | 137.9 | 173.9 | 134.7 | 1.66× | 0.79× | 0.77× |
-| cat-file | 92.8 | 203.7 | 158.2 | 184.1 | 137.4 | 1.70× | 0.78× | 0.75× |
+| status | 67.7 | 105.9 | 94.5 | 117.6 | 98.2 | 1.40× | 0.89× | 0.83× |
+| diff | 53.9 | 86.7 | 74.2 | 99.6 | 86.1 | 1.38× | 0.86× | 0.87× |
+| log | 95.0 | 254.2 | 173.6 | 211.0 | 153.3 | 1.83× | 0.68× | 0.73× |
+| show | 88.4 | 192.3 | 150.0 | 178.1 | 131.6 | 1.70× | 0.78× | 0.74× |
+| grep | 84.2 | 178.4 | 138.0 | 186.6 | 137.1 | 1.64× | 0.77× | 0.73× |
+| cat-file | 90.3 | 209.3 | 155.0 | 197.1 | 141.4 | 1.72× | 0.74× | 0.72× |
 
 ### Large file
 
 The same operations on 28 MiB with one job, in invocations per second.
 
-| Tool | BSD | JUtils | GNU | uutils | ripgrep | vs BSD |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| grep | 7.7 | 262.7 | 643.9 | — | 174.7 | 34.31× |
-| cut | 2.8 | 127.0 | 45.1 | 70.5 | — | 45.27× |
-| tr | 1.3 | 276.5 | 50.2 | 144.7 | — | 218.43× |
-| sed | 24.3 | 349.5 | 30.4 | — | — | 14.38× |
+| Tool | BSD | JUtils | GNU | uutils | ripgrep | vs BSD | vs best |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| grep | 7.2 | 280.7 | 630.4 | — | 183.5 | 38.95× | 0.45× |
+| cut | 2.7 | 127.7 | 45.2 | 70.2 | — | 46.48× | 1.82× |
+| tr | 1.2 | 296.1 | 51.5 | 160.0 | — | 236.92× | 1.85× |
+| sed | 24.8 | 363.7 | 30.7 | — | — | 14.67× | 11.86× |
 
 ### Startup
 
@@ -282,10 +305,10 @@ Median wall time in milliseconds for an empty-file copy. Fresh uses a newly writ
 
 | Jobs | JUtils fresh | JUtils repeat | BSD installed warm | JUtils installed warm |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 152.640 | 4.889 | 0.913 | 1.246 |
-| 8 | 154.961 | 6.210 | 1.464 | 2.016 |
-| 16 | 157.593 | 7.081 | 2.735 | 4.018 |
-| 30 | 158.770 | 7.156 | 4.498 | 6.810 |
+| 1 | 144.033 | 4.290 | 1.069 | 1.478 |
+| 8 | 142.875 | 4.258 | 1.374 | 1.804 |
+| 16 | 153.467 | 4.961 | 2.528 | 3.298 |
+| 30 | 153.163 | 6.777 | 4.142 | 5.515 |
 
 <!-- end results -->
 
@@ -297,15 +320,16 @@ Use Python 3.10 or newer and build the universal binary with the [release instru
 cargo build --locked --release --example measure
 export JUTILS="$PWD/dist/jutils"
 baseline=$(mktemp -d "$PWD/target/previous.XXXXXX")
-git archive 0eeb889 | tar -xf - -C "$baseline"
+git archive 39e70c5 | tar -xf - -C "$baseline"
 (cd "$baseline" && ./scripts/release.sh && cd dist && shasum -a 256 -c ../bench/m4-SHA256SUMS)
 python3 bench/run.py --baseline "$baseline/dist/jutils" --out target/bench.csv
 python3 bench/run.py --baseline "$baseline/dist/jutils" --large --jobs 1 --out target/large.csv
 python3 bench/startup.py > target/startup.csv
 python3 bench/run.py --baseline "$baseline/dist/jutils" --extra --jobs 1 --out target/extra.csv
 python3 bench/run.py --baseline "$baseline/dist/jutils" --extra --jobs 8 16 30 --out target/parallel.csv
-python3 bench/run.py --baseline "$baseline/dist/jutils" --only grep cat --jobs 30 --batches 7 --rounds 10 --out target/repeat.csv
-python3 bench/run.py --baseline "$baseline/dist/jutils" --extra --only tr-upper --jobs 8 --batches 7 --rounds 10 --out target/upper-repeat.csv
+python3 bench/run.py --baseline "$baseline/dist/jutils" --records --out target/records.csv
+python3 bench/run.py --baseline "$baseline/dist/jutils" --only tr --jobs 16 --batches 7 --rounds 10 --out target/tr16-repeat.csv
+python3 bench/run.py --baseline "$baseline/dist/jutils" --only sequence --jobs 8 --batches 7 --rounds 5 --out target/sequence8-repeat.csv
 ```
 
 Omit `--baseline` to measure only current tools. Run the two extra suites separately to reproduce the recorded shuffle order. The [driver](bench/run.py) discovers optional competitors on PATH using Homebrew names such as `gcut`, `uu-cut`, `rg` and `fd`, or locally extracted bottles under `target/competitors/FORMULA/VERSION/bin`. Match versions for comparable runs. The measured versions were macOS BSD tools (grep 2.6.0-FreeBSD, awk 20200816), Apple Git 2.50.1 (Apple Git-155), Homebrew Git 2.56.1, GNU Coreutils 9.13, grep 3.12, sed 4.10, findutils 4.11.0, gawk 5.4.2, uutils 0.13.0, ripgrep 16.0.0 and fd 10.5.2.
@@ -316,7 +340,7 @@ Omit `--baseline` to measure only current tools. Run the two extra suites separa
 4. Throughput divides total completions by combined elapsed batch time. Speedup divides JUtils throughput by the reference rate. p95 uses nearest rank. Darwin `wait4` supplies user plus system CPU and the maximum RSS of any one child, excluding harness and aggregate concurrent memory. The first observation is repeated across job rows for context. Small differences may be noise.
 5. The [startup experiment](bench/startup.py) runs 20 pairs per concurrency using fresh executable copies written with `F_NOCACHE`, then the same paths warm. This is a cold-executable proxy for JUtils and may include macOS security checks. macOS terminated a fresh copy of the system cat executable, so only installed BSD timings are shown. System, dyld and storage caches remain uncontrolled. No reboot or system-wide cache purge was performed.
 
-After repeating the full M4 protocol, update the seven linked CSVs and run `python3 bench/report.py` to regenerate the chart and tables. Review the highlights against the new results. The [older translation repeat](bench/m4-tr-repeat.csv) compares 0eeb889 with 59859f6 and is excluded from this report. Keep other machines' measurements separate.
+After repeating the full protocol, refresh the six suite CSVs and both longer retests and run `python3 bench/report.py` to regenerate the chart and tables. Check the highlights against the new data. [Earlier measurements and longer retests](https://github.com/JudeMurphy/JUtils/blob/39e70c55af729204e0c0ff6ec7b627a68e00c7aa/README.md#measurements) belong to the previous build.
 
 ## Verification
 

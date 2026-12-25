@@ -52,6 +52,12 @@ READS = dict(
 )
 
 # Keep newly accelerated forms separate from the established workloads.
+RECORDS = {
+    "substitute": ["sed", "s/needle/ready/g", "code"],
+    "column": ["awk", "-F:", "{print $2}", "code"],
+    "unique": ["sort", "-u", "code"],
+}
+
 EXTRA = {
     "grep-count": ["grep", "-Fc", "needle", "large"],
     "cut-attached": ["cut", "-d:", "-f2", "code"],
@@ -233,6 +239,14 @@ def run(args, writer):
             }
             for cmd in ("grep", "cut", "tr", "sed")
         }
+    elif args.records:
+        matrix = {
+            name: {
+                label: plan[: 2 if label == "JUtils" else 1] + argv
+                for label, plan in matrix[tool].items()
+            }
+            for name, (tool, *argv) in RECORDS.items()
+        }
     elif args.extra:
         Path("wide").mkdir()
         for i in range(8192):
@@ -348,6 +362,7 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=2)
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--records", action="store_true")
     suite.add_argument("--large", action="store_true")
     suite.add_argument(
         "--extra",

@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 from shlex import join
 
-from run import EXTRA
+from run import EXTRA, RECORDS
 
 HERE = Path(__file__).resolve().parent
 
@@ -14,7 +14,7 @@ def load(filename):
         return list(csv.DictReader(f))
 
 
-rows = load("m4.csv") + load("m4-large.csv")
+rows = load("m4.csv") + load("m4-large.csv") + load("m4-records.csv")
 data = {
     (r["case"], r["variant"], int(r["jobs"])): r
     for r in rows + load("m4-extra.csv") + load("m4-parallel.csv")
@@ -27,6 +27,12 @@ def rate(name, label, jobs=1):
 
 def factor(name, base, jobs=1, key="JUtils"):
     return f"{rate(name, key, jobs) / rate(name, base, jobs):.2f}×"
+
+
+def best_factor(name, jobs=1):
+    candidates = ("BSD", "GNU", "uutils", "rg", "fd")
+    measured = [label for label in candidates if (name, label, jobs) in data]
+    return factor(name, max(measured, key=lambda label: rate(name, label, jobs)), jobs)
 
 
 def value(name, label):
@@ -138,13 +144,56 @@ table(
 
 lines.extend(
     [
-        "### Changes since f0bd2ba",
+        "### Seven file operations without Git",
+        "",
+        "The same workflow with both Git reads removed. One batch contains grep, head, sed, cut, tail, find and a cat/grep/wc pipeline. Rates count complete workflows per second. The comparison uses the stock macOS utilities.",
+        "",
+    ]
+)
+table(
+    ["Jobs", "BSD", "Separate", "Batch", "Batch vs BSD", "Batch vs previous"],
+    [
+        [
+            str(n),
+            *(f"{rate('files', v, n):,.2f}" for v in ("BSD", "JUtils", "batch")),
+            factor("files", "BSD", n, "batch"),
+            factor("files", "previous-batch", n, "batch"),
+        ]
+        for n in (1, 8, 16, 30)
+    ],
+)
+
+lines.extend(
+    [
+        "### Literal substitutions, delimited fields and unique sorting",
+        "",
+        "Rates are invocations per second at one job on the 1.75 MiB fixture. Ratios compare JUtils with the fastest available competitor at **each** job count. The previous JUtils release delegated all three forms to macOS.",
+        "",
+    ]
+)
+records = []
+for name, argv in RECORDS.items():
+    records.append(
+        [
+            "`" + join(argv) + "`",
+            *(value(name, v) for v in ("BSD", "GNU", "uutils", "JUtils")),
+            factor(name, "previous"),
+            *(best_factor(name, jobs) for jobs in (1, 8, 16, 30)),
+        ]
+    )
+table(
+    ["Command", "BSD", "GNU", "uutils", "JUtils", "vs previous", "1 job", "8 jobs", "16 jobs", "30 jobs"],
+    records,
+)
+
+lines.extend(
+    [
+        "### Changes since 39e70c5",
         "",
         "Each ratio divides current throughput by previous JUtils throughput for **identical arguments and invocation modes**. A ratio below 1.00× is a regression in this run. Small differences can reflect noise. The Git rows use the Xcode and PATH wrappers respectively.",
         "",
     ]
 )
-repeat = {(r["case"], r["variant"]): r["per_sec"] for r in load("m4-repeat.csv")}
 comparisons = []
 for name in dict.fromkeys(r["case"] for r in rows):
     comparisons.append((name, name, "JUtils", "previous"))
@@ -166,19 +215,20 @@ table(
     ],
 )
 
+# Keep the initial two outliers in the table and report the longer checks separately.
+tr = {r["variant"]: float(r["per_sec"]) for r in load("m4-tr16-repeat.csv")}
+seq = {r["variant"]: float(r["per_sec"]) for r in load("m4-sequence8-repeat.csv")}
 lines.extend(
     [
-        "The largest drops for individual utilities in the original 30-job run were `cat` and `grep`. A [longer run](bench/m4-repeat.csv) timed 2,100 invocations per build for each. "
-        + "It measured "
-        + " and ".join(
-            f"{float(repeat[name, 'JUtils']) / float(repeat[name, 'previous']):.2f}× for `{name}`"
-            for name in ("cat", "grep")
-        )
-        + " relative to the previous build.",
+        "Two measurements fell well below the previous release. In longer repeats, "
+        f"[`tr` at 16 jobs](bench/m4-tr16-repeat.csv) reached {tr['JUtils']/tr['previous']:.2f}× "
+        "the previous throughput over 1,120 invocations per variant. The "
+        f"[unbatched sequence at 8 jobs](bench/m4-sequence8-repeat.csv) reached {seq['JUtils']/seq['previous']:.2f}× "
+        "over 280 sequences per variant. The table retains the original runs.",
         "",
         "### Additional command forms",
         "",
-        "The three rates and peak RSS use one job. The ratios compare current throughput with previous JUtils at each job count. Most of these forms previously delegated to BSD. The last three rows stress line counting with a newline-only file.",
+        "The three rates and peak RSS use one job. The ratios compare current throughput with previous JUtils at each job count. The last three rows stress line counting with a newline-only file.",
         "",
     ]
 )
@@ -205,20 +255,21 @@ table(
     ],
 )
 
-upper = {r["variant"]: float(r["per_sec"]) for r in load("m4-upper-repeat.csv")}
 lines.extend(
     [
-        f"The eight-job uppercase `tr` result was unusually low. A [repeat with 560 invocations per variant](bench/m4-upper-repeat.csv) measured {upper['JUtils'] / upper['previous']:.2f}× the previous throughput. The table retains the first run.",
-        "",
         "### Utility throughput",
         "",
-        "The first five result columns are invocations per second at one job. Ratios compare JUtils to BSD at each concurrency. The search column uses ripgrep for grep and fd for find. A dash means no comparable measurement.",
+        "The first five result columns are invocations per second at one job. The first ratio compares JUtils with the fastest listed rival at one job. The last four compare JUtils with BSD at each concurrency. The search column uses ripgrep for grep and fd for find. A dash means no comparable measurement.",
         "",
     ]
 )
 utility = []
 for name in dict.fromkeys(r["case"] for r in rows):
-    if name.startswith(("git-", "large-")) or name in ("sequence", "files", "startup"):
+    if (
+        name.startswith(("git-", "large-"))
+        or name in ("sequence", "files", "startup")
+        or name in RECORDS
+    ):
         continue
     utility.append(
         [
@@ -233,6 +284,7 @@ for name in dict.fromkeys(r["case"] for r in rows):
                     "fd" if name == "find" else "rg",
                 )
             ),
+            best_factor(name),
             *(factor(name, "BSD", j) for j in (1, 8, 16, 30)),
         ]
     )
@@ -244,6 +296,7 @@ table(
         "GNU",
         "uutils",
         "Search",
+        "vs best",
         "1 job",
         "8 jobs",
         "16 jobs",
@@ -296,12 +349,13 @@ lines.extend(
     ]
 )
 table(
-    ["Tool", "BSD", "JUtils", "GNU", "uutils", "ripgrep", "vs BSD"],
+    ["Tool", "BSD", "JUtils", "GNU", "uutils", "ripgrep", "vs BSD", "vs best"],
     [
         [
             name[6:],
             *(value(name, v) for v in ("BSD", "JUtils", "GNU", "uutils", "rg")),
             factor(name, "BSD"),
+            best_factor(name),
         ]
         for name in ("large-grep", "large-cut", "large-tr", "large-sed")
     ],

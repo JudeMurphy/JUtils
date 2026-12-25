@@ -48,19 +48,54 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             let sep = sep.as_bytes()[0];
             Some(cut(regular(path)?, sep, field, out))
         }
-        ("awk", [program, path]) if !path.contains('=') && !path.starts_with("/dev/") => {
+        ("sed", [script, path]) => {
+            let (from, to) = script
+                .strip_prefix("s/")?
+                .strip_suffix("/g")?
+                .split_once('/')?;
+            let literal = |s: &str| {
+                s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
+            };
+            if from.is_empty() || from.len() > 128 || !literal(from) || !literal(to) {
+                return None;
+            }
+            let data = text(regular(path)?)?;
+            Some(substitute(&data, from, to, out))
+        }
+        ("awk", [options @ .., program, path]) if !path.contains('=') => {
+            let sep = match options {
+                [] => None,
+                ["-F", sep] => Some(*sep),
+                [opt] => Some(opt.strip_prefix("-F")?),
+                _ => return None,
+            };
+            if sep.is_some_and(|s| s.len() != 1 || !b":,;|/=".contains(&s.as_bytes()[0])) {
+                return None;
+            }
             let field = number(program.strip_prefix("{print $")?.strip_suffix('}')?)?;
             if field > 99 || program.starts_with("{print $0") {
                 return None;
             }
             let data = text(regular(path)?)?;
-            Some(awk(&data, field, out))
+            Some(awk(&data, sep.map(|s| s.as_bytes()[0]), field, out))
         }
-        ("sort", [path]) | ("sort", ["-r", path]) => {
+        ("sort", [path]) | ("sort", ["-r" | "-u", path]) => {
             let data = text(regular(path)?)?;
             let count = memchr_iter(b'\n', &data).count();
             if count > 1_000_000 {
                 return None;
+            }
+            if args.len() == 2 && args[0] == "-u" {
+                let mut lines = Vec::with_capacity(count + 1);
+                for row in split(&data).map(body) {
+                    if lines.last() != Some(&row) {
+                        lines.push(row);
+                    }
+                }
+                lines.sort_unstable();
+                lines.dedup();
+                return Some(write_lines(lines.into_iter(), out));
             }
             // Sample first so high-cardinality inputs can keep the smaller line index.
             let sample: Vec<_> = split(&data).map(body).take(129).collect();
@@ -167,6 +202,18 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
     Ok(())
 }
 
+fn column(line: &[u8], sep: u8, field: usize) -> Option<&[u8]> {
+    let mut delimiters = memchr_iter(sep, line).peekable();
+    delimiters.peek()?;
+    let start = if field == 1 {
+        0
+    } else {
+        delimiters.nth(field - 2).map_or(line.len(), |i| i + 1)
+    };
+    let end = delimiters.next().unwrap_or(line.len());
+    Some(&line[start..end])
+}
+
 fn cut(input: File, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u8> {
     chunks(input, |buf| {
         if memchr(sep, buf).is_none() {
@@ -174,18 +221,11 @@ fn cut(input: File, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u
         }
         for row in split(buf) {
             let line = body(row);
-            let mut delimiters = memchr_iter(sep, line).peekable();
-            if delimiters.peek().is_none() {
+            let Some(value) = column(line, sep, field) else {
                 out.write_all(row)?;
                 continue;
-            }
-            let start = if field == 1 {
-                0
-            } else {
-                delimiters.nth(field - 2).map_or(line.len(), |i| i + 1)
             };
-            let end = delimiters.next().unwrap_or(line.len());
-            out.write_all(&line[start..end])?;
+            out.write_all(value)?;
             out.write_all(b"\n")?;
         }
         Ok(())
@@ -309,9 +349,26 @@ fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) 
     Ok(u8::from(matches == 0 && !matches!(mode, Mode::Wc)))
 }
 
-fn awk(data: &[u8], field: usize, out: &mut impl Write) -> io::Result<u8> {
+fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Result<u8> {
+    let mut start = 0;
+    for hit in Finder::new(from).find_iter(data) {
+        out.write_all(&data[start..hit])?;
+        out.write_all(to.as_bytes())?;
+        start = hit + from.len();
+    }
+    out.write_all(&data[start..])?;
+    Ok(0)
+}
+
+fn awk(data: &[u8], sep: Option<u8>, field: usize, out: &mut impl Write) -> io::Result<u8> {
     for row in split(data) {
         let mut line = body(row);
+        if let Some(sep) = sep {
+            let missing = if field == 1 { line } else { &[] };
+            out.write_all(column(line, sep, field).unwrap_or(missing))?;
+            out.write_all(b"\n")?;
+            continue;
+        }
         for i in 1..=field {
             while matches!(line.first(), Some(b' ' | b'\t')) {
                 line = &line[1..];

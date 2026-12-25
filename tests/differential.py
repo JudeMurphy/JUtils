@@ -36,6 +36,11 @@ COMMANDS = [
     ["cat"],
     ["cat", "-n"],
     ["sed", "-n", "2,5p"],
+    ["sed", "s/a/ab/g"],
+    ["sed", "s/aa//g"],
+    ["sort", "-u"],
+    ["awk", "-F:", "{print $1}"],
+    ["awk", "-F", ":", "{print $2}"],
     ["wc"],
     ["wc", "-w"],
     ["wc", "-l"],
@@ -169,7 +174,10 @@ class Check(unittest.TestCase):
             ["cut", "-f", "0"],
             ["sed", "s/a/ä/"],
             ["awk", "{print NF}"],
-            ["sort", "-u"],
+            ["sort", "-n"],
+            ["awk", "-F", "[: ]", "{print $2}"],
+            ["sed", "s/./z/g"],
+            ["sed", "s/a/&&/g"],
             ["wc", "-m"],
             ["grep", "-i", "A"],
             ["cat", "-b"],
@@ -211,6 +219,9 @@ class Check(unittest.TestCase):
             [":::"],
             ["git", "add", "in"],
             ["sed", "-i", "", "s/a/z/", "in"],
+            ["sed", "s/./z/g", "in"],
+            ["sed", "s/a/&&/g", "in"],
+            ["awk", "-F", "[: ]", "{print $2}", "in"],
             ["cat", "absent"],
             ["batch", "cat", "in"],
         ):
@@ -224,6 +235,9 @@ class Check(unittest.TestCase):
     def test_fast_forms_in_batch(self):
         self.file.write_bytes(b"x\tone:a\nz\ttwo:b\n")
         stages = [
+            ["sed", "s/one/three/g", "in"],
+            ["sort", "-u", "in"],
+            ["awk", "-F:", "{print $2}", "in"],
             ["cat", "-n", "in"],
             ["wc", "in"],
             ["wc", "-w", "in"],
@@ -245,6 +259,17 @@ class Check(unittest.TestCase):
             expected += text
         with self.file.open("rb") as f:
             self.assertEqual(invoke(args, self.cwd, f), (0, expected, b""))
+
+    def test_literal_records(self):
+        self.check_bytes(b"no field\nx:002:y\na::b\n:\naaaa:3.0\nlast:hi")
+        self.file.write_bytes(b"x" * 131071 + b"aaaaa\nx:y\nx:y\nab:ab")
+        for cmd in [["sed", "s/aa/y/g"], ["awk", "-F:", "{print $2}"], ["sort", "-u"]]:
+            self.compare(cmd + ["in"])
+
+        for sep in ":,;|/=":
+            self.file.write_bytes(f"no field\nx{sep}002{sep}y\na{sep}{sep}b\n{sep}end".encode())
+            self.compare(["awk", "-F" + sep, "{print $1}", "in"])
+            self.compare(["awk", "-F", sep, "{print $2}", "in"])
 
     def test_translation_boundaries(self):
         for n in (63, 64, 65, 131071, 131072, 131073):
@@ -328,6 +353,8 @@ class Check(unittest.TestCase):
         self.file.write_bytes(b"ab\n" * 100000)
         for cmd in (
             ["cat", "in"],
+            ["sed", "s/a/A/g", "in"],
+            ["awk", "-F:", "{print $1}", "in"],
             ["grep", "-aF", "a", "in"],
             ["pipe", "cat", "in", "::", "grep", "-aF", "a"],
             ["batch", "cat", "in", ":::", "cat", "in"],

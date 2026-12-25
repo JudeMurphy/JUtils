@@ -18,6 +18,10 @@ Capture stdout. The Rust paths expect regular files, non-terminal output and `CO
 LC_ALL=C jutils grep -aFn 'fn ' src/main.rs
 LC_ALL=C jutils sed -n 10,30p src/main.rs
 
+# Extract one colon-delimited field or list distinct lines in byte order.
+LC_ALL=C jutils awk -F: '{print $2}' report.txt
+LC_ALL=C jutils sort -u paths.txt
+
 # Count matching lines in one scan.
 LC_ALL=C jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 
