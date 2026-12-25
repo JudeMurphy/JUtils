@@ -117,10 +117,12 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         + readme[start..]
             .find("<!-- end headline -->")
             .ok_or_else(|| io::Error::other("missing end headline"))?;
+    let single = get("sequence", "batch", 1)?.rate;
+    let parallel = get("sequence", "batch", 30)?.rate;
     let headline = format!(
-        "\n\nOn an M4 MacBook Air, JUtils completed **{:.1} nine-command workflows per second** at one job and **{:.1}** at 30 concurrent jobs. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).\n\n",
-        get("sequence", "batch", 1)?.rate,
-        get("sequence", "batch", 30)?.rate
+        "\n\nOn an M4 MacBook Air, JUtils ran **{single:.1} nine-command workflows per second** at one job and **{parallel:.1}** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **{:.2}× at one job** and **{:.2}× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).\n\n",
+        single / get("sequence", "BSD", 1)?.rate,
+        parallel / get("sequence", "BSD", 30)?.rate
     );
     readme.replace_range(start..end, &headline);
 
@@ -153,7 +155,14 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             rate("tail-batch", "JUtils")?
         )
         .unwrap();
-        bars.push((n, get("awk-code", "JUtils", n)?.rate, best("awk-code", n)?));
+        bars.push((
+            n,
+            [
+                get("awk-code", "JUtils", n)?.rate,
+                get("awk-code", "GNU", n)?.rate,
+                get("awk-code", "BSD", n)?.rate,
+            ],
+        ));
     }
     table(&mut readme, "Agent workflows", &workflows)?;
     table(&mut readme, "Startup and short reads", &startup)?;
@@ -215,41 +224,90 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         }
         table(&mut readme, title, &rows)?;
     }
-    Ok((readme, chart(&bars)))
+    let mut description =
+        String::from("JUtils record counting throughput compared with GNU awk and macOS awk.");
+    for (n, [ours, gnu, bsd]) in &bars {
+        let jobs = if *n == 1 { "job" } else { "jobs" };
+        write!(
+            description,
+            " At {n} {jobs}, {:.2}× GNU awk and {:.2}× macOS awk.",
+            ours / gnu,
+            ours / bsd
+        )
+        .unwrap();
+    }
+    let image = readme
+        .lines()
+        .find(|line| line.starts_with("![") && line.ends_with("](bench/counts.svg)"))
+        .ok_or_else(|| io::Error::other("missing README counts chart"))?;
+    readme = readme.replacen(image, &format!("![{description}](bench/counts.svg)"), 1);
+    Ok((readme, chart(&bars, &description)))
 }
 
-fn chart(bars: &[(usize, f64, f64)]) -> String {
-    let peak = bars.iter().map(|&(_, a, b)| a.max(b)).fold(0., f64::max);
-    let limit = 500 * ((peak / 500.) as usize + 1);
-    let mut svg = String::from(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
-<title id="title">awk · Count source records</title>
-<desc id="desc">Files per second on Apple M4. Paired bars compare JUtils with the fastest rival at 1, 8, 16 and 30 concurrent jobs.</desc>
-<rect width="1000" height="474" rx="18" fill="#090e1b"/>
-<g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
-<text x="34" y="48" font-size="28" font-weight="700">awk · Count source records</text>
-<text x="34" y="79" font-size="18" fill="#becadc">Files per second · Higher is better</text>
-<rect x="578" y="35" width="15" height="15" rx="3" fill="#b9a4ff"/>
-<rect x="578" y="64" width="15" height="15" rx="3" fill="#8596b1"/>
-<g font-size="18"><text x="605" y="49">JUtils on Apple M4</text>
-<text x="605" y="78">Fastest rival at each job count</text></g>
-<path d="M34 107H966" stroke="#2b384d"/>
-<g font-size="15" font-weight="600" letter-spacing="1.4" fill="#aabace">
-<text x="34" y="139">JOBS</text><text x="966" y="139" text-anchor="end">SPEEDUP</text></g>
+fn chart(bars: &[(usize, [f64; 3])], description: &str) -> String {
+    let peak = bars
+        .iter()
+        .flat_map(|(_, rates)| rates)
+        .copied()
+        .fold(0., f64::max);
+    let mut svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="636" viewBox="0 0 1000 636" role="img" aria-labelledby="title desc">
+<title id="title">JUtils throughput compared with GNU awk and macOS awk</title>
+<desc id="desc">{description}</desc>
+<!-- Source: bench/m4-counts.csv (awk-code) -->
+<rect width="1000" height="636" rx="20" fill="#090e1b"/>
+<g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
+<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Counting records with awk</text>
+<text x="36" y="89" font-size="20" fill="#becadc">1.75 MiB of source per file  ·  Higher throughput is better</text>
+<g transform="translate(819 27)">
+<rect width="145" height="34" rx="7" fill="#b9a4ff" fill-opacity=".10"/>
+<text x="73" y="23" text-anchor="middle" font-size="16" letter-spacing="1.5" font-weight="700" fill="#b9a4ff">APPLE M4</text>
+</g>
+<path d="M36 113H964" stroke="#2b384d"/>
+<g font-size="16" letter-spacing="1.1" font-weight="600" fill="#b4c4db">
+<text x="36" y="148">JOBS</text>
+<text x="138" y="148">COMMAND</text>
+<text x="310" y="148">FILES PER SECOND</text>
+<text x="964" y="148" text-anchor="end">JUTILS SPEEDUP</text>
+</g>
 "##,
     );
-    for i in 0..6 {
-        let x = 124 + 137 * i;
-        writeln!(svg,r##"<path d="M{x} 155V440" stroke="#273246"/><text x="{x}" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">{}</text>"##,i*limit/5).unwrap();
-    }
-    for (i, &(n, ours, rival)) in bars.iter().enumerate() {
-        let y = 163 + 74 * i;
-        writeln!(svg,r#"<text x="57" y="{}" text-anchor="middle" font-size="24" font-weight="600">{n}</text>"#,y+29).unwrap();
-        for (top, v, color) in [(y, ours, "#b9a4ff"), (y + 26, rival, "#8596b1")] {
-            let width = 685. * v / limit as f64;
-            writeln!(svg,r#"<rect x="124" y="{top}" width="{width:.2}" height="18" rx="4" fill="{color}"/><text x="{:.2}" y="{}" font-size="18" fill="{color}">{v:.2}</text>"#,134.+width,top+16).unwrap();
+    let series = [
+        ("JUtils", "#b9a4ff"),
+        ("GNU awk", "#98b4d8"),
+        ("macOS awk", "#8496b3"),
+    ];
+    for (i, (jobs, rates)) in bars.iter().enumerate() {
+        let top = 179 + i * 116;
+        if i > 0 {
+            writeln!(
+                svg,
+                r##"<path d="M36 {}H964" stroke="#2b384d"/>"##,
+                top - 26
+            )
+            .unwrap();
         }
-        writeln!(svg,r##"<text x="966" y="{}" text-anchor="end" fill="#b9a4ff" font-size="25" font-weight="700">{:.2}×</text>"##,y+30,ours/rival).unwrap();
+        writeln!(svg,r#"<text x="60" y="{}" text-anchor="middle" font-size="27" font-weight="700">{jobs}</text>"#,top+40).unwrap();
+        for (j, (name, color)) in series.iter().enumerate() {
+            let y = top + j * 32;
+            let rate = rates[j];
+            let width = 365. * rate / peak;
+            let label = if j == 0 { *color } else { "#d3deef" };
+            writeln!(
+                svg,
+                r##"<g transform="translate(0 {y})">
+<text x="138" y="7" fill="{label}" font-size="21" font-weight="600">{name}</text>
+<rect x="310" y="-7" width="365" height="14" rx="3" fill="#1b2538"/>
+<rect x="310" y="-7" width="{width:.2}" height="14" rx="3" fill="{color}"/>
+<text x="789" y="7" text-anchor="end" font-size="21" fill="{label}">{}</text>"##,
+                value(rate)
+            )
+            .unwrap();
+            if j != 0 {
+                writeln!(svg,r##"<text x="964" y="8" font-size="24" font-weight="700" text-anchor="end" fill="#b9a4ff">{:.2}×</text>"##,rates[0]/rate).unwrap();
+            }
+            svg.push_str("</g>\n");
+        }
     }
     svg.push_str("</g></svg>\n");
     svg

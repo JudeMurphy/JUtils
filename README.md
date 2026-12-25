@@ -13,7 +13,7 @@
 
 <!-- headline -->
 
-On an M4 MacBook Air, JUtils completed **39.1 nine-command workflows per second** at one job and **94.2** at 30 concurrent jobs. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).
+On an M4 MacBook Air, JUtils ran **39.1 nine-command workflows per second** at one job and **94.2** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.18× at one job** and **1.81× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).
 
 <!-- end headline -->
 
@@ -162,9 +162,9 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 **M4 MacBook Air** · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · December 25, 2026
 
-The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The chart compares the rate of `awk 'END {print NR}'` on a 1.75 MiB generated source file with the fastest measured competitor at each job count.
+The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The chart shows how many 1.75 MiB source files each tool can count per second with `awk 'END {print NR}'`. Each multiplier divides JUtils throughput by the throughput of the named competitor at the same job count.
 
-![Source files counted per second by JUtils and the fastest competing awk at 1, 8, 16 and 30 jobs.](bench/counts.svg)
+![JUtils record counting throughput compared with GNU awk and macOS awk. At 1 job, 3.96× GNU awk and 22.04× macOS awk. At 8 jobs, 3.57× GNU awk and 17.89× macOS awk. At 16 jobs, 2.98× GNU awk and 13.52× macOS awk. At 30 jobs, 3.67× GNU awk and 18.58× macOS awk.](bench/counts.svg)
 
 <!-- results -->
 
