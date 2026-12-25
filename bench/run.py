@@ -168,6 +168,9 @@ def plans():
 
 def verify(plan, input_file):
     # Check all stage statuses and stderr outside timing. No shell expansion.
+    if ";" in plan:
+        end = plan.index(";")
+        return verify(plan[:end], input_file) + verify(plan[end + 1 :], input_file)
     procs = []
     with open(input_file, "rb") as source:
         stdin = source
@@ -209,30 +212,44 @@ def run(args, writer):
             }
             for cmd in ("grep", "cut", "tr", "sed")
         }
-    seq = [
-        "git-status",
-        "git-diff",
-        "grep",
-        "head",
-        "sed",
-        "cut",
-        "tail",
-        "find",
-        "pipeline",
-    ]
     if not args.large:
+        reads = ["grep", "head", "sed", "cut", "tail", "find", "pipeline"]
+
+        def join(names, variant):
+            plan = []
+            for name in names:
+                if plan:
+                    plan.append(";")
+                plan.extend(matrix[name][variant])
+            return plan
+
+        batch = [J, "batch"]
+        for name in reads:
+            if len(batch) > 2:
+                batch.append(":::")
+            batch.extend(matrix[name]["JUtils"][1:])
+        matrix["files"] = {
+            "BSD": join(reads, "BSD"),
+            "JUtils": join(reads, "JUtils"),
+            "batch": batch,
+        }
+        git = ["git-status", "git-diff"]
         matrix["sequence"] = {}
-    for variant in [] if args.large else ["BSD", "JUtils", "direct"]:
-        plan = []
-        for name in seq:
-            if plan:
-                plan.append(";")
-            options = matrix[name]
-            key = "JUtils" if variant == "JUtils" else "BSD"
-            if name.startswith("git-") and variant != "JUtils":
-                key = "Xcode" if variant == "direct" and "Xcode" in options else "Apple"
-            plan.extend(options[key])
-        matrix["sequence"][variant] = plan
+        for key, git_variant, file_variant in [
+            ("BSD", "Apple", "BSD"),
+            ("direct", "Xcode" if Path(XCODE).is_file() else "Apple", "BSD"),
+            ("JUtils", "JUtils", "JUtils"),
+            ("batch", "JUtils", "batch"),
+        ]:
+            matrix["sequence"][key] = (
+                join(git, git_variant) + [";"] + matrix["files"][file_variant]
+            )
+    if args.baseline:
+        for name, variants in matrix.items():
+            if name in ("tr", "large-tr", "files", "sequence"):
+                variants["previous"] = [
+                    str(args.baseline) if x == J else x for x in variants["JUtils"]
+                ]
 
     rng = random.Random(431)
     for name, variants in matrix.items():
@@ -243,8 +260,6 @@ def run(args, writer):
         for label, plan in variants.items():
             # A first observation per plan, without claiming OS cache eviction.
             first[label] = measure(1, 1, input_file, plan)[1][0][0]
-            if name == "sequence":
-                continue
             value = verify(plan, input_file)
             if name == "find":
                 value = sorted(value.splitlines())
@@ -297,9 +312,14 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--large", action="store_true")
+    parser.add_argument(
+        "--baseline", type=Path, help="Previous JUtils binary for paired comparisons"
+    )
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--out", type=Path, default=ROOT / "target/bench.csv")
     args = parser.parse_args()
+    if args.baseline:
+        args.baseline = args.baseline.resolve(strict=True)
     with (
         args.out.open("w") as output,
         tempfile.TemporaryDirectory(dir=ROOT / "target") as folder,

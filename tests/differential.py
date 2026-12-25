@@ -177,6 +177,46 @@ class Check(unittest.TestCase):
             self.assertTrue(code and err and not out)
             self.assertTrue(self.file.exists())
 
+    def test_batch(self):
+        payload = b"a:one\nb:two\na:last"
+        self.file.write_bytes(payload)
+        head = ["head", "-n", "1", "in"]
+        tail = ["tail", "-n", "1", "in"]
+        count = ["pipe", "grep", "-aF", "a", "in", "::", "wc", "-l"]
+        cmd = [BIN, "batch", *head, ":::", *tail, ":::", *count]
+        self.assertEqual(invoke(cmd, self.cwd), (0, b"a:one\na:last       2\n", b""))
+        miss = ["grep", "-aF", "absent", "in"]
+        stopped = [BIN, "batch", "cat", "in", ":::", *miss, ":::", "cat", "in"]
+        self.assertEqual(invoke(stopped, self.cwd), (1, payload, b""))
+        literal = "a file; echo literal"
+        (self.cwd / literal).write_bytes(payload)
+        self.assertEqual(
+            invoke(
+                [BIN, "batch", "cat", literal, ":::", "wc", "-l", literal], self.cwd
+            ),
+            (0, payload + b"       2 a file; echo literal\n", b""),
+        )
+        for stage in (
+            [],
+            [":::"],
+            ["git", "add", "in"],
+            ["sed", "-i", "", "s/a/z/", "in"],
+            ["cat", "absent"],
+            ["batch", "cat", "in"],
+        ):
+            code, out, err = invoke(
+                [BIN, "batch", "cat", "in", ":::", *stage], self.cwd
+            )
+            self.assertEqual((code, out), (2, payload))
+            self.assertTrue(err)
+            self.assertEqual(self.file.read_bytes(), payload)
+
+    def test_translation_boundaries(self):
+        for n in (63, 64, 65, 131071, 131072, 131073):
+            self.file.write_bytes(b"a" * (n - 1) + b"b")
+            self.compare(["tr", "a", "b"], redirect=True)
+            self.compare(["tr", "b", "a"], redirect=True)
+
     def test_native_pipe(self):
         for path in ["missing", "in"]:
             self.file.write_bytes("été\n".encode())
@@ -210,6 +250,7 @@ class Check(unittest.TestCase):
             ["cat", "in"],
             ["grep", "-aF", "a", "in"],
             ["pipe", "cat", "in", "::", "grep", "-aF", "a"],
+            ["batch", "cat", "in", ":::", "cat", "in"],
         ):
             with sp.Popen([BIN, *cmd], cwd=self.cwd, env=ENV, stdout=sp.PIPE) as proc:
                 proc.stdout.close()

@@ -1,4 +1,4 @@
-"""Render the M4 tables from the checked-in data. Run after refreshing all three CSVs."""
+"""Render the M4 tables from the checked-in data. Run after refreshing the CSVs."""
 
 import csv
 from pathlib import Path
@@ -42,19 +42,22 @@ lines.extend(
     [
         "### Nine-command sequence",
         "",
-        "Throughput in sequences per second. Latency is the JUtils p95 for a complete sequence. The last two columns show mean child CPU time per sequence and the largest individual child RSS.",
+        "Rates are complete sequences per second. All JUtils variants use `apple-git`. The last three columns show p95 latency, mean CPU time and peak child RSS for the batched sequence.",
         "",
     ]
 )
 sequence = []
 for jobs in (1, 8, 16, 30):
-    r = data["sequence", "JUtils", jobs]
+    r = data["sequence", "batch", jobs]
     sequence.append(
         [
             str(jobs),
-            *(f"{rate('sequence', v, jobs):.2f}" for v in ("BSD", "direct", "JUtils")),
-            factor("sequence", "BSD", jobs),
-            factor("sequence", "direct", jobs),
+            *(
+                f"{rate('sequence', v, jobs):.2f}"
+                for v in ("BSD", "direct", "previous", "JUtils", "batch")
+            ),
+            factor("sequence", "BSD", jobs, "batch"),
+            factor("sequence", "previous", jobs, "batch"),
             f"{float(r['p95_ms']):.1f} ms",
             f"{float(r['mean_cpu_ms']):.1f} ms",
             f"{int(r['max_rss_bytes']) / 2**20:.1f} MiB",
@@ -65,14 +68,56 @@ table(
         "Jobs",
         "BSD + Apple Git",
         "BSD + Xcode Git",
-        "JUtils",
+        "Previous",
+        "Separate",
+        "Batch",
         "vs Apple",
-        "vs Xcode",
+        "vs previous",
         "p95",
         "CPU",
         "RSS",
     ],
     sequence,
+)
+
+lines.extend(
+    [
+        "### Changes since 59859f6",
+        "",
+        "Each ratio compares current throughput with the previous binary in the same benchmark run. The file rows isolate the seven commands that run after Git. The translation rows use the same `tr : ,` invocation on both versions.",
+        "",
+    ]
+)
+table(
+    ["Workload", "1 job", "8 jobs", "16 jobs", "30 jobs"],
+    [
+        [
+            label,
+            *(
+                factor(name, "previous", j, key)
+                if (name, "previous", j) in data
+                else "—"
+                for j in (1, 8, 16, 30)
+            ),
+        ]
+        for label, name, key in [
+            ("File reads, separate", "files", "JUtils"),
+            ("File reads, batch", "files", "batch"),
+            ("Nine commands, separate", "sequence", "JUtils"),
+            ("Nine commands, batch", "sequence", "batch"),
+            ("tr, 1.75 MiB", "tr", "JUtils"),
+            ("tr, 28 MiB", "large-tr", "JUtils"),
+        ]
+    ],
+)
+
+repeat = {r["variant"]: r for r in load("m4-tr-repeat.csv")}
+ratio = float(repeat["JUtils"]["per_sec"]) / float(repeat["previous"]["per_sec"])
+lines.extend(
+    [
+        f"The 16-job `tr` ratio above was an outlier. A [longer repeat](bench/m4-tr-repeat.csv) with {int(repeat['JUtils']['samples']):,} invocations per variant measured **{ratio:.2f}×**. Use the repeat for that case.",
+        "",
+    ]
 )
 
 lines.extend(
@@ -85,7 +130,7 @@ lines.extend(
 )
 utility = []
 for name in dict.fromkeys(r["case"] for r in rows):
-    if name.startswith(("git-", "large-")) or name in ("sequence", "startup"):
+    if name.startswith(("git-", "large-")) or name in ("sequence", "files", "startup"):
         continue
     utility.append(
         [

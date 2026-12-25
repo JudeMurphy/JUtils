@@ -69,10 +69,14 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
             Some(
                 blocks(io::stdin().lock(), |buf| {
-                    for x in &mut *buf {
-                        if *x == a {
-                            *x = b
-                        }
+                    // Fixed-size groups let LLVM vectorize the conditional stores.
+                    let (lanes, rest) = buf.as_chunks_mut::<64>();
+                    let translate = |x| if x == a { b } else { x };
+                    for lane in lanes {
+                        *lane = lane.map(translate);
+                    }
+                    for x in rest {
+                        *x = translate(*x);
                     }
                     out.write_all(buf)
                 })

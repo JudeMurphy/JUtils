@@ -10,6 +10,7 @@ use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils git [ARG ...] | jutils apple-git [ARG ...]
+       jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
 Tools: grep cut head tail cat sed ls find wc sort uniq tr awk
@@ -61,7 +62,7 @@ fn main() -> ExitCode {
             };
             return exec(git.as_ref(), &args);
         }
-        "pipe" if !gnu => String::new(),
+        "pipe" | "batch" if !gnu => String::new(),
         _ => {
             eprintln!("{HELP}");
             return ExitCode::from(2);
@@ -78,25 +79,21 @@ fn main() -> ExitCode {
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let c = matches!(env::var("LC_ALL").as_deref(), Ok("C" | "POSIX"));
     let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
-    let result = if let Some(a) = parsed.as_deref() {
-        if tool == "pipe" {
-            records::pipeline(a, c, &mut out)
-        } else if !io::stdout().is_terminal() && env::var_os("COMMAND_MODE").is_none() {
-            files::run(tool, a, c, &mut out)
-        } else {
-            None
-        }
-    } else {
-        None
+    let fast = !io::stdout().is_terminal() && env::var_os("COMMAND_MODE").is_none();
+    let result = match (tool, parsed.as_deref()) {
+        ("batch", Some(a)) if fast => return batch(a, c, &mut out),
+        ("pipe", Some(a)) => records::pipeline(a, c, &mut out),
+        (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
+        _ => None,
     };
     match result {
-        Some(r) => match r.and_then(|status| out.flush().map(|_| status)) {
-            Ok(n) => ExitCode::from(n),
-            Err(e) => {
-                eprintln!("{tool}: {e}");
-                ExitCode::from(if tool == "grep" { 2 } else { 1 })
-            }
-        },
+        Some(r) => finish(tool, r, &mut out),
+        None if tool == "batch" => {
+            eprintln!(
+                "jutils: batch requires UTF-8 arguments, non-terminal output and unset COMMAND_MODE"
+            );
+            ExitCode::from(2)
+        }
         None if tool == "pipe" => {
             eprintln!("jutils: unsupported pipeline (see jutils --help)");
             ExitCode::from(2)
@@ -106,3 +103,40 @@ fn main() -> ExitCode {
 }
 
 const XCODE_GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+
+fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode {
+    match result.and_then(|status| out.flush().map(|_| status)) {
+        Ok(n) => ExitCode::from(n),
+        Err(e) => {
+            eprintln!("{tool}: {e}");
+            ExitCode::from(if tool == "grep" { 2 } else { 1 })
+        }
+    }
+}
+
+// Each stage opens its inputs afresh. Never pass a batch operand to a shell.
+fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
+    for (i, stage) in args.split(|s| *s == ":::").enumerate() {
+        let Some((tool, argv)) = stage.split_first() else {
+            eprintln!("jutils: empty batch stage {}", i + 1);
+            return ExitCode::from(2);
+        };
+        let result = if *tool == "pipe" {
+            records::pipeline(argv, c, out)
+        } else {
+            files::run(tool, argv, c, out)
+        };
+        let Some(status) = result else {
+            eprintln!(
+                "jutils: batch stage {} unavailable, run this command separately",
+                i + 1
+            );
+            return ExitCode::from(2);
+        };
+        let code = finish(tool, status, out);
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+    }
+    ExitCode::SUCCESS
+}
