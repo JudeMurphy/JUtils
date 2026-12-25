@@ -101,6 +101,10 @@ For the shapes above, other locales, missing inputs and special files use native
 
 ### Git and agents
 
+The [JUtils agent skill](.agents/skills/jutils/SKILL.md) teaches agents when to batch reads, fuse searches, or keep commands separate. In Codex, try `$jutils Count lines containing "fn " in src/main.rs and show the first five lines.`
+
+To adopt it in another project, make the trusted binary available to the agent and copy the [skill folder](.agents/skills/jutils) into that project as `.agents/skills/jutils` for Codex or `.claude/skills/jutils` for Claude Code. The skill contains instructions only. Remove the copied folder to opt out.
+
 | Invocation | Git executable |
 | --- | --- |
 | `jutils git ...` | Git from PATH with the original arguments |
