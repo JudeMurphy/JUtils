@@ -68,7 +68,11 @@ fn value(v: f64) -> String {
 
 fn table(readme: &mut String, heading: &str, rows: &str) -> io::Result<()> {
     let bad = || io::Error::other(format!("missing README table for {heading}"));
-    let title = readme.find(&format!("\n### {heading}\n")).ok_or_else(bad)?;
+    let title = if heading.is_empty() {
+        0
+    } else {
+        readme.find(&format!("\n### {heading}\n")).ok_or_else(bad)?
+    };
     let section = readme[title + 1..].split("\n#").next().ok_or_else(bad)?;
     let sep = title + 1 + section.find("\n| --- ").ok_or_else(bad)? + 1;
     let start = sep + readme[sep..].find('\n').ok_or_else(bad)? + 1;
@@ -96,6 +100,9 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         "m4-directories.csv",
         "m4-lengths.csv",
         "m4-length-scale.csv",
+        "m4-navigation.csv",
+        "m4-discovery.csv",
+        "m4-numbered.csv",
         "m4-counts-startup.csv",
     ]
     .map(|name| fs::read_to_string(bench.join(name)));
@@ -119,6 +126,14 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             .reduce(f64::max)
             .ok_or_else(|| io::Error::other(format!("no rival for {name} at {n} jobs")))
     };
+    let mut summary = String::new();
+    let numbered = get("cat-window", "JUtils", 1)?.rate;
+    writeln!(summary,"| [Number a 21-line excerpt in 112 MiB](#repository-traversal) | **{numbered:.1} files/s** | {:.2}× macOS cat + sed · {:.2}× GNU cat + sed |", numbered/get("cat-window","BSD",1)?.rate, numbered/get("cat-window","GNU",1)?.rate).unwrap();
+    let inspect = get("inspect", "JUtils", 30)?.rate;
+    writeln!(summary,"| [Six path checks, 30 jobs](#path-checks-in-one-process) | **{} runs/s** | {:.2}× macOS utilities |", value(inspect), inspect/get("inspect","BSD",30)?.rate).unwrap();
+    let git = get("sequence", "batch", 30)?.rate;
+    writeln!(summary,"| [Inspect files and Git, 30 jobs](#agent-workflows) | **{} runs/s** | {:.2}× macOS tools and Apple Git |", value(git), git/get("sequence","BSD",30)?.rate).unwrap();
+    table(&mut readme, "", &summary)?;
     let start = readme
         .find("<!-- headline -->")
         .ok_or_else(|| io::Error::other("missing headline"))?
@@ -130,18 +145,31 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     let single = get("sequence", "batch", 1)?.rate;
     let parallel = get("sequence", "batch", 30)?.rate;
     let headline = format!(
-        "\n\nOn an M4 MacBook Air, JUtils ran **{single:.1} nine-command workflows per second** at one job and **{parallel:.1}** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **{:.2}× at one job** and **{:.2}× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).\n\n",
+        "\n\nOn an M4 MacBook Air, JUtils ran **{single:.1} nine-command workflows per second** at one job and **{parallel:.1}** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **{:.2}× at one job** and **{:.2}× at 30 jobs**. [See the workloads](#agent-workflows) or [compare traversal commands](#repository-traversal).\n\n",
         single / get("sequence", "BSD", 1)?.rate,
         parallel / get("sequence", "BSD", 30)?.rate
     );
     readme.replace_range(start..end, &headline);
 
     let mut workflows = String::new();
+    let mut inspection = String::new();
     let mut pipelines = String::new();
     let mut startup = String::new();
     let mut bars = vec![];
     for n in JOBS {
         let rate = |name, label| get(name, label, n).map(|r| value(r.rate));
+        let inspect = get("inspect", "JUtils", n)?;
+        writeln!(
+            inspection,
+            "| {n} | {} | {} | {} | {} | {:.2}× | {:.2} ms |",
+            value(inspect.rate),
+            rate("inspect", "BSD")?,
+            rate("inspect", "GNU")?,
+            rate("inspect", "uutils")?,
+            inspect.rate / best("inspect", n)?,
+            inspect.p95
+        )
+        .unwrap();
         let pipeline = get("pipeline", "JUtils", n)?;
         let native = get("pipeline", "BSD", n)?;
         writeln!(
@@ -188,6 +216,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         ));
     }
     table(&mut readme, "Agent workflows", &workflows)?;
+    table(&mut readme, "Path checks in one process", &inspection)?;
     table(&mut readme, "Pipeline throughput", &pipelines)?;
     table(&mut readme, "Startup and short reads", &startup)?;
     for (title, cases, rivals) in [
@@ -218,6 +247,11 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         ),
         ("Record lengths", LENGTHS, &["BSD", "GNU"][..]),
         (
+            "Repository traversal",
+            TRAVERSAL,
+            &["BSD", "GNU", "uutils", "Search"][..],
+        ),
+        (
             "Git throughput",
             READS,
             &["Apple", "Xcode", "JUtils", "PATH", "pass"][..],
@@ -230,7 +264,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             let mut cmd = argv
                 .iter()
                 .map(|arg| {
-                    if arg.starts_with('/') || arg.contains([' ', '$', '^', '>', '<']) {
+                    if arg.starts_with('/') || arg.contains([' ', '$', '^', '>', '<', '*']) {
                         format!("'{arg}'")
                     } else {
                         arg.to_string()
@@ -248,7 +282,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             }
             for &rival in rivals {
                 let key = match rival {
-                    "Search" if matches!(id, "find" | "find-wide") => "fd",
+                    "Search" if id == "find" || id.starts_with("find-") => "fd",
                     "Search" => "rg",
                     _ => rival,
                 };
@@ -279,8 +313,8 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     }
     let mut panels = Vec::new();
     for (id, tool, label) in [
-        ("awk-long", "awk", "Long lines in 1M diagnostics"),
-        ("sed-final", "sed", "Last of 10 million blank lines"),
+        ("cat-window", "cat + sed", "21 numbered lines in 112 MiB"),
+        ("nl-window", "nl + sed", "21 numbered lines in 112 MiB"),
     ] {
         let rate = get(id, "JUtils", 1)?.rate;
         let gnu = rate / get(id, "GNU", 1)?.rate;
@@ -308,12 +342,12 @@ fn chart(
         .fold(0., f64::max);
     let mut svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="864" viewBox="0 0 1000 864" role="img" aria-labelledby="title desc">
-<title id="title">JUtils throughput compared with GNU and macOS awk and sed</title>
+<title id="title">JUtils throughput compared with GNU and macOS awk, cat, nl and sed</title>
 <desc id="desc">{description}</desc>
-<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-lengths.csv (awk-long), bench/m4-excerpts.csv (sed-final) -->
+<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-numbered.csv (cat-window, nl-window) -->
 <rect width="1000" height="864" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
-<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and lengths</text>
+<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and excerpts</text>
 <text x="36" y="89" font-size="20" fill="#becadc">Count records in 1.75 MiB of source  ·  Higher throughput is better</text>
 <g transform="translate(819 27)">
 <rect width="145" height="34" rx="7" fill="#b9a4ff" fill-opacity=".10"/>

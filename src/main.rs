@@ -1,5 +1,6 @@
 //! Explicit multicall entry point. Never parse a shell command or install shims.
 mod files;
+mod paths;
 mod records;
 
 use std::env;
@@ -13,7 +14,9 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
-Tools: grep cut head tail cat sed ls find wc sort uniq tr awk
+       jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
+Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
+       pwd basename dirname realpath readlink stat rg
 See README.md for supported fast paths and delegated operations.";
 
 fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
@@ -45,16 +48,27 @@ fn main() -> ExitCode {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        "ls" | "cat" => format!("/bin/{tool}"),
+        "ls" | "cat" | "pwd" | "realpath" => format!("/bin/{tool}"),
         "grep" | "cut" | "head" | "tail" | "sed" | "find" | "wc" | "sort" | "uniq" | "tr"
-        | "awk" => format!("/usr/bin/{tool}"),
+        | "awk" | "nl" | "basename" | "dirname" | "readlink" | "stat" => format!("/usr/bin/{tool}"),
+        "rg" if !gnu => String::from("rg"),
         "git" if !gnu => return exec("git".as_ref(), &args),
         "apple-git" if !gnu => {
-            // Explicitly pin the Xcode installation only for direct read commands.
-            let git = match args.first().and_then(|s| s.to_str()) {
-                Some("status" | "diff" | "log" | "show" | "grep" | "cat-file")
-                    if env::var_os("DEVELOPER_DIR").is_none()
-                        && std::path::Path::new(XCODE_GIT).is_file() =>
+            // Recognize only known global options, forwarding the original argv unchanged.
+            let mut rest = args.as_slice();
+            loop {
+                match rest {
+                    [opt, _, tail @ ..] if opt == "-C" => rest = tail,
+                    [opt, tail @ ..] if opt == "--no-pager" => rest = tail,
+                    _ => break,
+                }
+            }
+            let git = match rest.first().and_then(|s| s.to_str()) {
+                Some(
+                    "status" | "diff" | "log" | "show" | "grep" | "cat-file" | "rev-parse"
+                    | "ls-files" | "ls-tree" | "blame",
+                ) if env::var_os("DEVELOPER_DIR").is_none()
+                    && std::path::Path::new(XCODE_GIT).is_file() =>
                 {
                     XCODE_GIT
                 }
@@ -72,6 +86,11 @@ fn main() -> ExitCode {
         return exec(format!("g{tool}").as_ref(), &args);
     }
 
+    // ripgrep treats a closed reader specially. Keep its pipe and terminal
+    // behavior intact. Explicit batches use the same SIGPIPE for every stage.
+    if tool == "rg" && !std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file()) {
+        return exec(native.as_ref(), &args);
+    }
     // Rust ignores SIGPIPE by default. Match the Unix command line convention.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -109,7 +128,7 @@ fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode 
         Ok(n) => ExitCode::from(n),
         Err(e) => {
             eprintln!("{tool}: {e}");
-            ExitCode::from(if tool == "grep" { 2 } else { 1 })
+            ExitCode::from(if matches!(tool, "grep" | "rg") { 2 } else { 1 })
         }
     }
 }

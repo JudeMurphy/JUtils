@@ -20,6 +20,8 @@ use std::{
 use tempfile::TempDir;
 
 const COMMANDS: &[&[&str]] = &[
+    &["nl", "-ba"],
+    &["nl"],
     &["grep", "a"],
     &["grep", "-c", "^"],
     &["grep", "-n", "^a"],
@@ -165,6 +167,7 @@ const FAST: &[&[&str]] = &[
 ];
 
 const BROKEN_PIPE: &[&[&str]] = &[
+    &["batch", "rg", "-nF", "a", "in"],
     &["cat", "in"],
     &["sed", "s/a/A/g", "in"],
     &["awk", "-F:", "{print $1}", "in"],
@@ -224,7 +227,7 @@ impl Case {
             } else {
                 args[0]
             };
-            let dir = if matches!(tool, "ls" | "cat") {
+            let dir = if matches!(tool, "ls" | "cat" | "realpath" | "pwd") {
                 "/bin"
             } else {
                 "/usr/bin"
@@ -334,6 +337,276 @@ fn expect(result: Output, status: i32, bytes: &[u8]) {
         result.stdout.len(),
         bytes.len()
     );
+}
+
+#[test]
+fn ripgrep_reads_only_explicit_files() {
+    let c = Case::new();
+    let path = env::var_os("PATH").unwrap();
+    let installed = env::split_paths(&path).any(|dir| dir.join("rg").is_file());
+    c.put(b"ok\nfn test\n\nfn other");
+    expect(
+        c.j(&["batch", "rg", "-n", "fn ", "in"]),
+        0,
+        b"2:fn test\n4:fn other\n",
+    );
+    expect(c.j(&["batch", "rg", "absent", "in"]), 1, b"");
+    // No rg on this PATH. A regular output file must still use the Rust path.
+    let captured = c.dir.path().join("matches");
+    expect(
+        run(c
+            .command(&c.bin)
+            .args(["rg", "-nF", "fn ", "in"])
+            .env("PATH", c.dir.path())
+            .stdout(File::create(&captured).unwrap())),
+        0,
+        b"",
+    );
+    assert_eq!(fs::read(&captured).unwrap(), b"2:fn test\n4:fn other\n");
+    if installed {
+        let closed = |cmd: &mut Command| {
+            let (read, write) = std::io::pipe().unwrap();
+            drop(read);
+            run(cmd
+                .env("PATH", &path)
+                .args(["-nF", "fn ", "in"])
+                .stdout(write))
+        };
+        same(
+            &["rg", "closed pipe"],
+            closed(c.command(&c.bin).arg("rg")),
+            closed(&mut c.command("rg")),
+        );
+    }
+    for bytes in [
+        b"".as_slice(),
+        b"a\r\nx\na\na.",
+        b"\xffa\n",
+        b"a\nz\0a",
+        b"\xef\xbb\xbfa",
+        b"\xff\xfea\0",
+        "🙂a\n".as_bytes(),
+    ] {
+        c.put(bytes);
+        if installed {
+            for args in [
+                &["-n", "a", "in"][..],
+                &["-F", "a.", "in"],
+                &["-Fn", "a", "in"],
+                &["--no-config", "-n", "-F", "a", "in"],
+                &["-n", "a.*", "in"],
+            ] {
+                let got = run(c.command(&c.bin).env("PATH", &path).arg("rg").args(args));
+                let want = run(c.command("rg").env("PATH", &path).args(args));
+                let mut redirected = run(c
+                    .command(&c.bin)
+                    .env("PATH", &path)
+                    .arg("rg")
+                    .args(args)
+                    .stdout(File::create(&captured).unwrap()));
+                redirected.stdout = fs::read(&captured).unwrap();
+                same(args, redirected, want.clone());
+                same(args, got, want);
+            }
+        }
+    }
+    for bytes in [
+        b"a\nlater\0".as_slice(),
+        b"\xef\xbb\xbfa",
+        b"\xfe\xffab",
+        b"\xff\xfeab",
+    ] {
+        c.put(bytes);
+        expect(c.j(&["batch", "rg", "-nF", "a", "in"]), 2, b"");
+    }
+    c.put(b"a\n");
+    for args in [
+        &["--files"][..],
+        &["-n", "a.*", "in"],
+        &["-F", "a", "."],
+        &["a", "in", "in"],
+    ] {
+        expect(c.j(&[&["batch", "rg"], args].concat()), 2, b"");
+    }
+    expect(
+        run(c
+            .command(&c.bin)
+            .env("RIPGREP_CONFIG_PATH", "custom")
+            .args(["batch", "rg", "a", "in"])),
+        2,
+        b"",
+    );
+}
+
+#[test]
+fn traversal_paths() {
+    let c = Case::new();
+    c.put(b"abc\n");
+    let root = c.dir.path();
+    symlink(root, root.join("logical")).unwrap();
+    let logical = root.join("logical");
+    for flag in ["-P", "-L"] {
+        same(
+            &["pwd", flag],
+            run(c.command(&c.bin).env("PWD", &logical).args(["pwd", flag])),
+            run(c.command("/bin/pwd").env("PWD", &logical).arg(flag)),
+        );
+    }
+    expect(
+        run(c
+            .command(&c.bin)
+            .env("PWD", &logical)
+            .args(["batch", "pwd", "-L"])),
+        2,
+        b"",
+    );
+    for name in ["file name", "é\n", "tab\tx"] {
+        fs::write(root.join(name), b"data").unwrap();
+    }
+    for (dest, name) in [
+        ("in", "link"),
+        ("gone", "dangling"),
+        ("file name", "spaced"),
+    ] {
+        symlink(dest, root.join(name)).unwrap();
+    }
+    for args in [
+        &["pwd"][..],
+        &["pwd", "-P"],
+        &["pwd", "-L"],
+        &["readlink", "-n", "link"],
+        &["readlink", "dangling"],
+        &["readlink", "spaced"],
+        &["basename", "a/b.rs", ".rs"],
+        &["basename", "-s", ".rs", "a.rs", "b.rs", "d/.rs"],
+        &[
+            "stat",
+            "-f",
+            "%N %z %m",
+            "in",
+            "file name",
+            "tab\tx",
+            "é\n",
+            "link",
+            "dangling",
+        ],
+        &["stat", "-f", "%i", "in", "link"],
+        &["stat", "-f", "%m", "."],
+        &["stat", "-f", "%N", "link"],
+        &["stat", "-f", "%N %z", "in"],
+        &["stat", "-f", "%z", "in"],
+    ] {
+        same(
+            args,
+            c.j(&[&["batch"], args].concat()),
+            c.invoke(args, true, false),
+        );
+    }
+    if std::path::Path::new("/bin/realpath").is_file() {
+        for path in ["link", "in", "./file name", "../."] {
+            let args = ["realpath", path];
+            same(
+                &args,
+                c.j(&["batch", "realpath", path]),
+                c.invoke(&args, true, false),
+            );
+        }
+        c.compare(&["realpath", "dangling"]);
+    }
+    let paths = [
+        "a/", "./b", "////", "//x", "x///y//", "///x///y", "..", ".", "a/./b", "é\n",
+    ];
+    for args in [&["dirname"][..], &["basename", "-a"]] {
+        let all = [args, &paths].concat();
+        same(
+            &all,
+            c.j(&[&["batch"], all.as_slice()].concat()),
+            c.invoke(&all, true, false),
+        );
+    }
+    for args in [
+        &["stat", "-f", "%z", "in", "missing"][..],
+        &["readlink", "in"],
+        &["stat", "-L", "link"],
+        &["dirname", ""],
+        &["basename", "-a", "x", ""],
+    ] {
+        expect(c.j(&[&["batch"], args].concat()), 2, b"");
+        c.compare(args);
+    }
+}
+
+#[test]
+fn path_components_match_bsd() {
+    let c = Case::new();
+    let mut rng = seed::Seed::new(8107);
+    let mut paths = Vec::new();
+    for _ in 0..512 {
+        let n = 1 + rng.below(96);
+        let path = String::from_utf8(rng.sample(b".a.rs ./\t\n///", n)).unwrap();
+        paths.push(path);
+    }
+    for form in [
+        &["dirname"][..],
+        &["basename", "-a"],
+        &["basename", "-s", ".rs"],
+    ] {
+        let mut args = form.to_vec();
+        args.extend(paths.iter().map(String::as_str));
+        same(
+            form,
+            c.j(&[&["batch"][..], &args].concat()),
+            c.invoke(&args, true, false),
+        );
+    }
+}
+
+#[test]
+fn numbered_excerpts() {
+    let c = Case::new();
+    let mut page = vec![b'x'; (128 << 10) - 2];
+    page.extend_from_slice(b"\n\\:\\:\nreset\n");
+    for bytes in [
+        b"".as_slice(),
+        b"one\n\nlast",
+        b"one\n\\:\nbody\n\\:\\:\nagain",
+        b"line\nzero\0here\nlast",
+        "é\n🙂\r\n二\n".as_bytes(),
+        &page,
+    ] {
+        c.put(bytes);
+        for (tool, flag) in [("nl", "-ba"), ("cat", "-n")] {
+            let upstream = c.invoke(&[tool, flag, "in"], true, false);
+            assert!(upstream.status.success());
+            fs::write(c.dir.path().join("numbered"), upstream.stdout).unwrap();
+            for script in ["1p", "2,2p", "2,4p", "9,12p"] {
+                let args = ["pipe", tool, flag, "in", "::", "sed", "-n", script];
+                same(
+                    &args,
+                    c.j(&args),
+                    c.invoke(&["sed", "-n", script, "numbered"], true, false),
+                );
+            }
+        }
+    }
+    c.put(b"one\n".repeat(1_000_002));
+    for src in [&["nl", "-ba"][..], &["nl", "-b", "a"], &["cat", "-n"]] {
+        let args = [
+            &["pipe"][..],
+            src,
+            &["in", "::", "sed", "-n", "999999,1000001p"],
+        ]
+        .concat();
+        expect(c.j(&args), 0, b"999999\tone\n1000000\tone\n1000001\tone\n");
+    }
+    for script in ["3,1p", "1,2p;d", "1,2w out", "0p", "01p"] {
+        expect(
+            c.j(&["pipe", "nl", "-ba", "in", "::", "sed", "-n", script]),
+            2,
+            b"",
+        );
+        assert!(!c.dir.path().join("out").exists());
+    }
 }
 
 #[test]
@@ -1201,6 +1474,10 @@ fn git() {
                 &["grep", "third"],
                 &["cat-file", "-p", "HEAD"],
                 &["show", "badrev"],
+                &["-C", ".", "rev-parse", "--show-toplevel"],
+                &["--no-pager", "-C", ".", "ls-files", "-s"],
+                &["-C", ".", "ls-tree", "--name-only", "HEAD"],
+                &["-C", ".", "blame", "HEAD", "--", "in"],
             ] {
                 c.compare(&[&[tool][..], args].concat());
             }

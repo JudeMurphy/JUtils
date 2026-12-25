@@ -8,6 +8,35 @@ use std::{
 
 pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     match (tool, args) {
+        ("rg", [flags @ .., needle, path]) => {
+            let flags = match flags {
+                ["--no-config", rest @ ..] => rest,
+                _ if env::var_os("RIPGREP_CONFIG_PATH").is_some() => return None,
+                _ => flags,
+            };
+            let mode = match flags {
+                [] if literal(needle) => Mode::Print,
+                ["-n"] if literal(needle) => Mode::Number,
+                ["-F"] => Mode::Print,
+                ["-nF" | "-Fn"] | ["-n", "-F"] | ["-F", "-n"] => Mode::Number,
+                _ => return None,
+            };
+            // Ignore rules, recursive discovery, binary and transcoded files stay with rg.
+            if !needle.is_ascii() || needle.len() > 128 || needle.contains('\r') {
+                return None;
+            }
+            Search::default().collect(regular(path)?, pattern(needle)?, mode, tool, out)
+        }
+        ("nl", [path] | ["-ba", path] | ["-b", "a", path]) => {
+            let data = text(regular(path)?)?;
+            if memchr::memmem::find(&data, b"\\:").is_some() {
+                return None;
+            }
+            Some(number_lines(&data, 1, args.len() > 1, out))
+        }
+        ("pwd" | "basename" | "dirname" | "readlink" | "realpath" | "stat", _) => {
+            crate::paths::run(tool, args, out)
+        }
         (
             "awk",
             [
@@ -88,7 +117,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if matches!(mode, Mode::Count)
                 || (!search.invert && f.metadata().ok()?.len() > MAX_TEXT)
             {
-                return search.collect(f, finder, mode, true, out);
+                return search.collect(f, finder, mode, tool, out);
             }
             let data = text(f)?;
             if let Err(error) = search.scan(&data, &finder, mode, out) {
@@ -130,7 +159,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if needle.len() > 128 {
                 return None;
             }
-            search.collect(regular(path)?, Finder::new(needle), mode, false, out)
+            search.collect(regular(path)?, Finder::new(needle), mode, tool, out)
         }
         ("sed", [script, path]) => {
             let (from, to) = script
@@ -228,7 +257,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                     return None;
                 }
                 let mode = awk_action(action, sep)?;
-                return search.collect(regular(path)?, Finder::new(needle), mode, false, out);
+                return search.collect(regular(path)?, Finder::new(needle), mode, tool, out);
             }
             let field = awk_field(program)?;
             let data = text(regular(path)?)?;
@@ -557,6 +586,26 @@ fn pattern(s: &str) -> Option<Finder<'_>> {
 }
 
 pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
+    if let ["cat", "-n", path, "::", "sed", "-n", script]
+    | ["nl", "-ba", path, "::", "sed", "-n", script]
+    | ["nl", "-b", "a", path, "::", "sed", "-n", script] = args
+    {
+        let range = script.strip_suffix('p')?;
+        let (lo, hi) = range.split_once(',').unwrap_or((range, range));
+        let (start, end) = (number(lo)?, number(hi)?);
+        if start > end || lo.starts_with('0') || hi.starts_with('0') || path.starts_with('-') {
+            return None;
+        }
+        let nl = args[0] == "nl";
+        if c && env::var_os("COMMAND_MODE").is_none()
+            && let Some(file) = regular(path)
+            && let Some(selected) = select_lines(file, start, end, nl)
+        {
+            // Number the excerpt only, skipping prefixes and pipe traffic for all other rows.
+            return Some(selected.and_then(|data| number_lines(&data, start as u64, true, out)));
+        }
+        return Some(native_numbered(nl, path, script));
+    }
     let (needle, path, mode) = match args {
         ["grep", "-aF", n, p, "::", "wc", "-l"]
         | ["cat", p, "::", "grep", "-aF", n, "::", "wc", "-l"] => (*n, *p, Mode::Wc),
@@ -578,6 +627,29 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         needle,
         matches!(mode, Mode::Wc),
     ))
+}
+
+fn native_numbered(nl: bool, path: &str, script: &str) -> io::Result<u8> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    let (exe, flag) = if nl {
+        ("/usr/bin/nl", "-ba")
+    } else {
+        ("/bin/cat", "-n")
+    };
+    let mut source = Command::new(exe)
+        .args([flag, path])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let status = Command::new("/usr/bin/sed")
+        .args(["-n", script])
+        .stdin(source.stdout.take().unwrap())
+        .status();
+    source.wait()?;
+    let status = status?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8)
 }
 
 // Restrict fallback to the same grammar, including when a literal operand is "::".
@@ -767,11 +839,21 @@ impl Search {
         f: File,
         finder: Finder<'_>,
         mode: Mode,
-        grep: bool,
+        tool: &str,
         out: &mut impl Write,
     ) -> Outcome {
         let mut selected = Vec::new();
+        let mut check_bom = tool == "rg";
         match scan_chunks(f, true, |buf| {
+            if check_bom {
+                if buf.starts_with(b"\xef\xbb\xbf")
+                    || buf.starts_with(b"\xff\xfe")
+                    || buf.starts_with(b"\xfe\xff")
+                {
+                    return Ok(false);
+                }
+                check_bom = false;
+            }
             self.scan(buf, &finder, mode, &mut selected)?;
             Ok(selected.len() <= MAX_TEXT as usize
                 && self.matches <= i32::MAX as u64
@@ -782,7 +864,13 @@ impl Search {
             Ok(true) => Some(
                 out.write_all(&selected)
                     .and_then(|()| self.finish(mode, out))
-                    .map(|status| if grep { status } else { 0 }),
+                    .map(|status| {
+                        if matches!(tool, "grep" | "rg") {
+                            status
+                        } else {
+                            0
+                        }
+                    }),
             ),
         }
     }
@@ -1011,10 +1099,33 @@ fn awk_excerpt(
     field: Option<usize>,
     out: &mut impl Write,
 ) -> Outcome {
+    Some(
+        select_lines(f, start, end, false)?.and_then(|mut selected| {
+            if let Some(field) = field {
+                awk(&selected, sep, field, out)
+            } else {
+                if !selected.is_empty() && !selected.ends_with(b"\n") {
+                    selected.push(b'\n');
+                }
+                out.write_all(&selected).map(|_| 0)
+            }
+        }),
+    )
+}
+
+// Keep only the requested bytes. Both awk and sed read the tail through EOF.
+fn select_lines(f: File, start: usize, end: usize, pages: bool) -> Option<io::Result<Vec<u8>>> {
     let mut selected = Vec::new();
     let mut line = 1;
-    // AWK still reads to EOF. Validate the tail before publishing any output.
+    let mut slash = false;
     match checked_blocks(f, true, |buf| {
+        // BSD nl can reset numbering at page breaks, even across two reads.
+        if pages {
+            if (slash && buf.starts_with(b":")) || memchr::memmem::find(buf, b"\\:").is_some() {
+                return Ok(false);
+            }
+            slash = buf.ends_with(b"\\");
+        }
         let part = crate::files::line_range(buf, &mut line, start, end);
         if selected.len() + part.len() > MAX_TEXT as usize {
             return Ok(false);
@@ -1024,15 +1135,21 @@ fn awk_excerpt(
     }) {
         Ok(false) => None,
         Err(e) => Some(Err(e)),
-        Ok(true) => Some(if let Some(field) = field {
-            awk(&selected, sep, field, out)
-        } else {
-            if !selected.is_empty() && !selected.ends_with(b"\n") {
-                selected.push(b'\n');
-            }
-            out.write_all(&selected).map(|_| 0)
-        }),
+        Ok(true) => Some(Ok(selected)),
     }
+}
+
+fn number_lines(data: &[u8], mut first: u64, all: bool, out: &mut impl Write) -> io::Result<u8> {
+    for row in split(data) {
+        if all || row != b"\n" {
+            write_number(out, first, 6, b'\t')?;
+            first += 1;
+        } else {
+            out.write_all(b"      \t")?;
+        }
+        out.write_all(row)?;
+    }
+    Ok(0)
 }
 
 fn last_record(f: File, awk: bool, out: &mut impl Write) -> Outcome {

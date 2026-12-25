@@ -47,7 +47,7 @@ pub fn number(s: &str) -> Option<usize> {
 
 pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     match (tool, args) {
-        ("ls", [flags @ ("-1" | "-1A" | "-A1"), path])
+        ("ls", args)
             if c && [
                 "CLICOLOR",
                 "CLICOLOR_FORCE",
@@ -58,13 +58,50 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             .iter()
             .all(|k| env::var_os(k).is_none()) =>
         {
-            directory(path, true, flags.contains('A'), out)
+            let (flags, path) = match args {
+                [] => ("", "."),
+                [flag @ ("-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1")] => (*flag, "."),
+                [path] => ("", *path),
+                [
+                    flag @ ("-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1"),
+                    path,
+                ] => (*flag, *path),
+                _ => return None,
+            };
+            directory(path, Some(flags), out)
         }
         (
             "find",
             [path, "-maxdepth", "1", "-type", "f", "-print"]
             | [path, "-maxdepth", "1", "-type", "f"],
-        ) if c => directory(path, false, true, out),
+        ) if c => directory(path, None, out),
+        #[cfg(target_os = "macos")]
+        ("find", [path, rest @ ..]) if c => {
+            let (rest, max_depth) = match rest {
+                ["-maxdepth", n, args @ ..] if !n.starts_with('0') => (args, number(n)?),
+                _ => (rest, usize::MAX),
+            };
+            let (rest, terminator) = match rest {
+                [args @ .., "-print0"] => (args, 0),
+                [args @ .., "-print"] => (args, b'\n'),
+                _ => (rest, b'\n'),
+            };
+            let (pattern, kind) = match rest {
+                ["-name", p, "-type", k] | ["-type", k, "-name", p] => (*p, *k),
+                ["-name", p] => (*p, ""),
+                ["-type", k] if !k.is_empty() => ("*", *k),
+                [] => ("*", ""),
+                _ => return None,
+            };
+            let kind = match kind {
+                "" if rest.len() <= 2 => None,
+                "f" => Some(libc::DT_REG),
+                "d" => Some(libc::DT_DIR),
+                "l" => Some(libc::DT_LNK),
+                _ => return None,
+            };
+            find_named(path, pattern, kind, max_depth, terminator, out)
+        }
         ("tr", ["a-z", "A-Z"] | ["A-Z", "a-z"])
             if c && fs::metadata("/dev/fd/0").ok()?.is_file() =>
         {
@@ -429,7 +466,155 @@ pub(crate) fn line_range<'a>(
     &buf[from..]
 }
 
-fn directory(path: &str, ls: bool, hidden: bool, out: &mut impl Write) -> Outcome {
+#[cfg(target_os = "macos")]
+fn find_named(
+    path: &str,
+    pattern: &str,
+    kind: Option<u8>,
+    max_depth: usize,
+    terminator: u8,
+    out: &mut impl Write,
+) -> Outcome {
+    let suffix = pattern.strip_prefix('*');
+    let key = suffix.unwrap_or(pattern);
+    if path.starts_with(['-', '!', '('])
+        || path.ends_with('/')
+        || pattern.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-+".contains(&b))
+    {
+        return None;
+    }
+    let mut walk = Walk {
+        key: key.as_bytes(),
+        suffix: suffix.is_some(),
+        kind,
+        max_depth,
+        terminator,
+        path: path.as_bytes().to_vec(),
+        output: Vec::new(),
+    };
+    if kind.is_none_or(|k| k == libc::DT_DIR) && walk.matches(path.rsplit('/').next()?.as_bytes()) {
+        walk.emit()?;
+    }
+    let root = std::ffi::CString::new(path).ok()?;
+    walk.directory(libc::AT_FDCWD, &root, 0)?;
+    Some(out.write_all(&walk.output).map(|_| 0))
+}
+
+#[cfg(target_os = "macos")]
+struct Walk<'a> {
+    key: &'a [u8],
+    suffix: bool,
+    kind: Option<u8>,
+    max_depth: usize,
+    terminator: u8,
+    path: Vec<u8>,
+    output: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl Walk<'_> {
+    fn matches(&self, name: &[u8]) -> bool {
+        if self.suffix {
+            name.ends_with(self.key)
+        } else {
+            name == self.key
+        }
+    }
+
+    fn emit(&mut self) -> Option<()> {
+        if self.output.len() + self.path.len() + 1 > 32 << 20 {
+            return None;
+        }
+        self.output.extend_from_slice(&self.path);
+        self.output.push(self.terminator);
+        Some(())
+    }
+
+    // Walk in physical readdir order. Keep the parent open and never change cwd
+    // or follow a directory replaced by a symlink. All failures discard output.
+    fn directory(&mut self, parent: i32, name: &std::ffi::CStr, depth: usize) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | libc::O_NOCTTY;
+        // SAFETY: name is terminated and the caller keeps parent open. fdopendir
+        // takes ownership on success. The stream closes even if visiting fails.
+        unsafe {
+            let fd = libc::openat(parent, name.as_ptr(), flags);
+            if fd < 0 {
+                return None;
+            }
+            let stream = libc::fdopendir(fd);
+            if stream.is_null() {
+                libc::close(fd);
+                return None;
+            }
+            let result = self.entries(stream, fd, depth);
+            if libc::closedir(stream) != 0 {
+                return None;
+            }
+            result
+        }
+    }
+
+    // Caller must keep stream open and exclusively owned, with fd its backing descriptor.
+    unsafe fn entries(&mut self, stream: *mut libc::DIR, fd: i32, depth: usize) -> Option<()> {
+        // A readable directory can still deny searching its children.
+        // SAFETY: directory() owns the stream and descriptor throughout this
+        // call. Each d_name is terminated and valid until the next readdir on
+        // this stream. Descending into children uses separate streams.
+        unsafe {
+            if libc::faccessat(fd, c".".as_ptr(), libc::X_OK, libc::AT_EACCESS) != 0 {
+                return None;
+            }
+            let errno = libc::__error();
+            let base = self.path.len();
+            loop {
+                *errno = 0;
+                let entry = libc::readdir(stream);
+                if entry.is_null() {
+                    return (*errno == 0).then_some(());
+                }
+                let raw = (&raw const (*entry).d_name).cast::<u8>();
+                let bytes = std::slice::from_raw_parts(raw, (*entry).d_namlen as usize + 1);
+                let name = std::ffi::CStr::from_bytes_with_nul_unchecked(bytes);
+                let kind = (*entry).d_type;
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                if kind == libc::DT_UNKNOWN {
+                    return None;
+                }
+                let selected = self.kind.is_none_or(|k| k == kind) && self.matches(name.to_bytes());
+                if !selected && kind != libc::DT_DIR {
+                    continue;
+                }
+                self.path.push(b'/');
+                self.path.extend_from_slice(name.to_bytes());
+                if selected {
+                    self.emit()?;
+                }
+                if kind == libc::DT_DIR && depth + 1 < self.max_depth {
+                    self.directory(fd, name, depth + 1)?;
+                }
+                self.path.truncate(base);
+            }
+        }
+    }
+}
+
+fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
+    let ls = flags.is_some();
+    // BSD ls enables -A by default for the superuser.
+    let hidden = flags.is_none_or(|f| f.contains(['a', 'A']) || unsafe { libc::geteuid() == 0 });
     if path.starts_with(['-', '!', '('])
         || path.ends_with('/')
         || !fs::symlink_metadata(path).ok()?.is_dir()
@@ -440,6 +625,10 @@ fn directory(path: &str, ls: bool, hidden: bool, out: &mut impl Write) -> Outcom
     // names into one buffer, keeping offsets valid across reallocations.
     let mut names = Vec::with_capacity(512);
     let mut bytes = Vec::with_capacity(8192);
+    if flags.is_some_and(|f| f.contains('a')) {
+        bytes.extend_from_slice(b".\n..\n");
+        names.extend([0..1, 2..4]);
+    }
     #[cfg(not(target_os = "macos"))]
     for entry in fs::read_dir(path).ok()? {
         let entry = entry.ok()?;

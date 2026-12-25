@@ -1,0 +1,49 @@
+# Mac command guide for Codex and Claude Code
+
+Use [JUtils](../.agents/skills/jutils/SKILL.md) for supported file reads, [JBash](https://github.com/JudeMurphy/JBash/blob/main/.agents/skills/jbash/SKILL.md) for shell logic and [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/.agents/skills/jterm/SKILL.md) when the user requests a visible session.
+
+After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code. These examples assume trusted binaries on PATH, captured stdout, UTF-8 arguments and unset `COMMAND_MODE`. Prefix JUtils reads with `LC_ALL=C` for byte semantics. Preserve the locale for language-sensitive work.
+
+## Choose the command
+
+| Task | Example | What matters |
+| --- | --- | --- |
+| Locate an implementation | `rg -n -F 'fn run' src` or `rg --files -g '*.rs'` | Use native ripgrep for ignore-aware discovery. Use the project's syntax search, such as `ast-grep`, for code structure. |
+| Include hidden and ignored files | `jutils find src -name '*.rs' -type f` | This skips symlink targets. Omit `-type f` to include matching directories and links. Append `-print0` for NUL delimiters. Use native `find` for pruning or richer globs. |
+| Search a known file | `jutils batch rg -nF 'fn run' src/files.rs` | This uses one explicit stage with the batch exit and pipe rules. Use ripgrep directly for regexes, configuration, binary detection, multiple files or a consumer that can close the pipe. |
+| Inspect a match with context | `jutils grep -Fn 'fn run' src/files.rs` then `jutils pipe nl -ba src/files.rs :: sed -n 40,75p` | The excerpt keeps original line numbers. Use `cat -n` in place of `nl -ba` for BSD cat numbering. |
+| Check paths and links | `jutils pwd -P`, `jutils realpath src`, `jutils readlink .claude/skills/jutils` | Use `pwd -L` for a logical path. `realpath` resolves an existing path. `readlink` reports the stored target and `-n` omits the newline. |
+| Inspect a build log | `jutils tail -n 40 build.log` or `jutils awk 'END {print NR}' build.log` | AWK counts a final unterminated record. `wc -l` counts LF bytes. Use native `tail -f` for a live stream. |
+
+## When to use the shell or the original tool
+
+Use the shell's own `pwd`, `cd`, `command -v`, `test` and globbing for shell state or a single check. A batch becomes useful when several external reads can share stdout. Use `git ls-files` for tracked files and `git ls-tree` for committed contents. A physical `find` can visit ignored files and untracked build outputs.
+
+Keep `du`, `df`, `file`, `jq`, compilers, package managers and tests with their own implementations. Preserve environment, approvals and working directory for writes, network access and any command that may run project code. Never feed a filename list into a shell as source. For arbitrary names, keep NUL separators end to end.
+
+## Review a change
+
+Keep Git separate. This batch reports paths, byte sizes and modification times in epoch seconds, then a directory and two names without extensions. Use `stat -f %i` for inodes and `basename -a` to keep extensions.
+
+```sh
+git status --porcelain
+git diff -- src/main.rs
+LC_ALL=C jutils batch stat -f '%N %z %m' src/main.rs src/files.rs ::: \
+  dirname src/main.rs ::: basename -s .rs src/main.rs src/files.rs
+```
+
+**A batch stops at the first nonzero status** and joins stdout without separators. A grep miss returns 1. An unavailable stage returns 2. Preserve earlier results and retry only the affected read. Standalone commands can run native tools with their usual side effects. Respect approvals for every operation.
+
+`LC_ALL=C jutils pipe grep -aF ERROR build.log :: wc -l` treats binary data as text and succeeds on zero matches. Check stderr. To propagate search failures, use `pipefail` and pass the path as data.
+
+```sh
+LC_ALL=C jbash -o pipefail -c 'grep -aF ERROR "$1" | wc -l' inspect ./build.log
+```
+
+## What the repositories exercise
+
+| Source | Routing decision |
+| --- | --- |
+| [JUtils agent sequence](../bench/plans.rs) and [command cases](../bench/cases.rs) | Git status and diff precede grep, head, sed, cut, tail, find and a count pipeline. Git handles repository semantics. Batch only compatible reads with shared failure behavior. |
+| [JBash agent workload](https://github.com/JudeMurphy/JBash/blob/main/bench/cases.rs) | Use a shell for conditional execution, `grep` into `head` and `find` into `sort`. Preserve the interpreter declared by the [JUtils release script](../scripts/release.sh) and [JTerm build checks](https://github.com/JudeMurphy/JTerm/blob/main/Tests/Build.sh). |
+| [Combined Mac test](../tests/mac_suite.rs) | JTerm hosts a shell, JBash handles branching and arrays, and JUtils writes captured output. Use ⌘F to search retained terminal rows. Verify results with the runner's exit status, stderr and saved output. |

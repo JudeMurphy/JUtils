@@ -19,6 +19,56 @@ pub const COMMANDS: Cases = &[
     ("awk", &["awk", "{print $1}", "code"]),
 ];
 
+pub const TRAVERSAL: Cases = &[
+    ("pwd", &["pwd", "-P"]),
+    ("realpath", &["realpath", "code.link"]),
+    ("readlink", &["readlink", "code.link"]),
+    ("stat", &["stat", "-f", "%z", "code"]),
+    ("dirname", &["dirname", "tree/file123.rs"]),
+    ("basename", &["basename", "-s", ".rs", "tree/file123.rs"]),
+    ("ls-all", &["ls", "-a", "tree"]),
+    ("nl", &["nl", "-ba", "code"]),
+    ("rg", &["batch", "rg", "-nF", "needle", "logs"]),
+    (
+        "find-small",
+        &["find", "tree", "-type", "f", "-name", "*.rs"],
+    ),
+    (
+        "find-source",
+        &["find", "project", "-name", "*.rs", "-type", "f"],
+    ),
+    (
+        "find-manifest",
+        &["find", "project", "-type", "f", "-name", "Cargo.toml"],
+    ),
+    (
+        "cat-window",
+        &[
+            "pipe",
+            "cat",
+            "-n",
+            "logs",
+            "::",
+            "sed",
+            "-n",
+            "1900000,1900020p",
+        ],
+    ),
+    (
+        "nl-window",
+        &[
+            "pipe",
+            "nl",
+            "-ba",
+            "logs",
+            "::",
+            "sed",
+            "-n",
+            "1900000,1900020p",
+        ],
+    ),
+];
+
 pub const READS: Cases = &[
     ("status", &["status", "--porcelain"]),
     ("diff", &["diff", "--", "code"]),
@@ -26,6 +76,10 @@ pub const READS: Cases = &[
     ("show", &["show", "HEAD:code"]),
     ("grep", &["grep", "-F", "needle", "--", "code"]),
     ("cat-file", &["cat-file", "-p", "HEAD:code"]),
+    ("root", &["-C", "tree", "rev-parse", "--show-toplevel"]),
+    ("tracked", &["-C", "tree", "ls-files"]),
+    ("tree", &["--no-pager", "ls-tree", "--name-only", "HEAD"]),
+    ("blame", &["blame", "-L", "1,20", "HEAD", "--", "code"]),
 ];
 
 pub const COUNTERS: Cases = &[

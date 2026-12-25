@@ -43,6 +43,24 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
             File::create(dir.join(format!("tree/file{i:03}.rs")))?;
         }
     }
+    if needs("code.link") {
+        std::os::unix::fs::symlink("code", dir.join("code.link"))?;
+    }
+    if needs("project") {
+        for i in 0..128 {
+            let root = dir.join(format!("project/workspace_{}/crate{i:03}", i % 16));
+            fs::create_dir_all(&root)?;
+            for k in 0..128 {
+                let name = if k == 1 {
+                    "Cargo.toml".to_owned()
+                } else {
+                    let ext = if k % 4 == 0 { "rs" } else { "txt" };
+                    format!("module{k:03}.{ext}")
+                };
+                File::create(root.join(name))?;
+            }
+        }
+    }
     if needs("wide") {
         fs::create_dir(dir.join("wide"))?;
         for i in 0..8192 {
@@ -96,7 +114,8 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
             file.write_all(block.as_bytes())?;
         }
     }
-    let code_file = git || excerpts || needs("code") || needs("crlf") || needs("large");
+    let code_file =
+        git || excerpts || needs("code.link") || needs("code") || needs("crlf") || needs("large");
     if !code_file && !needs("logs") {
         return Ok(());
     }
@@ -191,23 +210,49 @@ fn which(bins: &[PathBuf], name: &str) -> Option<String> {
 
 fn utilities(suite: &str, cases: Cases, j: &str) -> Matrix {
     let bins = bins();
-    let mut result = vec![];
+    let mut result: Matrix = vec![];
     for &(name, cmd) in cases {
-        let tool = cmd[0];
-        let root = if matches!(tool, "ls" | "cat") {
+        let original = argv(cmd);
+        if let ["pipe", upstream, flag, path, "::", "sed", "-n", script] = cmd {
+            let mut variants = vec![("JUtils", [argv(&[j]), original].concat())];
+            let source = if *upstream == "cat" {
+                "/bin/cat"
+            } else {
+                "/usr/bin/nl"
+            };
+            variants.push((
+                "BSD",
+                argv(&[source, flag, path, "|", "/usr/bin/sed", "-n", script]),
+            ));
+            if let (Some(tool), Some(sed)) =
+                (which(&bins, &format!("g{upstream}")), which(&bins, "gsed"))
+            {
+                variants.push(("GNU", argv(&[&tool, flag, path, "|", &sed, "-n", script])));
+            }
+            result.push((name.into(), variants));
+            continue;
+        }
+        let cmd = cmd.strip_prefix(&["batch"]).unwrap_or(cmd);
+        let tool = if cmd[0] == "rg" { "grep" } else { cmd[0] };
+        let root = if matches!(tool, "ls" | "cat" | "pwd" | "realpath") {
             "/bin"
         } else {
             "/usr/bin"
         };
         let mut bsd = argv(cmd);
         bsd[0] = format!("{root}/{tool}");
-        let mut variants = vec![("BSD", bsd), ("JUtils", [argv(&[j]), argv(cmd)].concat())];
+        let mut variants = vec![("BSD", bsd), ("JUtils", [argv(&[j]), original].concat())];
         // GNU and uutils pad the count to a different width than BSD uniq.
         if suite != "--extra" && !cmd.starts_with(&["uniq", "-c"]) {
             if tool != "wc" {
                 for (label, prefix) in [("GNU", "g"), ("uutils", "uu-")] {
                     if let Some(path) = which(&bins, &format!("{prefix}{tool}")) {
-                        variants.push((label, [vec![path], argv(&cmd[1..])].concat()));
+                        let args = if name == "stat" {
+                            argv(&["-c", "%s", "code"])
+                        } else {
+                            argv(&cmd[1..])
+                        };
+                        variants.push((label, [vec![path], args].concat()));
                     }
                 }
             }
@@ -227,26 +272,58 @@ fn utilities(suite: &str, cases: Cases, j: &str) -> Matrix {
             if tool == "find"
                 && let Some(fd) = which(&bins, "fd")
             {
-                variants.push((
-                    "fd",
-                    argv(&[
-                        &fd,
-                        "-j1",
-                        "--hidden",
-                        "--no-ignore",
-                        "--color",
-                        "never",
-                        "--max-depth",
-                        "1",
-                        "--type",
-                        "f",
-                        ".",
-                        cmd[1],
-                    ]),
-                ));
+                let mut plan = argv(&[
+                    &fd,
+                    "-j1",
+                    "--hidden",
+                    "--no-ignore",
+                    "--color",
+                    "never",
+                    "--type",
+                    "f",
+                ]);
+                if suite == "--traversal" {
+                    let pattern = if name == "find-manifest" {
+                        r"^Cargo\.toml$"
+                    } else {
+                        r"\.rs$"
+                    };
+                    plan.extend(argv(&["--case-sensitive", pattern, cmd[1]]));
+                } else {
+                    plan.extend(argv(&["--max-depth", "1", ".", cmd[1]]));
+                }
+                variants.push(("fd", plan));
             }
         }
         result.push((name.into(), variants));
+    }
+    if suite == "--traversal" {
+        let mut variants = vec![];
+        for label in ["BSD", "GNU", "uutils", "JUtils"] {
+            let batch = label == "JUtils";
+            let mut plan = if batch { argv(&[j, "batch"]) } else { vec![] };
+            let mut stages = 0;
+            for (name, choices) in &result {
+                if !matches!(
+                    name.as_str(),
+                    "pwd" | "realpath" | "readlink" | "stat" | "dirname" | "basename"
+                ) {
+                    continue;
+                }
+                let Some((_, args)) = choices.iter().find(|(key, _)| *key == label) else {
+                    break;
+                };
+                if stages > 0 {
+                    plan.push(if batch { ":::".into() } else { ";".into() });
+                }
+                plan.extend_from_slice(&args[usize::from(batch)..]);
+                stages += 1;
+            }
+            if stages == 6 {
+                variants.push((label, plan));
+            }
+        }
+        result.push(("inspect".into(), variants));
     }
     result
 }
@@ -360,6 +437,7 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
             "--excerpts" => EXCERPTS,
             "--lookups" => LOOKUPS,
             "--lengths" => LENGTHS,
+            "--traversal" => TRAVERSAL,
             "--filters" => FILTERS,
             "--large" => LARGE,
             "--scans" => SCANS,
@@ -515,6 +593,30 @@ fn dense_counter_only_creates_its_input() {
     )
     .unwrap();
     assert_eq!(String::from_utf8(count).unwrap().trim(), "41943040");
+}
+
+#[test]
+fn inspection_batch_is_six_ordered_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Settings::parse(
+        ["--traversal", "--only", "inspect"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let plans = matrix(&cfg, dir.path(), "jutils").unwrap();
+    assert_eq!(plans.len(), 1);
+    let steps = |label| &plans[0].1.iter().find(|(k, _)| *k == label).unwrap().1;
+    assert_eq!(steps("BSD").split(|s| s == ";").count(), 6);
+    assert_eq!(steps("JUtils").split(|s| s == ":::").count(), 6);
+    assert!(dir.path().join("code.link").is_file());
+    assert_eq!(
+        verify(steps("BSD"), dir.path(), "/dev/null")
+            .unwrap()
+            .split(|&b| b == b'\n')
+            .count(),
+        7
+    );
 }
 
 #[test]

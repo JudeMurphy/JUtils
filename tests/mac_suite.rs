@@ -50,6 +50,8 @@ fn mac_suite() {
             .unwrap()
             .success()
     );
+    fs::create_dir_all(work.join("packages/app/src")).unwrap();
+    fs::write(work.join("packages/app/src/lib.rs"), b"pub fn run() {}\n").unwrap();
     fs::write(work.join("data"), b"p:foo\np:bar\np:foo\n").unwrap();
     fs::write(
         work.join(".zshrc"),
@@ -64,6 +66,9 @@ test -t 1
 test "$TERM_PROGRAM" = JTerm
 cd "$ZDOTDIR"
 test -f data
+set -- packages/*/src/*.rs
+[[ $# == 1 && $1 == packages/app/src/lib.rs ]] || exit 1
+source_path=$1
 path=src/example.rs
 case "$path" in src/*.rs) echo "$path" > matched ;; *) exit 1 ;; esac
 report=""
@@ -80,7 +85,10 @@ set -- "${rows[@]:1:2}"
 LC_ALL=C "$JUTILS" batch grep -vn foo data ::: cut -c 3- data ::: \
     head -c 2 data ::: tail -c 4 data ::: sed -n 2p data ::: grep -cv '^$' data ::: \
     awk '!seen[$0]++' data ::: awk -F: 'NR==2 {print $2}' data ::: \
-    awk -F: '$2 == "foo" {print NR}' data ::: awk 'length($0)>4 {print NR}' data > result
+    awk -F: '$2 == "foo" {print NR}' data ::: awk 'length($0)>4 {print NR}' data ::: \
+    dirname "$path" ::: basename -s .rs "$path" ::: stat -f %z data ::: \
+    pipe nl -ba data :: sed -n 2p ::: find packages -name '*.rs' -type f ::: \
+    rg -nF 'fn run' "$source_path" > result
 cat result
 "#,
     )
@@ -106,6 +114,6 @@ cat result
     assert_eq!(fs::read(work.join("matched")).unwrap(), b"src/example.rs\n");
     assert_eq!(
         fs::read(work.join("result")).unwrap(),
-        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n3\np:foo\np:bar\nbar\n1\n3\n1\n2\n3\n"
+        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n3\np:foo\np:bar\nbar\n1\n3\n1\n2\n3\nsrc\nexample\n18\n     2\tp:bar\npackages/app/src/lib.rs\n1:pub fn run() {}\n"
     );
 }
