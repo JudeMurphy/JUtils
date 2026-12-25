@@ -47,7 +47,7 @@ pub fn number(s: &str) -> Option<usize> {
 
 pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     match (tool, args) {
-        ("ls", ["-1", path])
+        ("ls", [flags @ ("-1" | "-1A" | "-A1"), path])
             if c && [
                 "CLICOLOR",
                 "CLICOLOR_FORCE",
@@ -58,10 +58,27 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             .iter()
             .all(|k| env::var_os(k).is_none()) =>
         {
-            directory(path, true, out)
+            directory(path, true, flags.contains('A'), out)
         }
-        ("find", [path, "-maxdepth", "1", "-type", "f", "-print"]) if c => {
-            directory(path, false, out)
+        (
+            "find",
+            [path, "-maxdepth", "1", "-type", "f", "-print"]
+            | [path, "-maxdepth", "1", "-type", "f"],
+        ) if c => directory(path, false, true, out),
+        ("tr", ["a-z", "A-Z"] | ["A-Z", "a-z"])
+            if c && fs::metadata("/dev/fd/0").ok()?.is_file() =>
+        {
+            Some(
+                blocks(io::stdin().lock(), |buf| {
+                    if args[0] == "a-z" {
+                        buf.make_ascii_uppercase();
+                    } else {
+                        buf.make_ascii_lowercase();
+                    }
+                    out.write_all(buf)
+                })
+                .map(|_| 0),
+            )
         }
         ("tr", [from, to])
             if c && literal(from) && literal(to) && fs::metadata("/dev/fd/0").ok()?.is_file() =>
@@ -83,7 +100,29 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 .map(|_| 0),
             )
         }
+        ("cat", ["-n", path]) => {
+            let mut n = 0u64;
+            let mut start = true;
+            Some(
+                blocks(regular(path)?, |buf| {
+                    for row in records::split(buf) {
+                        if start {
+                            n += 1;
+                            write!(out, "{n:6}\t")?;
+                        }
+                        out.write_all(row)?;
+                        start = row.ends_with(b"\n");
+                    }
+                    Ok(())
+                })
+                .map(|_| 0),
+            )
+        }
         ("cat", [path]) => Some(io::copy(&mut regular(path)?, out).map(|_| 0)),
+        ("wc", [path]) if c && !path.starts_with('-') => {
+            Some(count(regular(path)?, "-lwc", Some(path), out))
+        }
+        ("wc", ["-w", path]) if c => Some(count(regular(path)?, "-w", Some(path), out)),
         ("wc", [flag @ ("-l" | "-c" | "-lc" | "-cl"), path]) => {
             let file = regular(path)?;
             if *flag == "-c" {
@@ -142,13 +181,32 @@ pub fn blocks(
 fn count(input: impl Read, flag: &str, path: Option<&str>, out: &mut impl Write) -> io::Result<u8> {
     let mut n = 0u64;
     let mut bytes = 0u64;
+    let mut words = 0u64;
+    let count_words = flag.contains('w');
+    let mut prev_space = true;
+    let space = |x: u8| x == b' ' || x.wrapping_sub(b'\t') < 5;
     blocks(input, |buf| {
         bytes += buf.len() as u64;
-        n += memchr_iter(b'\n', buf).count() as u64;
+        if flag != "-w" {
+            n += memchr_iter(b'\n', buf).count() as u64;
+        }
+        if count_words {
+            words += u64::from(prev_space && !space(buf[0]));
+            words += buf
+                .windows(2)
+                .filter(|p| space(p[0]) & !space(p[1]))
+                .count() as u64;
+            prev_space = space(buf[buf.len() - 1]);
+        }
         Ok(())
     })?;
-    write!(out, " {n:7}")?;
-    if flag != "-l" {
+    if flag != "-w" {
+        write!(out, " {n:7}")?;
+    }
+    if count_words {
+        write!(out, " {words:7}")?;
+    }
+    if flag.contains('c') {
         write!(out, " {bytes:7}")?;
     }
     if let Some(path) = path {
@@ -169,19 +227,29 @@ fn lines(
     if tail {
         let len = f.seek(SeekFrom::End(0))?;
         let mut pos = len;
-        'scan: while pos > 0 {
+        while pos > 0 {
             let n = pos.min(BLOCK as u64) as usize;
             pos -= n as u64;
             f.seek(SeekFrom::Start(pos))?;
             f.read_exact(&mut buf[..n])?;
-            for i in memchr_iter(b'\n', &buf[..n]).rev() {
-                if pos + i as u64 + 1 == len {
+            if pos + n as u64 == len && buf[n - 1] == b'\n' {
+                end += 1;
+            }
+            // Count whole blocks in bulk, then locate the exact boundary in one block.
+            let breaks = memchr_iter(b'\n', &buf[..n]);
+            if end > 128 {
+                let count = breaks.clone().count();
+                if count < end {
+                    end -= count;
                     continue;
                 }
+            }
+            for i in breaks.rev() {
                 end -= 1;
                 if end == 0 {
-                    pos += i as u64 + 1;
-                    break 'scan;
+                    out.write_all(&buf[i + 1..n])?;
+                    io::copy(f, out)?;
+                    return Ok(0);
                 }
             }
         }
@@ -193,6 +261,17 @@ fn lines(
             let n = f.read(&mut buf)?;
             if n == 0 {
                 break;
+            }
+            // Only blocks straddling a range boundary need individual offsets.
+            if end - line >= 128 {
+                let after = line + memchr_iter(b'\n', &buf[..n]).count();
+                if after < start || (line >= start && after <= end) {
+                    if line >= start {
+                        out.write_all(&buf[..n])?;
+                    }
+                    line = after;
+                    continue;
+                }
             }
             let mut from = if line >= start { 0 } else { n };
             let mut to = n;
@@ -215,7 +294,7 @@ fn lines(
     Ok(0)
 }
 
-fn directory(path: &str, ls: bool, out: &mut impl Write) -> Outcome {
+fn directory(path: &str, ls: bool, hidden: bool, out: &mut impl Write) -> Outcome {
     if path.starts_with(['-', '!', '('])
         || path.ends_with('/')
         || !fs::symlink_metadata(path).ok()?.is_dir()
@@ -227,7 +306,7 @@ fn directory(path: &str, ls: bool, out: &mut impl Write) -> Outcome {
         let entry = entry.ok()?;
         let name = entry.file_name();
         if if ls {
-            !name.as_bytes().starts_with(b".")
+            hidden || !name.as_bytes().starts_with(b".")
         } else {
             entry.file_type().ok()?.is_file()
         } {

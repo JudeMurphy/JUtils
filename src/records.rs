@@ -1,5 +1,5 @@
 use crate::files::{Outcome, blocks, number, regular};
-use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
+use memchr::{memchr, memchr_iter, memchr2, memmem::Finder, memrchr};
 use std::{
     env,
     fs::File,
@@ -30,7 +30,17 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 Some(grep(&text[..], finder, mode, out))
             }
         }
-        ("cut", ["-d", sep, "-f", field, path]) if sep.len() == 1 && *sep != "\n" => {
+        ("cut", [options @ .., path]) => {
+            let (sep, field) = match options {
+                ["-d", sep, "-f", field] => (*sep, *field),
+                ["-f", field] => ("\t", *field),
+                [delim, field] => (delim.strip_prefix("-d")?, field.strip_prefix("-f")?),
+                [field] => ("\t", field.strip_prefix("-f")?),
+                _ => return None,
+            };
+            if sep.len() != 1 || sep == "\n" {
+                return None;
+            }
             let field = number(field)?;
             if field > 2048 {
                 return None;
@@ -48,23 +58,41 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
         }
         ("sort", [path]) | ("sort", ["-r", path]) => {
             let data = text(regular(path)?)?;
-            if memchr_iter(b'\n', &data).count() > 500_000 {
+            let count = memchr_iter(b'\n', &data).count();
+            if count > 1_000_000 {
                 return None;
             }
-            let mut lines: Vec<_> = split(&data).map(body).collect();
-            lines.sort_unstable();
-            if args.len() == 2 {
-                lines.reverse();
+            // Sample first so high-cardinality inputs can keep the smaller line index.
+            let sample: Vec<_> = split(&data).map(body).take(129).collect();
+            if sample.windows(2).filter(|p| p[0] == p[1]).count() >= 32 {
+                let mut runs = Vec::with_capacity(count / 2 + 1);
+                for row in split(&data).map(body) {
+                    if let Some((last, n)) = runs.last_mut()
+                        && *last == row
+                    {
+                        *n += 1;
+                    } else {
+                        runs.push((row, 1));
+                    }
+                }
+                runs.sort_unstable_by_key(|r| r.0);
+                if args.len() == 2 {
+                    runs.reverse();
+                }
+                Some(write_lines(
+                    runs.into_iter()
+                        .flat_map(|(row, n)| std::iter::repeat_n(row, n)),
+                    out,
+                ))
+            } else {
+                let mut lines = Vec::with_capacity(count + 1);
+                lines.extend(split(&data).map(body));
+                lines.sort_unstable();
+                if args.len() == 2 {
+                    lines.reverse();
+                }
+                Some(write_lines(lines.into_iter(), out))
             }
-            Some(
-                lines
-                    .into_iter()
-                    .try_for_each(|line| {
-                        out.write_all(line)?;
-                        out.write_all(b"\n")
-                    })
-                    .map(|_| 0),
-            )
         }
         ("uniq", [path]) | ("uniq", ["-c", path]) => {
             let data = text(regular(path)?)?;
@@ -74,14 +102,23 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     }
 }
 
+fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) -> io::Result<u8> {
+    for line in lines {
+        out.write_all(line)?;
+        out.write_all(b"\n")?;
+    }
+    Ok(0)
+}
+
 // These BSD tools have different NUL conventions. Decide before emitting a byte.
 fn text(f: File) -> Option<Vec<u8>> {
-    const MAX: u64 = 8 * 1024 * 1024;
+    const MAX: u64 = 32 * 1024 * 1024;
     let size = f.metadata().ok()?.len();
     if size > MAX {
         return None;
     }
-    let mut data = Vec::with_capacity(size as usize + 1);
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize + 1).ok()?;
     f.take(MAX + 1).read_to_end(&mut data).ok()?;
     (data.len() <= MAX as usize && memchr(0, &data).is_none()).then_some(data)
 }
@@ -90,7 +127,7 @@ fn body(row: &[u8]) -> &[u8] {
     row.strip_suffix(b"\n").unwrap_or(row)
 }
 
-fn split(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn split(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut next = 0;
     memchr_iter(b'\n', data)
         .map(|i| i + 1)
@@ -132,6 +169,9 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
 
 fn cut(input: File, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u8> {
     chunks(input, |buf| {
+        if memchr(sep, buf).is_none() {
+            return out.write_all(buf);
+        }
         for row in split(buf) {
             let line = body(row);
             let mut delimiters = memchr_iter(sep, line).peekable();
@@ -271,11 +311,20 @@ fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) 
 
 fn awk(data: &[u8], field: usize, out: &mut impl Write) -> io::Result<u8> {
     for row in split(data) {
-        let word = body(row)
-            .split(|x| matches!(x, b' ' | b'\t'))
-            .filter(|s| !s.is_empty())
-            .nth(field - 1);
-        out.write_all(word.unwrap_or_default())?;
+        let mut line = body(row);
+        for i in 1..=field {
+            while matches!(line.first(), Some(b' ' | b'\t')) {
+                line = &line[1..];
+            }
+            if line.is_empty() {
+                break;
+            }
+            let end = memchr2(b' ', b'\t', line).unwrap_or(line.len());
+            if i == field {
+                out.write_all(&line[..end])?;
+            }
+            line = &line[end..];
+        }
         out.write_all(b"\n")?;
     }
     Ok(0)

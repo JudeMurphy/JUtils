@@ -51,6 +51,27 @@ READS = dict(
     **{"cat-file": ["-p", "HEAD:code"]},
 )
 
+# Keep newly accelerated forms separate from the established workloads.
+EXTRA = {
+    "grep-count": ["grep", "-Fc", "needle", "large"],
+    "cut-attached": ["cut", "-d:", "-f2", "code"],
+    "head-deep": ["head", "-n", "450000", "large"],
+    "tail-deep": ["tail", "-n", "450000", "large"],
+    "cat-number": ["cat", "-n", "code"],
+    "sed-deep": ["sed", "-n", "450000,450001p", "large"],
+    "ls-all": ["ls", "-1A", "wide"],
+    "find-default": ["find", "wide", "-maxdepth", "1", "-type", "f"],
+    "wc-words": ["wc", "-w", "code"],
+    "wc-default": ["wc", "code"],
+    "sort-large": ["sort", "large"],
+    "uniq-large": ["uniq", "large"],
+    "tr-upper": ["tr", "a-z", "A-Z"],
+    "awk-large": ["awk", "{print $1}", "large"],
+    "head-dense": ["head", "-n", "9000000", "lines"],
+    "tail-dense": ["tail", "-n", "9000000", "lines"],
+    "sed-dense": ["sed", "-n", "9000000,9000100p", "lines"],
+}
+
 
 def fixture():
     Path("tree").mkdir()
@@ -212,7 +233,15 @@ def run(args, writer):
             }
             for cmd in ("grep", "cut", "tr", "sed")
         }
-    if not args.large:
+    elif args.extra:
+        Path("wide").mkdir()
+        for i in range(8192):
+            Path(f"wide/module_{i}.rs").touch()
+        matrix = {
+            name: {"BSD": [matrix[tool]["BSD"][0], *argv], "JUtils": [J, tool, *argv]}
+            for name, (tool, *argv) in EXTRA.items()
+        }
+    else:
         reads = ["grep", "head", "sed", "cut", "tail", "find", "pipeline"]
 
         def join(names, variant):
@@ -245,15 +274,22 @@ def run(args, writer):
                 join(git, git_variant) + [";"] + matrix["files"][file_variant]
             )
     if args.baseline:
-        for name, variants in matrix.items():
-            if name in ("tr", "large-tr", "files", "sequence"):
-                variants["previous"] = [
-                    str(args.baseline) if x == J else x for x in variants["JUtils"]
-                ]
+        for variants in matrix.values():
+            for label, old in (
+                ("JUtils", "previous"),
+                ("batch", "previous-batch"),
+                ("pass", "previous-pass"),
+            ):
+                if label in variants:
+                    variants[old] = [
+                        str(args.baseline) if x == J else x for x in variants[label]
+                    ]
 
     rng = random.Random(431)
     for name, variants in matrix.items():
-        input_file = {"tr": "code", "large-tr": "large"}.get(name, "/dev/null")
+        input_file = {"tr": "code", "tr-upper": "code", "large-tr": "large"}.get(
+            name, "/dev/null"
+        )
         if args.only and name not in args.only and "sequence" not in args.only:
             continue
         first = {}
@@ -311,7 +347,13 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", nargs="+", type=int, default=[1, 8, 16, 30])
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--large", action="store_true")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--large", action="store_true")
+    suite.add_argument(
+        "--extra",
+        action="store_true",
+        help="Additional flags, large records and deep ranges",
+    )
     parser.add_argument(
         "--baseline", type=Path, help="Previous JUtils binary for paired comparisons"
     )

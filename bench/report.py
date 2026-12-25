@@ -2,6 +2,9 @@
 
 import csv
 from pathlib import Path
+from shlex import join
+
+from run import EXTRA
 
 HERE = Path(__file__).resolve().parent
 
@@ -12,7 +15,10 @@ def load(filename):
 
 
 rows = load("m4.csv") + load("m4-large.csv")
-data = {(r["case"], r["variant"], int(r["jobs"])): r for r in rows}
+data = {
+    (r["case"], r["variant"], int(r["jobs"])): r
+    for r in rows + load("m4-extra.csv") + load("m4-parallel.csv")
+}
 
 
 def rate(name, label, jobs=1):
@@ -104,10 +110,10 @@ for jobs in (1, 8, 16, 30):
             str(jobs),
             *(
                 f"{rate('sequence', v, jobs):.2f}"
-                for v in ("BSD", "direct", "previous", "JUtils", "batch")
+                for v in ("BSD", "direct", "previous-batch", "JUtils", "batch")
             ),
             factor("sequence", "BSD", jobs, "batch"),
-            factor("sequence", "previous", jobs, "batch"),
+            factor("sequence", "previous-batch", jobs, "batch"),
             f"{float(r['p95_ms']):.1f} ms",
             f"{float(r['mean_cpu_ms']):.1f} ms",
             f"{int(r['max_rss_bytes']) / 2**20:.1f} MiB",
@@ -118,7 +124,7 @@ table(
         "Jobs",
         "BSD + Apple Git",
         "BSD + Xcode Git",
-        "Previous",
+        "Previous batch",
         "Separate",
         "Batch",
         "vs Apple",
@@ -132,46 +138,78 @@ table(
 
 lines.extend(
     [
-        "### Changes since 59859f6",
+        "### Changes since f0bd2ba",
         "",
-        "Each ratio compares current throughput with the previous binary in the same benchmark run. The file rows isolate the seven commands that run after Git. The translation rows use the same `tr : ,` invocation on both versions.",
+        "Each ratio divides current throughput by previous JUtils throughput for **identical arguments and invocation modes**. A ratio below 1.00× is a regression in this run. Small differences can reflect noise. The Git rows use the Xcode and PATH wrappers respectively.",
         "",
     ]
 )
+repeat = {(r["case"], r["variant"]): r["per_sec"] for r in load("m4-repeat.csv")}
+comparisons = []
+for name in dict.fromkeys(r["case"] for r in rows):
+    comparisons.append((name, name, "JUtils", "previous"))
+    if name.startswith("git-"):
+        comparisons.append((name + " (PATH)", name, "pass", "previous-pass"))
+    if name in ("files", "sequence"):
+        comparisons.append((name + " (batch)", name, "batch", "previous-batch"))
 table(
     ["Workload", "1 job", "8 jobs", "16 jobs", "30 jobs"],
     [
         [
             label,
             *(
-                factor(name, "previous", j, key)
-                if (name, "previous", j) in data
-                else "—"
+                factor(name, old, j, key) if (name, old, j) in data else "—"
                 for j in (1, 8, 16, 30)
             ),
         ]
-        for label, name, key in [
-            ("File reads, separate", "files", "JUtils"),
-            ("File reads, batch", "files", "batch"),
-            ("Nine commands, separate", "sequence", "JUtils"),
-            ("Nine commands, batch", "sequence", "batch"),
-            ("tr, 1.75 MiB", "tr", "JUtils"),
-            ("tr, 28 MiB", "large-tr", "JUtils"),
-        ]
+        for label, name, key, old in comparisons
     ],
 )
 
-repeat = {r["variant"]: r for r in load("m4-tr-repeat.csv")}
-ratio = float(repeat["JUtils"]["per_sec"]) / float(repeat["previous"]["per_sec"])
 lines.extend(
     [
-        f"The 16-job `tr` ratio above was an outlier. A [longer repeat](bench/m4-tr-repeat.csv) with {int(repeat['JUtils']['samples']):,} invocations per variant measured **{ratio:.2f}×**. Use the repeat for that case.",
+        "The largest drops for individual utilities in the original 30-job run were `cat` and `grep`. A [longer run](bench/m4-repeat.csv) timed 2,100 invocations per build for each. "
+        + "It measured "
+        + " and ".join(
+            f"{float(repeat[name, 'JUtils']) / float(repeat[name, 'previous']):.2f}× for `{name}`"
+            for name in ("cat", "grep")
+        )
+        + " relative to the previous build.",
+        "",
+        "### Additional command forms",
+        "",
+        "The three rates and peak RSS use one job. The ratios compare current throughput with previous JUtils at each job count. Most of these forms previously delegated to BSD. The last three rows stress line counting with a newline-only file.",
         "",
     ]
 )
+table(
+    [
+        "Command",
+        "BSD/s",
+        "Previous/s",
+        "JUtils/s",
+        "1 job",
+        "8 jobs",
+        "16 jobs",
+        "30 jobs",
+        "Peak RSS",
+    ],
+    [
+        [
+            "`" + join(argv) + (" < code" if name == "tr-upper" else "") + "`",
+            *(value(name, v) for v in ("BSD", "previous", "JUtils")),
+            *(factor(name, "previous", j) for j in (1, 8, 16, 30)),
+            f"{int(data[name, 'JUtils', 1]['max_rss_bytes']) / 2**20:.1f} MiB",
+        ]
+        for name, argv in EXTRA.items()
+    ],
+)
 
+upper = {r["variant"]: float(r["per_sec"]) for r in load("m4-upper-repeat.csv")}
 lines.extend(
     [
+        f"The eight-job uppercase `tr` result was unusually low. A [repeat with 560 invocations per variant](bench/m4-upper-repeat.csv) measured {upper['JUtils'] / upper['previous']:.2f}× the previous throughput. The table retains the first run.",
+        "",
         "### Utility throughput",
         "",
         "The first five result columns are invocations per second at one job. Ratios compare JUtils to BSD at each concurrency. The search column uses ripgrep for grep and fd for find. A dash means no comparable measurement.",

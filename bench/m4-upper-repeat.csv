@@ -1,0 +1,4 @@
+case,variant,jobs,samples,first_ms,per_sec,p50_ms,p95_ms,mean_cpu_ms,max_rss_bytes
+tr-upper,BSD,8,560,50.0603,97.241,80.1562,89.0984,78.8452,1294336
+tr-upper,JUtils,8,560,1.6124,3299.468,2.091,3.3084,1.6272,1753088
+tr-upper,previous,8,560,52.8596,94.433,82.1257,89.9415,79.6487,1294336

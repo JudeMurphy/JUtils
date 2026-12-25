@@ -26,12 +26,18 @@ COMMANDS = [
     ["grep", "-aFc", "aa"],
     ["cut", "-d", ":", "-f", "2"],
     ["cut", "-d", ":", "-f", "1"],
+    ["cut", "-d:", "-f2"],
+    ["cut", "-f", "1"],
+    ["cut", "-f2"],
     ["head"],
     ["head", "-n", "2"],
     ["tail"],
     ["tail", "-n", "3"],
     ["cat"],
+    ["cat", "-n"],
     ["sed", "-n", "2,5p"],
+    ["wc"],
+    ["wc", "-w"],
     ["wc", "-l"],
     ["wc", "-c"],
     ["wc", "-cl"],
@@ -83,6 +89,8 @@ class Check(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.compare(cmd + ["in"])
         self.compare(["tr", "a", "Z"], redirect=True)
+        self.compare(["tr", "A-Z", "a-z"], redirect=True)
+        self.compare(["tr", "a-z", "A-Z"], redirect=True)
         self.compare(["wc", "-l"], redirect=True)
         status, text, err = invoke(["grep", "-aF", "a", "in"], self.cwd)
         pipe = [BIN, "pipe", "cat", "in", "::", "grep", "-aF", "a"]
@@ -143,7 +151,9 @@ class Check(unittest.TestCase):
             (self.cwd / name).symlink_to(dest)
             self.compare(["cat", name])
         for directory in [".", "sub", "dir", "gone", "sub/"]:
-            self.compare(["ls", "-1", directory])
+            for flag in ("-1", "-1A", "-A1"):
+                self.compare(["ls", flag, directory])
+            self.compare(["find", directory, "-maxdepth", "1", "-type", "f"])
             self.compare(["find", directory, "-maxdepth", "1", "-type", "f", "-print"])
         self.compare(["cat", "bad\udcff"])
         self.file.chmod(0)
@@ -160,9 +170,9 @@ class Check(unittest.TestCase):
             ["sed", "s/a/ä/"],
             ["awk", "{print NF}"],
             ["sort", "-u"],
-            ["wc", "-w"],
+            ["wc", "-m"],
             ["grep", "-i", "A"],
-            ["cat", "-n"],
+            ["cat", "-b"],
         ]:
             self.compare(cmd + ["in"])
         for cmd in COMMANDS:
@@ -211,6 +221,31 @@ class Check(unittest.TestCase):
             self.assertTrue(err)
             self.assertEqual(self.file.read_bytes(), payload)
 
+    def test_fast_forms_in_batch(self):
+        self.file.write_bytes(b"x\tone:a\nz\ttwo:b\n")
+        stages = [
+            ["cat", "-n", "in"],
+            ["wc", "in"],
+            ["wc", "-w", "in"],
+            ["cut", "-d:", "-f2", "in"],
+            ["cut", "-f2", "in"],
+            ["ls", "-1A", "."],
+            ["find", ".", "-maxdepth", "1", "-type", "f"],
+            ["tr", "a-z", "A-Z"],
+        ]
+        args = [BIN, "batch"]
+        expected = b""
+        for stage in stages:
+            if len(args) > 2:
+                args.append(":::")
+            args.extend(stage)
+            with self.file.open("rb") as f:
+                code, text, err = invoke(stage, self.cwd, f)
+            self.assertEqual((code, err), (0, b""))
+            expected += text
+        with self.file.open("rb") as f:
+            self.assertEqual(invoke(args, self.cwd, f), (0, expected, b""))
+
     def test_translation_boundaries(self):
         for n in (63, 64, 65, 131071, 131072, 131073):
             self.file.write_bytes(b"a" * (n - 1) + b"b")
@@ -243,6 +278,51 @@ class Check(unittest.TestCase):
         self.compare(["wc", "-c", "in"])
         self.file.write_bytes(b"changed")
         self.compare(["wc", "-l", "in"])
+
+    def test_blocks(self):
+        block = 128 * 1024
+        for suffix in (b"", b"\n"):
+            self.file.write_bytes(
+                b"x\n" * (block * 2) + b"y " * block + b"last" + suffix
+            )
+            for n in (128, 129, 65535, 65536, 65537, 131072, 300000):
+                for cmd in ("head", "tail"):
+                    self.compare([cmd, "-n", str(n), "in"])
+                self.compare(["sed", "-n", f"{n},{n + 130}p", "in"])
+            for cmd in (["cat", "-n"], ["wc"], ["wc", "-w"]):
+                self.compare([*cmd, "in"])
+        self.file.write_bytes(b" " * (block - 1) + b"aa\tb\vc\fd\r\ne")
+        self.compare(["wc", "in"])
+
+    def test_sort_runs(self):
+        for first in (b"a\n" * 129, b"b\na\n" * 65):
+            self.file.write_bytes(first + b"\n|\n\t\nx\nx\nxy\nx\n" * 1000 + b"x")
+            self.compare(["sort", "in"])
+            self.compare(["sort", "-r", "in"])
+
+        self.file.write_bytes(b"\n" * 1_000_000)
+        self.assertEqual(
+            invoke([BIN, "batch", "sort", "in"], self.cwd),
+            (0, self.file.read_bytes(), b""),
+        )
+        with self.file.open("ab") as f:
+            f.write(b"\n")
+        code, text, err = invoke([BIN, "batch", "sort", "in"], self.cwd)
+        self.assertEqual((code, text), (2, b""))
+        self.assertTrue(err)
+
+    def test_text_limit(self):
+        for size in (8 << 20, 32 << 20, (32 << 20) + 1):
+            self.file.write_bytes(b"x" * (size - 2) + b"a\n")
+            self.compare(["grep", "-Fc", "a", "in"])
+            code, text, err = invoke([BIN, "batch", "grep", "-Fc", "a", "in"], self.cwd)
+            if size <= 32 << 20:
+                self.assertEqual((code, text, err), (0, b"1\n", b""))
+            else:
+                self.assertEqual((code, text), (2, b""))
+                self.assertTrue(err)
+        self.file.write_bytes(b"x" * (9 << 20) + b"\0a\n")
+        self.compare(["grep", "-F", "a", "in"])
 
     def test_broken_pipe(self):
         self.file.write_bytes(b"ab\n" * 100000)
