@@ -1,5 +1,5 @@
 use crate::files::{Outcome, blocks, number, regular};
-use memchr::{memchr, memchr_iter, memchr2, memmem::Finder, memrchr};
+use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem::Finder, memrchr};
 use std::{
     env,
     fs::File,
@@ -13,12 +13,17 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 [] => "",
                 [
                     flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF"
-                    | "-c" | "-n"),
+                    | "-c" | "-n" | "-i" | "-in" | "-ni" | "-ic" | "-ci"),
                 ] => *flag,
                 _ => return None,
             };
             // Only a literal subset of BRE can use the fixed-string matcher.
             if !flag.contains('F') && !literal(needle) {
+                return None;
+            }
+            let ignore_case = flag.contains('i');
+            // Bound the work per candidate on repetitive inputs.
+            if ignore_case && needle.len() > 64 {
                 return None;
             }
             let finder = pattern(needle)?;
@@ -33,7 +38,10 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if flag.contains('a') {
                 return Some(grep(f, finder, mode, out));
             }
-            let mut search = Search::default();
+            let mut search = Search {
+                ignore_case,
+                ..Search::default()
+            };
             if matches!(mode, Mode::Count) {
                 // No output before EOF. Inspect chunks for NULs while counting.
                 if f.metadata().ok()?.len() > MAX_TEXT {
@@ -354,11 +362,28 @@ fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) 
 
 #[derive(Default)]
 struct Search {
+    ignore_case: bool,
     matches: u64,
     index: u64,
 }
 
 impl Search {
+    fn find(&self, finder: &Finder<'_>, buf: &[u8]) -> Option<usize> {
+        if !self.ignore_case {
+            return finder.find(buf);
+        }
+        // Only ASCII literals in the C locale reach this branch.
+        let needle = finder.needle();
+        let last = buf.len().checked_sub(needle.len())?;
+        let b = needle[0];
+        memchr2_iter(
+            b.to_ascii_lowercase(),
+            b.to_ascii_uppercase(),
+            &buf[..=last],
+        )
+        .find(|&i| buf[i..i + needle.len()].eq_ignore_ascii_case(needle))
+    }
+
     fn scan(
         &mut self,
         mut buf: &[u8],
@@ -366,12 +391,12 @@ impl Search {
         mode: Mode,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        while let Some(hit) = finder.find(buf) {
+        while let Some(hit) = self.find(finder, buf) {
             self.matches += 1;
             let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);
             if matches!(mode, Mode::Number) {
                 self.index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;
-                write!(out, "{}:", self.index)?;
+                write_number(out, self.index, 0, b':')?;
             }
             if matches!(mode, Mode::Print | Mode::Number) {
                 let start = memrchr(b'\n', &buf[..hit]).map_or(0, |i| i + 1);
@@ -437,6 +462,21 @@ fn awk(data: &[u8], sep: Option<u8>, field: usize, out: &mut impl Write) -> io::
     Ok(0)
 }
 
+// Decimal prefixes on every output line share one stack buffer and one write.
+pub fn write_number(out: &mut impl Write, mut n: u64, width: usize, suffix: u8) -> io::Result<()> {
+    let mut bytes = [b' '; 21];
+    bytes[20] = suffix;
+    let mut start = 20;
+    loop {
+        start -= 1;
+        bytes[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return out.write_all(&bytes[start.min(20 - width)..]);
+        }
+    }
+}
+
 fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
     let mut rows = split(data).peekable();
     while let Some(row) = rows.next() {
@@ -445,7 +485,7 @@ fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
             n += 1;
         }
         if count {
-            write!(out, "{n:4} ")?;
+            write_number(out, n, 4, b' ')?;
         }
         out.write_all(row)?;
     }

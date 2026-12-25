@@ -20,6 +20,9 @@ ENV = {
 }
 COMMANDS = [
     ["grep", "a"],
+    ["grep", "-i", "a"],
+    ["grep", "-ni", "A"],
+    ["grep", "-ic", "Ab"],
     ["grep", "-n", "a"],
     ["grep", "-c", "a"],
     ["grep", "-nF", "."],
@@ -98,6 +101,8 @@ class Check(unittest.TestCase):
         for cmd in COMMANDS:
             with self.subTest(cmd=cmd):
                 self.compare(cmd + ["in"])
+        self.compare(["tr", "-d", "a"], redirect=True)
+        self.compare(["tr", "-d", r"\000"], redirect=True)
         self.compare(["tr", "a", "Z"], redirect=True)
         self.compare(["tr", "A-Z", "a-z"], redirect=True)
         self.compare(["tr", "a-z", "A-Z"], redirect=True)
@@ -246,6 +251,8 @@ class Check(unittest.TestCase):
         stages = [
             ["grep", "one", "in"],
             ["grep", "-n", "one", "in"],
+            ["grep", "-in", "OnE", "in"],
+            ["grep", "-ci", "tWo", "in"],
             ["grep", "-c", "two", "in"],
             ["grep", "-nF", "one", "in"],
             ["grep", "-cF", "two", "in"],
@@ -369,6 +376,18 @@ class Check(unittest.TestCase):
             code, out, err = invoke([BIN, "batch", "grep", flag, "a", "in"], self.cwd)
             self.assertEqual((code, out), (2, b""))
             self.assertTrue(err)
+
+    def test_folded_literals_and_prefixes(self):
+        self.file.write_bytes(b"AaAaA\nAaB\nTT\n123_a-B\n\xc3\x89 aAb\nAA" + b"a"*65535)
+        for flag in ("-i", "-ni", "-in", "-ic", "-ci"):
+            for needle in ("aab", "aa", "123_A-b", "a"*64, "a"*65, "a.*", "É", ""):
+                self.compare(["grep", flag, needle, "in"])
+        self.file.write_bytes((b"A\r\n\tb\x00Z" * 32000) + b"\r")
+        for key in (r"\r", r"\n", r"\t", r"\000", "Z", "a-z", "[:digit:]"):
+            self.compare(["tr", "-d", key], redirect=True)
+        self.file.write_bytes(b"a\n"*10001 + b"b\n"*999 + b"c")
+        self.compare(["uniq", "-c", "in"])
+        self.compare(["cat", "-n", "in"])
 
     def test_broken_pipe(self):
         self.file.write_bytes(b"ab\n" * 100000)

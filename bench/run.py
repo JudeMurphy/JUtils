@@ -77,6 +77,16 @@ EXTRA = {
     "tail-dense": ["tail", "-n", "9000000", "lines"],
     "sed-dense": ["sed", "-n", "9000000,9000100p", "lines"],
 }
+FILTERS = {
+    "fold": ["grep", "-i", "NeEDLe", "code"],
+    "fold-count": ["grep", "-ic", "NeEDLe", "code"],
+    "fold-number": ["grep", "-in", "NeEDLe", "code"],
+    "number-all": ["grep", "-n", "module", "code"],
+    "number-cat": ["cat", "-n", "code"],
+    "count-uniq": ["uniq", "-c", "code"],
+    "delete": ["tr", "-d", ":"],
+    "strip-cr": ["tr", "-d", r"\r"],
+}
 SCANS = {
     "plain": ["needle", "code"],
     "number": ["-n", "needle", "code"],
@@ -266,13 +276,18 @@ def run(args, writer):
             }
             for name, argv in cases.items()
         }
-    elif args.records:
+    elif args.records or args.filters:
+        if args.filters:
+            Path("crlf").write_bytes(Path("code").read_bytes().replace(b"\n", b"\r\n"))
+        cases = FILTERS if args.filters else RECORDS
         matrix = {
             name: {
-                label: plan[: 2 if label == "JUtils" else 1] + argv
+                label: plan[: -len(COMMANDS[tool])] + argv
                 for label, plan in matrix[tool].items()
+                # GNU and uutils uniq use a wider count column.
+                if name != "count-uniq" or label in ("BSD", "JUtils")
             }
-            for name, (tool, *argv) in RECORDS.items()
+            for name, (tool, *argv) in cases.items()
         }
     elif args.extra:
         Path("wide").mkdir()
@@ -328,7 +343,7 @@ def run(args, writer):
 
     rng = random.Random(431)
     for name, variants in matrix.items():
-        input_file = {"tr": "code", "tr-upper": "code", "large-tr": "large"}.get(
+        input_file = {"tr": "code", "tr-upper": "code", "large-tr": "large", "delete": "code", "strip-cr": "crlf"}.get(
             name, "/dev/null"
         )
         if args.only and name not in args.only and "sequence" not in args.only:
@@ -389,6 +404,7 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=2)
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--filters", action="store_true")
     suite.add_argument("--scans", action="store_true")
     suite.add_argument("--words", action="store_true")
     suite.add_argument("--records", action="store_true")

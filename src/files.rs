@@ -80,6 +80,27 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 .map(|_| 0),
             )
         }
+        ("tr", ["-d", set]) if c && fs::metadata("/dev/fd/0").ok()?.is_file() => {
+            let byte = match *set {
+                "\\r" => b'\r',
+                "\\n" => b'\n',
+                "\\t" => b'\t',
+                "\\000" => 0,
+                s if literal(s) => s.as_bytes()[0],
+                _ => return None,
+            };
+            Some(
+                blocks(io::stdin().lock(), |buf| {
+                    let mut start = 0;
+                    for hit in memchr_iter(byte, buf) {
+                        out.write_all(&buf[start..hit])?;
+                        start = hit + 1;
+                    }
+                    out.write_all(&buf[start..])
+                })
+                .map(|_| 0),
+            )
+        }
         ("tr", [from, to])
             if c && literal(from) && literal(to) && fs::metadata("/dev/fd/0").ok()?.is_file() =>
         {
@@ -108,7 +129,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                     for row in records::split(buf) {
                         if start {
                             n += 1;
-                            write!(out, "{n:6}\t")?;
+                            records::write_number(out, n, 6, b'\t')?;
                         }
                         out.write_all(row)?;
                         start = row.ends_with(b"\n");

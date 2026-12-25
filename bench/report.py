@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 from shlex import join
 
-from run import EXTRA, RECORDS, SCANS, WORDS
+from run import EXTRA, FILTERS, RECORDS, SCANS, WORDS
 
 HERE = Path(__file__).resolve().parent
 
@@ -15,7 +15,7 @@ def load(filename):
 
 
 rows = load("m4.csv") + load("m4-large.csv") + load("m4-records.csv")
-scan_rows = []
+scan_rows = load('m4-filters.csv')
 for suite in ("scans", "words"):
     scan_rows += load(f"m4-{suite}.csv") + load(f"m4-{suite}-parallel.csv")
 data = {
@@ -32,10 +32,14 @@ def factor(name, base, jobs=1, key="JUtils"):
     return f"{rate(name, key, jobs) / rate(name, base, jobs):.2f}×"
 
 
-def best_factor(name, jobs=1):
+def best_rival(name, jobs):
     candidates = ("BSD", "GNU", "uutils", "rg", "fd")
     measured = [label for label in candidates if (name, label, jobs) in data]
-    return factor(name, max(measured, key=lambda label: rate(name, label, jobs)), jobs)
+    return max(measured, key=lambda label: rate(name, label, jobs))
+
+
+def best_factor(name, jobs=1):
+    return factor(name, best_rival(name, jobs), jobs)
 
 
 def value(name, label):
@@ -45,21 +49,21 @@ def value(name, label):
 def render_chart():
     # Use one zero-based scale for both series and all concurrency levels.
     jobs = (1, 8, 16, 30)
-    series = (("JUtils", "#52e4bc"), ("GNU", "#a3afff"))
-    peak = max(rate("count", key, n) for key, _ in series for n in jobs)
+    name = "strip-cr"
+    peak = max(rate(name, key, n) for n in jobs for key in ("JUtils", best_rival(name, n)))
     limit = 500 * (int(peak / 500) + 1)
     svg = [
         """<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
-<title id="title">grep -c on 1.75 MiB of source</title>
-<desc id="desc">Searches per second on Apple M4. Paired bars compare JUtils with GNU grep at 1, 8, 16 and 30 concurrent jobs.</desc>
+<title id="title">Removing carriage returns from CRLF text</title>
+<desc id="desc">Files per second on Apple M4. Paired bars compare JUtils with the fastest rival at 1, 8, 16 and 30 concurrent jobs.</desc>
 <rect width="1000" height="474" rx="18" fill="#101824"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
-<text x="34" y="48" font-size="28" font-weight="700">grep -c · 1.75 MiB of source</text>
-<text x="34" y="79" font-size="18" fill="#becadc">Searches per second · Higher is better</text>
+<text x="34" y="48" font-size="28" font-weight="700">tr -d · Remove carriage returns</text>
+<text x="34" y="79" font-size="18" fill="#becadc">Files per second · Higher is better</text>
 <rect x="578" y="35" width="15" height="15" rx="3" fill="#52e4bc"/>
 <rect x="578" y="64" width="15" height="15" rx="3" fill="#a3afff"/>
 <g font-size="18"><text x="605" y="49">JUtils on Apple M4</text>
-<text x="605" y="78">GNU grep 3.12</text></g>
+<text x="605" y="78">Fastest rival at each job count</text></g>
 <path d="M34 107H966" stroke="#374354"/>
 <g font-size="15" font-weight="600" letter-spacing="1.4" fill="#aabace">
 <text x="34" y="139">JOBS</text><text x="966" y="139" text-anchor="end">SPEEDUP</text></g>"""
@@ -74,20 +78,21 @@ def render_chart():
         svg.append(
             f'<text x="57" y="{y + 29}" text-anchor="middle" font-size="24" font-weight="600">{n}</text>'
         )
+        series = (("JUtils", "#52e4bc"), (best_rival(name, n), "#a3afff"))
         for j, (key, color) in enumerate(series):
-            value = rate("count", key, n)
+            value = rate(name, key, n)
             width = 685 * value / limit
             top = y + 26 * j
             svg.append(
                 f'<rect x="124" y="{top}" width="{width:.2f}" height="18" rx="4" fill="{color}"/>'
                 f'<text x="{134 + width:.2f}" y="{top + 16}" font-size="18" fill="{color}">{value:.2f}</text>'
             )
-        gain = factor("count", "GNU", n)
+        gain = best_factor(name, n)
         svg.append(
             f'<text x="966" y="{y + 30}" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">{gain}</text>'
         )
     svg.append("</g></svg>")
-    (HERE / "search.svg").write_text("\n".join(svg) + "\n")
+    (HERE / "filters.svg").write_text("\n".join(svg) + "\n")
 
 
 render_chart()
@@ -103,6 +108,28 @@ def table(headers, body):
     lines.append("")
 
 
+table(
+    ["Command", "BSD", "GNU", "uutils", "rg", "Previous", "JUtils", "vs best", "1 job", "8 jobs", "16 jobs", "30 jobs"],
+    [
+        [
+            "`" + join(argv) + "`",
+            *(value(name, v) for v in ("BSD", "GNU", "uutils", "rg", "previous", "JUtils")),
+            best_factor(name),
+            *(factor(name, "previous", n) for n in (1, 8, 16, 30)),
+        ]
+        for name, argv in FILTERS.items()
+    ],
+)
+lines.extend(
+    [
+        "## Earlier measurements at 9a52469",
+        "",
+        "The next table compares [9a52469](https://github.com/JudeMurphy/JUtils/commit/9a52469) with 06f9721. The last four columns report throughput relative to 06f9721. The 112 MiB log ran at one job only. Only BSD wc matched the output padding.",
+        "",
+        "[Search](bench/m4-scans.csv) · [Parallel search](bench/m4-scans-parallel.csv) · [Word counts](bench/m4-words.csv) · [Parallel word counts](bench/m4-words-parallel.csv) · [Chart](bench/search.svg)",
+        "",
+    ]
+)
 scans = []
 for tool, cases in (("grep", SCANS), ("wc", WORDS)):
     for name, argv in cases.items():

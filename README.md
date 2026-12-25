@@ -4,9 +4,9 @@
 
 [Quick start](#build-and-use) · [Command support](#compatibility) · [Agent setup](#git-and-agents) · [Benchmarks](#measurements) · [Reproduce the results](#how-to-reproduce)
 
-On an **M4 MacBook Air**, searching a 1.75 MiB source file with `grep -c needle` ran **6.74×** as fast as the previous JUtils and **5.71×** as fast as macOS grep. GNU grep led by 3%. Counting lines, words and bytes on a 112 MiB log ran **13.02×** as fast as macOS `wc`. [See all 12 comparisons](#measurements) or [explore the earlier 13-tool matrix](#utility-throughput).
+On an **M4 MacBook Air**, JUtils removed carriage returns from **578 files per second** at one job and **2,447 files per second** at 30 jobs. That’s **1.49×** and **2.39×** the fastest competing rate. Case-insensitive searches gained **16–17×** over the previous JUtils at one job. GNU grep remained faster. [See all eight comparisons](#measurements) or [explore the earlier 13-tool matrix](#utility-throughput).
 
-![JUtils and GNU grep throughput on the M4. JUtils reached 0.97×, 1.03×, 1.03× and 1.02× the GNU rate at 1, 8, 16 and 30 jobs.](bench/search.svg)
+![Removing carriage returns with JUtils versus the best rival at 1, 8, 16 and 30 jobs. Speedups were 1.49×, 2.37×, 2.44× and 2.39×.](bench/filters.svg)
 
 ## Build and use
 
@@ -67,7 +67,7 @@ The Rust paths below expect a single regular file or directory, non-terminal std
 | Command form | What runs in Rust |
 | --- | --- |
 | `grep -aF TEXT FILE` | Fixed nonempty literal without a leading dash or newline. Also `-Fa`, `-aFn`, `-aFc`. The `-F`, `-Fn`, `-nF`, `-Fc` and `-cF` forms require bounded text. |
-| `grep TEXT FILE` | Also `-n` and `-c`. On bounded text, a nonempty literal can contain ASCII letters, digits, spaces, underscores and hyphens, with no leading hyphen. |
+| `grep TEXT FILE` | Also `-n` and `-c`. On bounded text, a nonempty literal can contain ASCII letters, digits, spaces, underscores and hyphens, with no leading hyphen. For literals of at most 64 bytes, use `-i`, `-in`, `-ni`, `-ic` or `-ci` for ASCII case-insensitive matching. |
 | `cut -d : -f 2 FILE` | One non-LF byte delimiter, one field from 1 through 2048. Also `-d: -f2`, `-f 2` and `-f2` (default tab). |
 | `head [-n N] FILE`, `tail [-n N] FILE` | Positive decimal counts, default 10. Tail scans backward. Both count blocks for deep ranges. |
 | `cat [-n] FILE` | Byte copy or BSD line numbering, including blank lines |
@@ -79,6 +79,7 @@ The Rust paths below expect a single regular file or directory, non-terminal std
 | `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bounded text, at most 1,000,000 LF bytes, bytewise order |
 | `uniq [-c] FILE` | Adjacent equal lines in bounded text |
 | `tr : , < FILE` | Single literal byte to byte, or the exact ASCII pairs `a-z A-Z` and `A-Z a-z`, with regular stdin. |
+| `tr -d '\r' < FILE` | Delete one literal byte or `\r`, `\n`, `\t` or `\000` from regular stdin. Ranges and character classes use native tr. |
 | `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 on bounded text. Default whitespace or a single explicit `-F` separator from colon, comma, semicolon, vertical bar, slash or equals. Both `-F:` and `-F :` work. |
 
 **Bounded text** means at most 32 MiB with no NUL bytes. These commands can buffer the whole input per process to decide whether to delegate before emitting output. For counts, grep checks for NULs while scanning and waits for EOF before printing. Sort also allocates a line index. Directory listings accept up to 65,536 selected names. Non-UTF-8 arguments and special inputs generally use native tools.
@@ -138,6 +139,8 @@ For deep ranges, `head`, `tail` and `sed` count newlines in whole blocks and loc
 
 Word counting tracks the whitespace boundary between blocks and counts newlines in the same pass. It uses NEON on ARM64, SSE2 on x86_64 and a scalar loop for remaining bytes.
 
+Numbered output in `grep`, `cat` and `uniq` shares one decimal formatter. It preserves BSD spacing as counts grow past the minimum field width. Case-insensitive grep locates either case of the first byte and verifies the rest before accepting a match.
+
 Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
 
 </details>
@@ -146,17 +149,36 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 **Test machine** · Apple M4 MacBook Air (Mac16,13) · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · Xcode 26.4 · SDK 26.4
 
-Both universal builds ran their ARM64 slices on December 24, 2026. The [previous release](https://github.com/JudeMurphy/JUtils/commit/06f972160ee68bcd5f7ab403cc051ba0d9ef32a7) matched its published SHA-256. These results cover the changed search and word counting paths and a streaming control. **3× is a per-workload target.**
+Both universal builds ran their ARM64 slices on December 24, 2026. The [previous build](https://github.com/JudeMurphy/JUtils/commit/9a524696c9f3a08eb74564f3fd7227b3dbc198a8) matched its published SHA-256.
 
-### Search and word counts
+### Search, line numbers and byte deletion
 
-Plain, numbered and count-only literal searches improved **6.64–6.74×** at one job. On 28 MiB, `grep -Fc` cut peak child memory from **29.7 MiB to 1.7 MiB**. GNU grep won the single-job searches. Streaming `grep -aF` was essentially flat at one job and fell 2% at 30 jobs. Default `wc` reached 2.96× the previous speed on 112 MiB.
+The earlier JUtils delegated case-insensitive searches and byte deletion to macOS. The Rust paths improved those five workloads by **14.80–33.31×** across the four job counts. Formatting line numbers and counts improved the three existing paths by **1.07–1.21×**. No case reached 3× the fastest competing rate at one job.
 
-The first five values are invocations per second at one job. **vs best** divides JUtils throughput by the fastest competitor at one job. The final four ratios compare with the previous JUtils at each concurrency. Below 1× means slower. A dash marks an unmeasured case. `code` is 1.75 MiB, `large` is 28 MiB and `logs` is four copies of `large`. Only BSD wc matched the exact output padding. Timed output goes to `/dev/null`, which may let some tools skip work.
+The first six values are invocations per second at one job. **vs best** compares JUtils with the fastest measured rival at one job. The last four columns divide JUtils throughput by the previous JUtils rate at each concurrency. Below 1× means slower. A dash marks an unmeasured case.
 
-[Search](bench/m4-scans.csv) · [Parallel search](bench/m4-scans-parallel.csv) · [Word counts](bench/m4-words.csv) · [Parallel word counts](bench/m4-words-parallel.csv) · [Method and versions](#how-to-reproduce)
+Each command reads the same generated 1.75 MiB source file, except the carriage return test, which uses a 1.78 MiB CRLF copy. Both `tr` commands read from a regular file on stdin. The chart compares JUtils with GNU tr at one job and uutils tr at 8, 16 and 30. GNU and uutils `uniq -c` use different count padding and were excluded. The runner checks output bytes and exit status before timing fresh processes with output sent to `/dev/null`. A null sink may let some tools skip work.
+
+[All 152 measurements, including p95, CPU and peak memory](bench/m4-filters.csv) · [Reproduce the benchmarks](#how-to-reproduce)
 
 <!-- results -->
+
+| Command | BSD | GNU | uutils | rg | Previous | JUtils | vs best | 1 job | 8 jobs | 16 jobs | 30 jobs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `grep -i NeEDLe code` | 34.3 | 627.5 | — | 293.8 | 31.5 | 506.9 | 0.81× | 16.09× | 14.80× | 16.53× | 14.85× |
+| `grep -ic NeEDLe code` | 33.8 | 589.2 | — | 312.1 | 34.2 | 583.8 | 0.99× | 17.05× | 17.76× | 16.39× | 15.98× |
+| `grep -in NeEDLe code` | 33.6 | 624.9 | — | 297.2 | 33.0 | 533.2 | 0.85× | 16.14× | 15.20× | 14.84× | 15.42× |
+| `grep -n module code` | 131.7 | 648.2 | — | 211.9 | 430.4 | 475.0 | 0.73× | 1.10× | 1.07× | 1.11× | 1.07× |
+| `cat -n code` | 18.2 | 317.4 | 220.8 | — | 439.5 | 518.3 | 1.63× | 1.18× | 1.19× | 1.21× | 1.17× |
+| `uniq -c code` | 209.5 | — | — | — | 479.2 | 544.2 | 2.60× | 1.14× | 1.10× | 1.18× | 1.15× |
+| `tr -d :` | 18.0 | 384.3 | 226.6 | — | 17.8 | 585.4 | 1.52× | 32.89× | 28.54× | 31.30× | 27.28× |
+| `tr -d '\r'` | 17.9 | 388.6 | 220.9 | — | 17.4 | 578.4 | 1.49× | 33.31× | 28.32× | 32.67× | 28.94× |
+
+## Earlier measurements at 9a52469
+
+The next table compares [9a52469](https://github.com/JudeMurphy/JUtils/commit/9a52469) with 06f9721. The last four columns report throughput relative to 06f9721. The 112 MiB log ran at one job only. Only BSD wc matched the output padding.
+
+[Search](bench/m4-scans.csv) · [Parallel search](bench/m4-scans-parallel.csv) · [Word counts](bench/m4-words.csv) · [Parallel word counts](bench/m4-words-parallel.csv) · [Chart](bench/search.svg)
 
 | Command | BSD | GNU | rg | Previous | JUtils | vs best | 1 job | 8 jobs | 16 jobs | 30 jobs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -350,14 +372,12 @@ Use Python 3.10 or newer and build the universal binary with the [release instru
 cargo build --locked --release --example measure
 export JUTILS="$PWD/dist/jutils"
 baseline=$(mktemp -d "$PWD/target/previous.XXXXXX")
-git archive 06f9721 | tar -xf - -C "$baseline"
+git archive 9a52469 | tar -xf - -C "$baseline"
 (cd "$baseline" && ./scripts/release.sh && cd dist && shasum -a 256 -c ../bench/m4-SHA256SUMS)
-python3 bench/run.py --words --baseline "$baseline/dist/jutils" --jobs 1 --out target/words.csv
-python3 bench/run.py --scans --baseline "$baseline/dist/jutils" --jobs 1 --out target/scans.csv
-python3 bench/run.py --words --baseline "$baseline/dist/jutils" --jobs 8 16 30 \
-  --only words-code counts-code words-large counts-large --out target/words-parallel.csv
-python3 bench/run.py --scans --baseline "$baseline/dist/jutils" --jobs 8 16 30 --out target/scans-parallel.csv
+python3 bench/run.py --filters --baseline "$baseline/dist/jutils" --out target/filters.csv
 ```
+
+The [9a52469 instructions](https://github.com/JudeMurphy/JUtils/blob/9a52469/README.md#how-to-reproduce) reproduce the earlier search and word counts.
 
 <details>
 <summary>Reproduce the earlier 13-tool matrix</summary>
@@ -390,7 +410,7 @@ Omit `--baseline` to measure only current tools. Run the two extra suites separa
 4. Throughput divides total completions by combined elapsed batch time. Speedup divides JUtils throughput by the reference rate. p95 uses nearest rank. Darwin `wait4` supplies user plus system CPU and the maximum RSS of any one child, excluding harness and aggregate concurrent memory. The first observation is repeated across job rows for context. Small differences may be noise.
 5. The [startup experiment](bench/startup.py) runs 20 pairs per concurrency using fresh executable copies written with `F_NOCACHE`, then the same paths warm. This is a cold-executable proxy for JUtils and may include macOS security checks. macOS terminated a fresh copy of the system cat executable, so only installed BSD timings are shown. System, dyld and storage caches remain uncontrolled. No reboot or system-wide cache purge was performed.
 
-To refresh the search and count tables, copy the four CSVs from `target/` to the matching `bench/m4-*.csv` files and run `python3 bench/report.py`. Keep the archived CSVs together and check the prose against the new results.
+To refresh the latest chart and table, copy `target/filters.csv` to `bench/m4-filters.csv` and run `python3 bench/report.py`. Keep the archived CSVs together and check the prose against the new results.
 
 ## Verification
 
@@ -404,4 +424,4 @@ cargo test --locked
 JUTILS=dist/jutils FUZZ=125 SEED=4903 python3 tests/differential.py
 ```
 
-Rust tests compare word and line counts for every pair of byte values across eight block sizes. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.py) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
+Rust tests compare word and line counts for every pair of byte values across eight block sizes. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.py) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads, case folding, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
