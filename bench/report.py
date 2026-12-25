@@ -1,4 +1,4 @@
-"""Render the M4 tables from the checked-in data. Run after refreshing the CSVs."""
+"""Render the M4 chart and tables from the checked-in data. Run after refreshing the CSVs."""
 
 import csv
 from pathlib import Path
@@ -26,6 +26,56 @@ def factor(name, base, jobs=1, key="JUtils"):
 def value(name, label):
     return f"{rate(name, label):,.1f}" if (name, label, 1) in data else "—"
 
+
+def render_chart():
+    # Use one zero-based scale for both series and all concurrency levels.
+    jobs = (1, 8, 16, 30)
+    series = (("batch", "#52e4bc"), ("BSD", "#a3afff"))
+    peak = max(rate("sequence", key, n) for key, _ in series for n in jobs)
+    limit = 20 * (int(peak / 20) + 1)
+    svg = [
+        """<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
+<title id="title">Nine-command workflow throughput</title>
+<desc id="desc">Completed sequences per second on Apple M4. Paired bars compare batched JUtils and BSD tools with Apple Git. See the nine-command table for the full results.</desc>
+<rect width="1000" height="474" rx="18" fill="#101824"/>
+<g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
+<text x="34" y="48" font-size="28" font-weight="700">Nine-command workflow</text>
+<text x="34" y="79" font-size="18" fill="#becadc">Sequences per second · Higher is better</text>
+<rect x="578" y="35" width="15" height="15" rx="3" fill="#52e4bc"/>
+<rect x="578" y="64" width="15" height="15" rx="3" fill="#a3afff"/>
+<g font-size="18"><text x="605" y="49">JUtils batch + apple-git</text>
+<text x="605" y="78">BSD tools + Apple Git</text></g>
+<path d="M34 107H966" stroke="#374354"/>
+<g font-size="15" font-weight="600" letter-spacing="1.4" fill="#aabace">
+<text x="34" y="139">JOBS</text><text x="966" y="139" text-anchor="end">SPEEDUP</text></g>"""
+    ]
+    for i in range(6):
+        x = 124 + 137 * i
+        svg.append(
+            f'<path d="M{x} 155V440" stroke="#304052"/><text x="{x}" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">{i * limit // 5}</text>'
+        )
+    for i, n in enumerate(jobs):
+        y = 163 + 74 * i
+        svg.append(
+            f'<text x="57" y="{y + 29}" text-anchor="middle" font-size="24" font-weight="600">{n}</text>'
+        )
+        for j, (key, color) in enumerate(series):
+            value = rate("sequence", key, n)
+            width = 685 * value / limit
+            top = y + 26 * j
+            svg.append(
+                f'<rect x="124" y="{top}" width="{width:.2f}" height="18" rx="4" fill="{color}"/>'
+                f'<text x="{134 + width:.2f}" y="{top + 16}" font-size="18" fill="{color}">{value:.2f}</text>'
+            )
+        gain = factor("sequence", "BSD", n, "batch")
+        svg.append(
+            f'<text x="966" y="{y + 30}" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">{gain}</text>'
+        )
+    svg.append("</g></svg>")
+    (HERE / "throughput.svg").write_text("\n".join(svg) + "\n")
+
+
+render_chart()
 
 lines = []
 

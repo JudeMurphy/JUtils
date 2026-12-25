@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
+<title id="title">Nine-command workflow throughput</title>
+<desc id="desc">Completed sequences per second on Apple M4. Paired bars compare batched JUtils and BSD tools with Apple Git. See the nine-command table for the full results.</desc>
+<rect width="1000" height="474" rx="18" fill="#101824"/>
+<g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff">
+<text x="34" y="48" font-size="28" font-weight="700">Nine-command workflow</text>
+<text x="34" y="79" font-size="18" fill="#becadc">Sequences per second · Higher is better</text>
+<rect x="578" y="35" width="15" height="15" rx="3" fill="#52e4bc"/>
+<rect x="578" y="64" width="15" height="15" rx="3" fill="#a3afff"/>
+<g font-size="18"><text x="605" y="49">JUtils batch + apple-git</text>
+<text x="605" y="78">BSD tools + Apple Git</text></g>
+<path d="M34 107H966" stroke="#374354"/>
+<g font-size="15" font-weight="600" letter-spacing="1.4" fill="#aabace">
+<text x="34" y="139">JOBS</text><text x="966" y="139" text-anchor="end">SPEEDUP</text></g>
+<path d="M124 155V440" stroke="#304052"/><text x="124" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">0</text>
+<path d="M261 155V440" stroke="#304052"/><text x="261" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">20</text>
+<path d="M398 155V440" stroke="#304052"/><text x="398" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">40</text>
+<path d="M535 155V440" stroke="#304052"/><text x="535" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">60</text>
+<path d="M672 155V440" stroke="#304052"/><text x="672" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">80</text>
+<path d="M809 155V440" stroke="#304052"/><text x="809" y="139" text-anchor="middle" font-size="16" fill="#b8c8dc">100</text>
+<text x="57" y="192" text-anchor="middle" font-size="24" font-weight="600">1</text>
+<rect x="124" y="163" width="268.81" height="18" rx="4" fill="#52e4bc"/><text x="402.81" y="179" font-size="18" fill="#52e4bc">39.24</text>
+<rect x="124" y="189" width="84.77" height="18" rx="4" fill="#a3afff"/><text x="218.77" y="205" font-size="18" fill="#a3afff">12.38</text>
+<text x="966" y="193" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">3.17×</text>
+<text x="57" y="266" text-anchor="middle" font-size="24" font-weight="600">8</text>
+<rect x="124" y="237" width="548.75" height="18" rx="4" fill="#52e4bc"/><text x="682.75" y="253" font-size="18" fill="#52e4bc">80.11</text>
+<rect x="124" y="263" width="295.16" height="18" rx="4" fill="#a3afff"/><text x="429.16" y="279" font-size="18" fill="#a3afff">43.09</text>
+<text x="966" y="267" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.86×</text>
+<text x="57" y="340" text-anchor="middle" font-size="24" font-weight="600">16</text>
+<rect x="124" y="311" width="596.90" height="18" rx="4" fill="#52e4bc"/><text x="730.90" y="327" font-size="18" fill="#52e4bc">87.14</text>
+<rect x="124" y="337" width="330.62" height="18" rx="4" fill="#a3afff"/><text x="464.62" y="353" font-size="18" fill="#a3afff">48.27</text>
+<text x="966" y="341" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.81×</text>
+<text x="57" y="414" text-anchor="middle" font-size="24" font-weight="600">30</text>
+<rect x="124" y="385" width="616.84" height="18" rx="4" fill="#52e4bc"/><text x="750.84" y="401" font-size="18" fill="#52e4bc">90.05</text>
+<rect x="124" y="411" width="354.46" height="18" rx="4" fill="#a3afff"/><text x="488.46" y="427" font-size="18" fill="#a3afff">51.75</text>
+<text x="966" y="415" text-anchor="end" fill="#52e4bc" font-size="25" font-weight="700">1.74×</text>
+</g></svg>

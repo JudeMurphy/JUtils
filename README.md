@@ -1,41 +1,68 @@
 # JUtils
 
-A small Rust multicall binary for macOS development work. Use it explicitly for byte searches, log filtering, field extraction, counting, and selected pipelines. Unsupported standalone utility forms run the system command with the original arguments. No daemon, shell hooks, persistent index, or background workers.
+**13 macOS utilities in one Rust binary for coding agents.** Count matching lines in a single scan. Batch independent reads to pay the process startup cost once.
 
-**0.1.0 · experimental** · The Rust implementations cover the forms below. Broader BSD compatibility depends on the installed system tools. The performance goals are 2× throughput on representative command sequences and up to 100× on suitable individual operations.
+[Quick start](#build-and-use) · [Command support](#compatibility) · [Agent setup](#git-and-agents) · [Benchmarks](#measurements) · [Reproduce the results](#how-to-reproduce)
+
+![On an Apple M4, batched JUtils completed 3.17× as many nine-command sequences per second as BSD tools with Apple Git at one job, 1.86× at eight, 1.81× at sixteen and 1.74× at thirty.](bench/throughput.svg)
+
+On an **M4 MacBook Air** with 30 concurrent jobs, JUtils completed **90.05 workflows per second** against **51.75** for the stock tools. Each workflow ran two Git commands and seven file operations on a generated repository. [See the complete comparison](#nine-command-sequence), including direct Xcode Git and unbatched JUtils.
 
 ## Build and use
 
-Use macOS with Xcode or Command Line Tools, rustup, and Python 3.10 or newer for the test and benchmark scripts. The repository pins Rust 1.100.0. Build a local native binary or create the three ad-hoc signed release files.
+JUtils is experimental. It runs only when you call it. It installs no hooks, changes no global settings, and keeps no background process or cached Git results.
+
+From the repository root on macOS, use rustup and Xcode or Command Line Tools. The checkout pins Rust 1.100.0.
 
 ```sh
 cargo build --locked --release
-LC_ALL=C ./target/release/jutils grep -aFn 'fn ' src/main.rs
-LC_ALL=C ./target/release/jutils pipe cat src/main.rs :: grep -aF 'fn ' :: wc -l
+J=./target/release/jutils
 
+# Count matching lines without launching cat, grep and wc separately.
+LC_ALL=C "$J" pipe cat src/main.rs :: grep -aF 'fn ' :: wc -l
+
+# Collect the first and last five lines, then the line count, in one process.
+LC_ALL=C "$J" batch head -n 5 src/main.rs ::: tail -n 5 src/main.rs \
+  ::: wc -l src/main.rs > target/summary.txt
+```
+
+Use **`::`** for data flowing through a pipeline and **`:::`** between independent commands. For standalone commands and batches, redirect output or capture it in your agent to use the Rust fast paths. Keep your usual locale for language-sensitive matching.
+
+<details>
+<summary><strong>Install locally or build a universal binary</strong></summary>
+
+The native build above is ready to use. To install it under an unused name in your own bin directory, run the following commands. The copy skips existing files.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+cp -n target/release/jutils "$HOME/.local/bin/jutils"
+```
+
+For both architectures, install the two Rust targets and run the release script with Python 3 available.
+
+```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ./scripts/release.sh
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
-| Release file | Architecture | Validation |
+| File | Architecture | Validation |
 | --- | --- | --- |
 | `dist/jutils` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
-| `dist/jutils-aarch64` | Apple Silicon | Native ARM64 build tested on M4 |
+| `dist/jutils-aarch64` | Apple Silicon | Executed on M4. |
 | `dist/jutils-x86_64` | Intel | Cross-built and signature checked. Intel execution pending. |
 
-Both slices target macOS 11.0 or newer. Only macOS 26.6.2 on an M4 MacBook Air was tested. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified. No Rosetta dependency. The [release script](scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. Two separate build directories on the same toolchain produced identical [hashes](bench/m4-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
+Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26.6.2 on an M4 MacBook Air. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified.
 
-Run in place or install under a new, unused name in your own bin directory. No system changes are required.
+The [release script](scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. Two build directories on the same toolchain produced identical [hashes](bench/m4-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
 
-```sh
-mkdir -p "$HOME/.local/bin"
-cp -n dist/jutils "$HOME/.local/bin/jutils"
-```
+</details>
 
 ## Compatibility
 
-Fast paths operate on a single regular file, with non-terminal stdout and `COMMAND_MODE` unset. Use `LC_ALL=C` or `LC_ALL=POSIX` explicitly for the text and directory operations. The raw file commands `cat`, `head`, `tail`, and `wc` also work without that override. Keep the original locale when language-specific behavior matters.
+**Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The same prefix rule applies to the other utilities. A missing executable returns 127.
+
+The Rust paths below expect a single regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. Text and directory operations require `LC_ALL=C` or `LC_ALL=POSIX`. The raw file commands `cat`, `head`, `tail`, and `wc` also work without that override.
 
 | Command form | What runs in Rust |
 | --- | --- |
@@ -52,22 +79,13 @@ Fast paths operate on a single regular file, with non-terminal stdout and `COMMA
 | `tr : , < FILE` | Single literal byte to byte with regular stdin. No sets, ranges, or escapes. |
 | `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 with default separators on bounded text |
 
-Bounded text means at most 8 MiB without NUL bytes. These commands decide whether to delegate before writing output. Directory collection is capped at 65,536 selected names. Large text sorts, unrecognized flags, regular expressions, complex programs, non-UTF-8 arguments, terminal formatting and special inputs generally use native tools. Native fallback can add startup overhead. For a GNU spelling, `jutils --gnu sort ...` runs `gsort` from PATH, with the same prefix rule for other utilities. Missing executables return 127.
-
-Single-byte `tr` translates 64 bytes at a time, then handles any remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Streaming uses 128 KiB blocks and [memchr](https://docs.rs/memchr/) for byte and substring search. It selects supported SIMD implementations, including runtime AVX2 detection on Intel and baseline NEON on Apple Silicon, with portable library fallbacks. Search and cut retain a split record across reads, so memory can grow with the longest line. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
+**Bounded text** means at most 8 MiB with no NUL bytes. These commands decide whether to delegate before emitting output. Directory listings accept up to 65,536 selected names. Non-UTF-8 arguments and special inputs generally use native tools.
 
 ### Batch short reads
 
-Use `batch` when an agent needs several results together. It runs supported commands in order, reusing one process and output buffer. Each command opens its named input afresh. The output is the concatenation of the individual byte streams, with no extra separators.
+In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. A nonzero status stops the batch, like shell `&&`. For example, a grep with no matches returns 1. Earlier output stays visible. Commands that read stdin advance the same stream.
 
-```sh
-LC_ALL=C ./dist/jutils batch head -n 5 src/main.rs ::: tail -n 5 src/main.rs \
-  ::: pipe grep -aF 'fn ' src/main.rs :: wc -l > target/summary.txt
-```
-
-The literal argument `:::` separates commands. The first nonzero status stops the batch, like shell `&&`. For example, a standalone grep that finds nothing returns 1. Earlier output remains visible. Stages share stdin, so a stage that reads it advances the stream for later stages.
-
-Batch requires UTF-8 arguments and the non-terminal fast-path conditions above. It accepts the Rust forms in the table and the explicit `pipe` grammar below. A pipeline retains its own native fallback rules. Empty stages, unsupported standalone forms and unavailable input files for those forms stop with status 2. Use ordinary separate invocations for broader BSD flags, Git, GNU tools or commands requiring separate approvals. No command strings are evaluated.
+Batch accepts UTF-8 arguments, the Rust forms above, and the `pipe` grammar below. An empty stage, an unsupported standalone form, or an unavailable input for that form stops the batch with status 2. Use separate invocations for Git, GNU tools, broader BSD flags or operations that require separate approvals.
 
 ### Pipeline grammar
 
@@ -77,24 +95,49 @@ LC_ALL=C jutils pipe cat code :: grep -aF needle
 LC_ALL=C jutils pipe cat code :: grep -aF needle :: wc -l
 ```
 
-These are literal argument lists. No shell is evaluated. Matching regular-file cases use a single scan. A no-match search returns 1 on its own and a final count returns 0 with the BSD-formatted zero. Supported shapes with other locales, missing inputs or special files use native stages and the last stage's status. Invalid shapes return 2. Keep ordinary shell pipelines for `pipefail`, per-stage statuses, option-like operands, or other stages. Midstream I/O failures on fused paths are reported directly and may have different diagnostics or status from a multi-process shell pipeline.
+JUtils reads literal arguments without evaluating a shell. For supported regular files, it scans once. A search with no matches returns 1 on its own. A final count prints a BSD-formatted zero and returns 0.
+
+For the shapes above, other locales, missing inputs and special files use native stages and the final stage’s status. Invalid shapes return 2. Keep ordinary shell pipelines for `pipefail`, per-stage statuses, option-like operands or other stages. Fused paths report midstream I/O failures directly, so their diagnostics or status can differ from a shell pipeline.
 
 ### Git and agents
 
-`jutils git ...` executes Git from PATH unchanged. `jutils apple-git ...` explicitly selects `/Applications/Xcode.app/Contents/Developer/usr/bin/git` for direct `status`, `diff`, `log`, `show`, `grep` and `cat-file` invocations. This saves Apple's launcher overhead. Use it only when `xcrun --find git` resolves to that installation and the agent permits it. With `DEVELOPER_DIR` set, a missing Xcode Git, leading global options, mutations or other commands it runs `/usr/bin/git`. Git handles all history, filters, attributes, hooks, repository discovery, index updates and errors. No Git results are cached.
+| Invocation | Git executable |
+| --- | --- |
+| `jutils git ...` | Git from PATH with the original arguments |
+| `jutils apple-git ...` | Xcode Git for direct `status`, `diff`, `log`, `show`, `grep` and `cat-file` calls |
+| `jutils apple-git ...` with global options, mutations, other commands, missing Xcode Git or `DEVELOPER_DIR` set | `/usr/bin/git` |
 
-1. In Claude Code or Codex, request the exact executable and arguments in the project session. Preserve existing approval rules for each underlying operation. A blanket allow rule for JUtils would also permit delegated commands such as Git mutations and awk programs.
-2. In JBash, run `jbash -c 'LC_ALL=C ./dist/jutils wc -l src/main.rs'` from this checkout.
-3. With RTK, run `LC_ALL=C rtk run ./dist/jutils grep -aF name Cargo.toml`. Use the executable directly for byte-exact comparisons.
-4. Roll back by removing only your own JUtils copy and any opt-in project instructions. System binaries, PATH and global agent settings remain untouched.
+Use `apple-git` only when `xcrun --find git` returns `/Applications/Xcode.app/Contents/Developer/usr/bin/git` and the agent permits it. It saves Apple’s launcher overhead. Calling the Xcode binary directly was faster in the [Git benchmarks](#git-throughput). Git handles history, filters, attributes, hooks, repository discovery, index updates and errors.
+
+1. **Claude Code and Codex** — Request the exact executable and arguments in the project session. Preserve approval rules for every underlying operation. A blanket allow rule would also permit delegated Git mutations and awk programs.
+2. **JBash** — From this checkout, run `jbash -c 'LC_ALL=C ./target/release/jutils wc -l src/main.rs'`.
+3. **RTK** — Run `LC_ALL=C rtk run ./target/release/jutils grep -aF name Cargo.toml`. Call JUtils directly when comparing exact bytes.
+4. **Rollback** — Remove your own JUtils copy and any opt-in project instructions. System binaries, PATH and global agent settings remain untouched.
+
+<details>
+<summary><strong>How the Rust paths handle data</strong></summary>
+
+Streaming uses 128 KiB blocks. [memchr](https://docs.rs/memchr/) selects supported SIMD implementations for byte and substring searches, including runtime AVX2 detection on Intel, baseline NEON on Apple Silicon and portable fallbacks. Search and cut retain a split record across reads, so memory can grow with the longest line.
+
+Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
+
+</details>
 
 ## Measurements
 
-Measured on 2026-12-24 on an Apple M4 MacBook Air (Mac16,13, 10 cores, 24 GiB), macOS 26.6.2 build 25G83, Xcode 26.4, SDK 26.4. Benchmarks use the universal binary running natively on ARM64.
+**Test machine** · Apple M4 MacBook Air (Mac16,13) · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · Xcode 26.4 · SDK 26.4
 
-Batching the seven file reads raised throughput **4.12×** at 30 jobs compared with the previous release. Including both Git commands reduced that gain to **7.5%**. At 16 jobs, the batched sequence processed more work but p95 latency rose from 261 to 284 ms. Against BSD plus Apple Git, the sequence cleared the 2× goal at one job and fell short at 8, 16 and 30 jobs. Standalone `head`, `tail` and `cat` still favor BSD.
+The universal binary ran natively on ARM64 on December 24, 2026. The tests used generated fixtures. The [previous build](https://github.com/JudeMurphy/JUtils/commit/59859f62f76ccb3628b1df193745f276565cee0f) ran alongside this one. These results describe specific workloads on one machine.
 
-On 28 MiB, `tr : ,` improved from 139 to 286 runs per second with the same arguments. That is **2.06×** the previous release, **1.88×** uutils and about **237×** BSD on this workload. The measurements use generated fixtures. Timings for whole development sessions and other machines remain unverified. The previous release is [59859f6](https://github.com/JudeMurphy/JUtils/commit/59859f62f76ccb3628b1df193745f276565cee0f), measured again alongside this build.
+| Workload | Main finding | Tradeoff |
+| --- | --- | --- |
+| Seven file operations, 30 jobs | **4.12×** previous throughput with batching | Adding two Git calls reduced the gain to **7.5%**. |
+| Nine commands, 16 jobs | **14%** more sequences per second than the previous build | p95 latency rose from 261 to 284 ms. |
+| Single-byte `tr`, 28 MiB | **2.06×** the previous build, **1.88×** uutils and **236.70×** BSD | This result applies to translating `:` to `,` from a regular file. |
+
+The nine-command sequence cleared the 2× goal against BSD plus Apple Git at one job. It fell short at 8, 16 and 30 jobs. Standalone `head`, `tail` and `cat` were faster with BSD at all four concurrency levels.
+
+[Full matrix](bench/m4.csv) · [Large files](bench/m4-large.csv) · [Startup](bench/m4-startup.csv) · [16-job repeat](bench/m4-tr-repeat.csv)
 
 <!-- results -->
 
@@ -182,7 +225,9 @@ Median wall time in milliseconds for an empty-file copy. Fresh uses a newly writ
 
 <!-- end results -->
 
-### How to reproduce
+## How to reproduce
+
+Use Python 3.10 or newer and build the universal binary with the [release instructions](#build-and-use).
 
 ```sh
 cargo build --locked --release --example measure
@@ -204,9 +249,11 @@ Omit `--baseline` to measure only current tools. The [driver](bench/run.py) disc
 4. Throughput divides total completions by combined elapsed batch time. Speedup divides JUtils throughput by the reference rate. p95 uses nearest rank. Darwin `wait4` supplies user plus system CPU and the maximum RSS of any one child, excluding harness and aggregate concurrent memory. The first observation is repeated across job rows for context. Small differences may be noise.
 5. The [startup experiment](bench/startup.py) runs 20 pairs per concurrency using fresh executable copies written with `F_NOCACHE`, then the same paths warm. This is a cold-executable proxy for JUtils and may include macOS security checks. macOS terminated a fresh copy of the system cat executable, so only installed BSD timings are shown. System, dyld and storage caches remain uncontrolled. No reboot or system-wide cache purge was performed.
 
-Full measurements including p95, CPU time and RSS are in [the matrix](bench/m4.csv), [large workloads](bench/m4-large.csv) and [startup waves](bench/m4-startup.csv). After repeating the full M4 protocol, update all four CSVs and run `python3 bench/report.py` to refresh the tables. Keep other machines' measurements separate.
+After repeating the full M4 protocol, update all four linked CSVs and run `python3 bench/report.py` to regenerate the chart and tables. Review the highlights against the new results. Keep other machines' measurements separate.
 
 ## Verification
+
+Run from the checkout after building `dist/jutils` with the release script.
 
 ```sh
 rustup component add rustfmt clippy
