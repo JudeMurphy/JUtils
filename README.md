@@ -4,31 +4,39 @@
 
 <p align="center">
   <a href="#build-and-use">Get started</a> ·
+  <a href="#git-and-agents">Agent skill</a> ·
   <a href="#compatibility">Commands</a> ·
   <a href="#measurements">Benchmarks</a> ·
   <a href="#verification">Verify</a>
 </p>
 
-**JUtils bundles 13 command-line tools in one Rust binary for Intel and Apple Silicon Macs.** Count matching lines in a single scan or [set up your coding agent](#git-and-agents) to batch independent file reads in one process.
+**JUtils bundles 13 command-line tools in one Rust binary for Intel and Apple Silicon Macs.** Read several files in one process, count matching lines without intermediate pipes, or let a [coding agent](#git-and-agents) batch common repository checks.
 
-<!-- headline -->
+| M4 MacBook Air | JUtils | Relative throughput |
+| --- | ---: | --- |
+| [Sum line lengths in 112 MiB](#record-lengths) | **82.7 files/s** | 156.58× macOS awk · 14.48× GNU awk |
+| [Count matching lines, 30 jobs](#pipeline-throughput) | **3,440.7 runs/s** | 7.21× the macOS pipeline |
+| [Inspect files and Git, 30 jobs](#agent-workflows) | **88.1 runs/s** | 1.68× macOS tools and Apple Git |
 
-On an M4 MacBook Air, JUtils ran **38.4 nine-command workflows per second** at one job and **88.1** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.14× at one job** and **1.68× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).
-
-<!-- end headline -->
+The first row uses one job. The others show combined throughput across 30 jobs. For short standalone reads, [macOS head, tail and cat were faster](#utility-throughput).
 
 ## Build and use
 
 JUtils is experimental. It runs only when you call it. It installs no hooks, changes no global settings, and keeps no background process or cached Git results.
 
-From the repository root on macOS, use rustup and Xcode or Command Line Tools. The checkout pins Rust 1.100.0.
+Install rustup and Xcode or the Command Line Tools on macOS. The checkout pins [Rust 1.100.0](rust-toolchain.toml).
 
 ```sh
+git clone https://github.com/JudeMurphy/JUtils.git
+cd JUtils
 cargo build --locked --release
 J=./target/release/jutils
 
 # Count matching lines without launching cat, grep and wc separately.
 LC_ALL=C "$J" pipe cat src/main.rs :: grep -aF 'fn ' :: wc -l
+
+# Save the line numbers of records longer than 80 bytes.
+LC_ALL=C "$J" awk 'length($0)>80 {print NR}' src/main.rs > target/long-lines.txt
 
 # Collect the first and last five lines, then the line count, in one process.
 LC_ALL=C "$J" batch head -n 5 src/main.rs ::: tail -n 5 src/main.rs \
@@ -192,6 +200,12 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 ## Measurements
 
 **M4 MacBook Air** · 10 cores · 24 GiB · macOS 26.6.2 (25G83) · December 25, 2026
+
+<!-- headline -->
+
+On an M4 MacBook Air, JUtils ran **38.4 nine-command workflows per second** at one job and **88.1** at 30 jobs. Compared with macOS utilities and Apple Git, throughput was **3.14× at one job** and **1.68× at 30 jobs**. [See the workloads](#agent-workflows) or [compare all 13 tools](#utility-throughput).
+
+<!-- end headline -->
 
 The [universal binary](bench/m4-SHA256SUMS) ran natively on Apple Silicon. The bars measure `awk 'END {print NR}'` on 1.75 MiB of generated source. The two panels below measure `awk 'length($0)>120 {print NR}'` on 1,048,576 generated diagnostics and `sed -n '$p'` on 10 million blank lines. Each multiplier divides JUtils throughput by the throughput of the named competitor at the same job count.
 
@@ -373,7 +387,7 @@ export JUTILS="$PWD/dist/jutils"
 "$bench" --startup --out target/m4-counts-startup.csv
 ```
 
-For a benchmark refresh, replace the eleven report CSVs in `bench/` together, update the machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the headline, chart and tables in place. `cargo test --locked --example benchmark` checks them against the CSVs.
+For a benchmark refresh, replace the eleven report CSVs in `bench/` together, update the opening comparisons, machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the workflow summary, chart and tables under [Measurements](#measurements). `cargo test --locked --example benchmark` checks them against the CSVs.
 
 <details>
 <summary>Inputs, timing and competitor versions</summary>
