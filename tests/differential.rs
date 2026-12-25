@@ -1411,6 +1411,29 @@ fn text_limit() {
     }
 }
 #[test]
+fn sparse_grep_validates_last_block_before_printing() {
+    let c = Case::new();
+    let mut data = b"one\n".repeat(32767);
+    data.extend_from_slice(b"abcdefgh\n");
+    data.extend_from_slice(&b"two\n".repeat(131072));
+    data.extend_from_slice(b"abcdefgh");
+    for binary in [false, true] {
+        if binary {
+            data.push(0);
+        }
+        c.put(&data);
+        for flag in ["-F", "-Fn", "-nF", "-x", "-i"] {
+            if binary {
+                expect(c.j(&["batch", "grep", flag, "abcdefgh", "in"]), 2, b"");
+                c.compare(&["grep", flag, "abcdefgh", "in"]);
+            } else {
+                c.fast_on_file(&["grep", flag, "abcdefgh"]);
+            }
+        }
+    }
+}
+
+#[test]
 fn folded_literals_and_prefixes() {
     let c = Case::new();
     c.put(

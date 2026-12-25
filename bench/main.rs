@@ -1,4 +1,5 @@
 //! Run macOS utility comparisons in a private workspace.
+mod agents;
 mod cases;
 mod measure;
 mod plans;
@@ -26,7 +27,7 @@ const STARTUP_HEADER: &str =
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const JOBS: [usize; 4] = [1, 8, 16, 30];
 const HELP: &str =
-    "benchmark [--counters|--selectors|--excerpts|--lookups|--lengths|--traversal|--extra|--records|--slices|--filters|--scans|--words|--large]
+    "benchmark [--agents|--fresh-index|--counters|--selectors|--excerpts|--lookups|--lengths|--traversal|--extra|--records|--slices|--filters|--scans|--words|--large]
           [--baseline PATH] [--only CASE ...] [--out PATH]
           [--jobs N ...] [--batches N] [--rounds N]
 benchmark --startup [--jobs N ...] [--out PATH]
@@ -89,9 +90,10 @@ impl Settings {
                 "--rounds" => cfg.rounds = Some(number(&args.next().ok_or_else(missing)?)?),
                 "--out" => cfg.out = Some(args.next().ok_or_else(missing)?.into()),
                 "--baseline" => cfg.baseline = Some(executable(args.next().ok_or_else(missing)?)?),
-                "--startup" | "--report" | "--extra" | "--records" | "--filters" | "--counters"
-                | "--large" | "--scans" | "--slices" | "--words" | "--selectors" | "--excerpts"
-                | "--lookups" | "--lengths" | "--traversal"
+                "--fresh-index" | "--agents" | "--startup" | "--report" | "--extra"
+                | "--records" | "--filters" | "--counters" | "--large" | "--scans" | "--slices"
+                | "--words" | "--selectors" | "--excerpts" | "--lookups" | "--lengths"
+                | "--traversal"
                     if cfg.suite.is_empty() =>
                 {
                     cfg.suite = arg
@@ -223,8 +225,12 @@ fn main() -> io::Result<()> {
     let tmp = tempfile::tempdir_in(root.join("target"))?;
     let dir = tmp.path();
     let mut results = Vec::new();
-    if cfg.suite == "--startup" {
-        startup(&cfg, dir, &j, &mut results)?;
+    if matches!(cfg.suite.as_str(), "--startup" | "--agents") {
+        if cfg.suite == "--agents" {
+            agents::run(&cfg, dir, &j, &mut results)?
+        } else {
+            startup(&cfg, dir, &j, &mut results)?;
+        }
         return match &cfg.out {
             Some(file) => fs::write(file, results),
             None => io::stdout().write_all(&results),

@@ -103,7 +103,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 return None;
             }
             let finder = pattern(needle)?;
-            let f = regular(path)?;
+            let (f, meta) = crate::files::regular_info(path)?;
             let mode = if flag.contains('n') {
                 Mode::Number
             } else if flag.contains('c') {
@@ -114,9 +114,19 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if flag.contains('a') {
                 return Some(grep(f, finder, mode, out));
             }
-            if matches!(mode, Mode::Count)
-                || (!search.invert && f.metadata().ok()?.len() > MAX_TEXT)
-            {
+            // Stream sparse matches without changing the bounded-output contract.
+            // Each numbered match needs at most eight digits and a colon.
+            let size = meta.len();
+            let fits = (128 << 10..MAX_TEXT).contains(&size) && {
+                let rows = size / (needle.len() as u64 + 1) + 1;
+                let prefixes = if matches!(mode, Mode::Number) {
+                    9 * rows
+                } else {
+                    0
+                };
+                size + 1 + prefixes <= MAX_TEXT
+            };
+            if matches!(mode, Mode::Count) || (!search.invert && (size > MAX_TEXT || fits)) {
                 return search.collect(f, finder, mode, tool, out);
             }
             let data = text(f)?;

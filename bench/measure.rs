@@ -52,8 +52,9 @@ pub fn pipeline(
     Ok(children)
 }
 
-fn sequence(
+pub fn sequence(
     plan: &[String],
+    expected: i32,
     input: &str,
     drain: bool,
     command: &impl Fn(&str) -> Command,
@@ -82,7 +83,7 @@ fn sequence(
                     return Err(e);
                 }
             }
-            if status != 0 {
+            if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != expected {
                 stop(&mut children);
                 return Err(io::Error::other(format!(
                     "failed {step:?}, wait status {status}"
@@ -107,28 +108,38 @@ pub fn measure(
     drain: bool,
     command: impl Fn(&str) -> Command + Sync,
 ) -> io::Result<(f64, Vec<Sample>)> {
-    let worker = || {
+    workers(jobs, rounds, |_| sequence(plan, 0, input, drain, &command))
+}
+
+pub fn workers(
+    jobs: usize,
+    rounds: usize,
+    execute: impl Fn(usize) -> io::Result<Sample> + Sync,
+) -> io::Result<(f64, Vec<Sample>)> {
+    let worker = |job| {
         let start = Instant::now();
         let results = (0..rounds)
-            .map(|_| sequence(plan, input, drain, &command))
+            .map(|round| execute(job * rounds + round))
             .collect::<io::Result<Vec<_>>>()?;
         Ok((start, Instant::now(), results))
     };
     if jobs == 1 {
-        let (start, end, rows) = worker()?;
+        let (start, end, rows) = worker(0)?;
         return Ok(((end - start).as_secs_f64(), rows));
     }
     let gate = OnceLock::<Option<Barrier>>::new();
     thread::scope(|scope| {
+        let worker = &worker;
+        let gate = &gate;
         let handles = (0..jobs)
-            .map(|_| {
-                thread::Builder::new().spawn_scoped(scope, || {
+            .map(|job| {
+                thread::Builder::new().spawn_scoped(scope, move || {
                     let ready = gate
                         .wait()
                         .as_ref()
                         .ok_or_else(|| io::Error::other("worker startup failed"))?;
                     ready.wait();
-                    worker()
+                    worker(job)
                 })
             })
             .collect::<io::Result<Vec<_>>>();

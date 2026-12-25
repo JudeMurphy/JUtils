@@ -1,6 +1,6 @@
 ---
 name: jutils
-description: Use JUtils on macOS to inspect paths, traverse a physical source tree, print numbered excerpts, count matches or combine compatible reads in an opted-in project.
+description: Use JUtils on macOS to compare files, inspect paths, traverse a physical source tree, print numbered excerpts, count matches or combine compatible reads in an opted-in project.
 ---
 
 # JUtils
@@ -16,6 +16,8 @@ Use a trusted project binary or check `command -v jutils` and `jutils --help`. I
 | One read or transformation | `jutils TOOL ARGS...`. Unsupported forms can run the native macOS utility, including its side effects. Use `--gnu` only for requested GNU semantics with the corresponding GNU tool installed. |
 | Print a numbered excerpt | `jutils pipe nl -ba FILE :: sed -n 40,60p` keeps original line numbers. Use `cat -n` instead of `nl -ba` for BSD cat numbering. |
 | Pass matching lines to a count | `pipe` with `::` between stages. It accepts the literal search below, or `cat FILE :: grep -aF TEXT` with an optional final `:: wc -l`. |
+| Compare files | `diff -q A B` for equality, `diff -u A B` for patches. Status 1 means different and stops the batch. Use standalone calls for general patches and Git for repository diffs. |
+| Read a process ID with other checks | `batch ps -p PID -o pid=,ppid=,pgid= ::: head -n 5 FILE`. Use macOS `ps` for a single lookup or a full listing. |
 | Several reads in one process | `batch` with `:::` between commands. It appends output without separators and stops at the first nonzero status. Named files reopen and stdin is shared. |
 | Independent failures, output boundaries, separate approvals or an operand equal to `:::` | Use separate calls. Keep ordinary shell pipes for other stages, `pipefail` or per-stage status. |
 
@@ -68,4 +70,5 @@ Use `cut -b 8-19` for byte columns and `awk -F: '{print $2}'` for a field. For o
 
 - A grep or ripgrep miss returns 1 and stops a batch. A final `wc -l` returns 0 for no matches. Check stderr even on success because native pipelines return the final stage's status.
 - An unavailable batch stage returns 2. Keep earlier output and diagnostics. Retry only the affected read separately if appropriate. Never replay completed work or treat missing input as empty.
+- Keep writes separate. `cp`, `mkdir` and `rm` require standalone calls and the usual authorization for each path. Prefer macOS for isolated operations. Never substitute clone, force or recursive flags to save time.
 - Keep Git outside batches. `jutils git` delegates to PATH Git. Consider `jutils apple-git` only for approved direct `status`, `diff`, `log`, `show`, `grep`, `cat-file`, `rev-parse`, `ls-files`, `ls-tree` or `blame` reads (including `-C PATH` and `--no-pager`) with `DEVELOPER_DIR` unset and `xcrun --find git` resolving to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Both wrappers can execute mutations. Keep normal Git approvals.

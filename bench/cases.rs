@@ -223,6 +223,8 @@ pub const SLICES: Cases = &[
 ];
 
 pub const FILTERS: Cases = &[
+    ("grep-number", &["grep", "-Fn", "needle", "code"]),
+    ("grep-path", &["grep", "-Fn", "src/module_7.rs", "paths"]),
     ("fold", &["grep", "-i", "NeEDLe", "code"]),
     ("fold-count", &["grep", "-ic", "NeEDLe", "code"]),
     ("fold-number", &["grep", "-in", "NeEDLe", "code"]),

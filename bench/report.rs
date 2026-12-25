@@ -8,6 +8,7 @@ struct Row {
     median: f64,
     p95: f64,
     peak_mib: f64,
+    cpu_ms: f64,
 }
 type Data<'a> = HashMap<(&'a str, &'a str, usize), Row>;
 
@@ -32,7 +33,7 @@ fn load<'a>(data: &mut Data<'a>, csv: &'a str, startup: bool) -> io::Result<()> 
         if variant.starts_with("previous") {
             continue;
         }
-        let [rate, p50, p95, _, rss] = metrics else {
+        let [rate, p50, p95, cpu, rss] = metrics else {
             return Err(bad());
         };
         let number = |s: &str| {
@@ -46,6 +47,7 @@ fn load<'a>(data: &mut Data<'a>, csv: &'a str, startup: bool) -> io::Result<()> 
             median: number(p50)?,
             p95: number(p95)?,
             peak_mib: number(rss)? / 1_048_576.,
+            cpu_ms: number(cpu)?,
         };
         let key = (name, variant, jobs.parse().map_err(|_| bad())?);
         if row.rate == 0. || data.insert(key, row).is_some() {
@@ -92,6 +94,7 @@ fn table(readme: &mut String, heading: &str, rows: &str) -> io::Result<()> {
 fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     let bench = root.join("bench");
     let files = [
+        "m4-agents.csv",
         "m4-tools.csv",
         "m4-counts.csv",
         "m4-dense.csv",
@@ -122,13 +125,15 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             .ok_or_else(|| io::Error::other(format!("missing {name} {label} at {n} jobs")))
     };
     let best = |name: &str, n| {
-        ["BSD", "GNU", "uutils", "rg", "fd"]
+        ["BSD", "GNU", "uutils", "rg", "fd", "mixed"]
             .iter()
             .filter_map(|label| data.get(&(name, *label, n)).map(|r| r.rate))
             .reduce(f64::max)
             .ok_or_else(|| io::Error::other(format!("no rival for {name} at {n} jobs")))
     };
     let mut summary = String::new();
+    let diff = get("diff-edit", "JUtils", 1)?.rate;
+    writeln!(summary, "| [Unified diff, one changed line](#file-and-process-commands) | **{} files/s** | {:.2}× macOS diff · {:.2}× GNU diff |",value(diff),diff/get("diff-edit","BSD",1)?.rate,diff/get("diff-edit","GNU",1)?.rate).unwrap();
     let numbered = get("cat-window", "JUtils", 1)?.rate;
     writeln!(summary,"| [Number a 21-line excerpt in 112 MiB](#repository-traversal) | **{numbered:.1} files/s** | {:.2}× macOS cat + sed · {:.2}× GNU cat + sed |", numbered/get("cat-window","BSD",1)?.rate, numbered/get("cat-window","GNU",1)?.rate).unwrap();
     for (case, order) in [("sort-cycling", "cycling"), ("sort-shuffled", "shuffled")] {
@@ -141,6 +146,12 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     }
     let inspect = get("inspect", "JUtils", 30)?.rate;
     writeln!(summary,"| [Six path checks, 30 jobs](#path-checks-in-one-process) | **{} runs/s** | {:.2}× macOS utilities |", value(inspect), inspect/get("inspect","BSD",30)?.rate).unwrap();
+    let review = get("review", "JUtils", 30)?.rate;
+    writeln!(
+        summary,
+        "| [Review six reads, 30 jobs](#concurrent-file-and-process-commands) | **{} runs/s** | {:.2}× macOS tools · {:.2}× GNU diff, ripgrep and four macOS tools |",
+        value(review), review / get("review", "BSD", 30)?.rate, review / get("review", "mixed", 30)?.rate
+    ).unwrap();
     let files = get("files", "batch", 30)?.rate;
     writeln!(
         summary,
@@ -167,6 +178,58 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     );
     readme.replace_range(start..end, &headline);
 
+    let mut singles = String::new();
+    let mut parallel_rows = String::new();
+    for (id, label) in [
+        ("diff-equal", "`diff -q` equal"),
+        ("diff-brief", "`diff -q` changed"),
+        ("diff-edit", "`diff -u` changed"),
+        ("ps", "`ps` one PID"),
+        ("cp", "`cp -c`"),
+        ("mkdir", "`mkdir`"),
+        ("rm", "`rm -f`"),
+        ("mkdir-many", "`mkdir` × 32 paths"),
+        ("rm-many", "`rm -f` × 32 paths"),
+        ("stage", "Stage and clean up"),
+        ("review", "Review six reads"),
+    ] {
+        let rate = |n| get(id, "JUtils", n).map(|row| value(row.rate));
+        let entry = |key| {
+            data.get(&(id, key, 1))
+                .map_or_else(|| "—".to_string(), |r| value(r.rate))
+        };
+        writeln!(
+            singles,
+            "| {label} | {} | {} | {} | {} | {} | {:.2}× |",
+            rate(1)?,
+            entry("BSD"),
+            entry("GNU"),
+            entry("uutils"),
+            entry("mixed"),
+            get(id, "JUtils", 1)?.rate / best(id, 1)?
+        )
+        .unwrap();
+        let r = get(id, "JUtils", 30)?;
+        writeln!(
+            parallel_rows,
+            "| {label} | {} | {} | {} | {:.2}× | {:.2} | {:.2} | {:.2} | {:.2} |",
+            rate(8)?,
+            rate(16)?,
+            rate(30)?,
+            r.rate / best(id, 30)?,
+            r.p95,
+            r.cpu_ms,
+            r.rate * r.cpu_ms / 1000.,
+            r.peak_mib
+        )
+        .unwrap();
+    }
+    table(&mut readme, "File and process commands", &singles)?;
+    table(
+        &mut readme,
+        "Concurrent file and process commands",
+        &parallel_rows,
+    )?;
     let mut workflows = String::new();
     let mut inspection = String::new();
     let mut pipelines = String::new();

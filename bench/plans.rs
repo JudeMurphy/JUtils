@@ -24,7 +24,7 @@ pub fn stdin_file(name: &str) -> &'static str {
     }
 }
 
-fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
+fn fixture(dir: &Path, cases: &Matrix, excerpts: bool, fresh: bool) -> io::Result<()> {
     use std::fmt::Write as _;
     let needs = |arg: &str| {
         cases.iter().any(|(name, variants)| {
@@ -41,7 +41,7 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
         fs::create_dir(dir.join("tree"))?;
         for i in 0..512 {
             let file = File::create(dir.join(format!("tree/file{i:03}.rs")))?;
-            if git {
+            if git && !fresh {
                 // Keep unchanged files outside Git's same-second index check.
                 file.set_modified(
                     std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_735_689_600),
@@ -188,7 +188,7 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn bins() -> Vec<PathBuf> {
+pub fn bins() -> Vec<PathBuf> {
     let mut paths = vec![];
     for formula in fs::read_dir(Path::new(ROOT).join("target/competitors"))
         .into_iter()
@@ -201,7 +201,7 @@ fn bins() -> Vec<PathBuf> {
     }
     paths
 }
-fn which(bins: &[PathBuf], name: &str) -> Option<String> {
+pub fn which(bins: &[PathBuf], name: &str) -> Option<String> {
     let executable = |p: &PathBuf| {
         p.is_file()
             && p.metadata()
@@ -440,7 +440,7 @@ fn standard(j: &str) -> Matrix {
 
 pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
     let suite = cfg.suite.as_str();
-    let mut m = if suite.is_empty() {
+    let mut m = if suite.is_empty() || suite == "--fresh-index" {
         standard(j)
     } else {
         let cases = match suite {
@@ -467,7 +467,7 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
     }
     let excerpts =
         suite == "--counters" && (cfg.selected("head-batch") || cfg.selected("tail-batch"));
-    fixture(dir, &m, excerpts)?;
+    fixture(dir, &m, excerpts, suite == "--fresh-index")?;
     if excerpts {
         let code = fs::read(dir.join("code"))?;
         let paths: Vec<_> = (0..64).map(|i| format!("part-{i}")).collect();
@@ -698,7 +698,13 @@ fn selector_path_fixtures_match_original_inputs() {
 #[test]
 fn seeded_inputs_match_published_workloads() {
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path(), &utilities("--large", LARGE, "jutils"), false).unwrap();
+    fixture(
+        dir.path(),
+        &utilities("--large", LARGE, "jutils"),
+        false,
+        false,
+    )
+    .unwrap();
     let digests = command("/usr/bin/shasum", dir.path())
         .args(["-a", "256", "code", "large"])
         .output()

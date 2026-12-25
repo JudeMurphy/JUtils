@@ -11,6 +11,8 @@ After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code.
 | Locate an implementation | `rg -n -F 'fn run' src` or `rg --files -g '*.rs'` | Use native ripgrep for ignore-aware discovery. Use the project's syntax search, such as `ast-grep`, for code structure. |
 | Include hidden and ignored files | `jutils find src -name '*.rs' -type f` | This skips symlink targets. Omit `-type f` to include matching directories and links. Append `-print0` for NUL delimiters. Use native `find` for pruning or richer globs. |
 | Search a known file | `jutils batch rg -nF 'fn run' src/files.rs` | This uses one explicit stage with the batch exit and pipe rules. Use ripgrep directly for regexes, configuration, binary detection, multiple files or a consumer that can close the pipe. |
+| Compare files | `jutils diff -q old.rs new.rs` or `jutils diff -u old.rs new.rs` | Status 1 means different. Use a separate call if the next read must still run. Keep repository diffs with Git. |
+| Check a process before a read | `jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs` | Use one live process owned by the caller. Prefer native `ps` for a single check or other formats. |
 | Inspect a match with context | `jutils grep -Fn 'fn run' src/files.rs` then `jutils pipe nl -ba src/files.rs :: sed -n 40,75p` | The excerpt keeps original line numbers. Use `cat -n` in place of `nl -ba` for BSD cat numbering. |
 | Check paths and links | `jutils pwd -P`, `jutils realpath src`, `jutils readlink .claude/skills/jutils` | Use `pwd -L` for a logical path. `realpath` resolves an existing path. `readlink` reports the stored target and `-n` omits the newline. |
 | Inspect a build log | `jutils tail -n 40 build.log` or `jutils awk 'END {print NR}' build.log` | AWK counts a final unterminated record. `wc -l` counts LF bytes. Use native `tail -f` for a live stream. |
@@ -18,6 +20,8 @@ After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code.
 ## When to use the shell or the original tool
 
 Use the shell's own `pwd`, `cd`, `command -v`, `test` and globbing for shell state or a single check. A batch becomes useful when several external reads can share stdout. Use `git ls-files` for tracked files and `git ls-tree` for committed contents. A physical `find` can visit ignored files and untracked build outputs.
+
+Run `cp`, `mkdir` and `rm` separately with the exact approved flags and paths. The [standalone forms](../README.md#compatibility) can modify files. Never combine them with read-only batches or replay a failed sequence automatically.
 
 Keep `du`, `df`, `file`, `jq`, compilers, package managers and tests with their own implementations. Preserve environment, approvals and working directory for writes, network access and any command that may run project code. Never feed a filename list into a shell as source. For arbitrary names, keep NUL separators end to end.
 

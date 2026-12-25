@@ -3,7 +3,6 @@ use memchr::memchr_iter;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{MetadataExt, OpenOptionsExt},
@@ -13,6 +12,10 @@ pub type Outcome = Option<io::Result<u8>>;
 const BLOCK: usize = 128 * 1024;
 
 pub fn regular(path: &str) -> Option<File> {
+    regular_info(path).map(|(file, _)| file)
+}
+
+pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
     if path.starts_with(['-', '+'])
         || path.starts_with("/dev/")
         || !fs::metadata(path).ok()?.is_file()
@@ -28,13 +31,19 @@ pub fn regular(path: &str) -> Option<File> {
     if !meta.is_file() {
         return None;
     }
-    let output = File::from(io::stdout().as_fd().try_clone_to_owned().ok()?)
-        .metadata()
-        .ok()?;
-    if (meta.dev(), meta.ino()) == (output.dev(), output.ino()) {
+    // No need to duplicate and close stdout on every input in a batch.
+    let mut output = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat initializes the supplied stat on success and borrows fd 1.
+    let output = unsafe {
+        if libc::fstat(libc::STDOUT_FILENO, output.as_mut_ptr()) != 0 {
+            return None;
+        }
+        output.assume_init()
+    };
+    if (meta.dev(), meta.ino()) == (output.st_dev as u64, output.st_ino) {
         return None;
     }
-    Some(file)
+    Some((file, meta))
 }
 
 pub fn number(s: &str) -> Option<usize> {
@@ -47,6 +56,9 @@ pub fn number(s: &str) -> Option<usize> {
 
 pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     match (tool, args) {
+        ("diff", args) if c => crate::diff::run(args, out),
+        #[cfg(target_os = "macos")]
+        ("ps", args) if c => crate::ps::run(args, out),
         ("ls", args)
             if c && [
                 "CLICOLOR",

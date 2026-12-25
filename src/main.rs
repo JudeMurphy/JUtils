@@ -1,6 +1,10 @@
 //! Explicit multicall entry point. Never parse a shell command or install shims.
+mod diff;
 mod files;
+mod mutations;
 mod paths;
+#[cfg(target_os = "macos")]
+mod ps;
 mod records;
 
 use std::env;
@@ -16,7 +20,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
 Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
-       pwd basename dirname realpath readlink stat rg
+       pwd basename dirname realpath readlink stat rg diff cp mkdir rm ps
 See README.md for supported fast paths and delegated operations.";
 
 fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
@@ -48,9 +52,11 @@ fn main() -> ExitCode {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        "ls" | "cat" | "pwd" | "realpath" => format!("/bin/{tool}"),
+        "ls" | "cat" | "pwd" | "realpath" | "cp" | "mkdir" | "rm" => format!("/bin/{tool}"),
         "grep" | "cut" | "head" | "tail" | "sed" | "find" | "wc" | "sort" | "uniq" | "tr"
         | "awk" | "nl" | "basename" | "dirname" | "readlink" | "stat" => format!("/usr/bin/{tool}"),
+        "ps" if !gnu => String::from("/bin/ps"),
+        "diff" => String::from("/usr/bin/diff"),
         "rg" if !gnu => String::from("rg"),
         "git" if !gnu => return exec("git".as_ref(), &args),
         "apple-git" if !gnu => {
@@ -95,10 +101,21 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let c = matches!(env::var("LC_ALL").as_deref(), Ok("C" | "POSIX"));
     let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
-    let fast = !io::stdout().is_terminal() && env::var_os("COMMAND_MODE").is_none();
+    let standard = env::var_os("COMMAND_MODE").is_none();
+    // Keep file mutations out of read-only batches, including all fallback routes.
+    if matches!(tool, "cp" | "mkdir" | "rm") {
+        if c && standard
+            && let Some(a) = parsed.as_deref()
+            && let Some(status) = mutations::run(tool, a)
+        {
+            return ExitCode::from(status);
+        }
+        return exec(native.as_ref(), &args);
+    }
+    let fast = standard && !io::stdout().is_terminal();
+    let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let result = match (tool, parsed.as_deref()) {
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
         ("pipe", Some(a)) => records::pipeline(a, c, &mut out),
