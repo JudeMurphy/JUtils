@@ -34,6 +34,8 @@ LC_ALL=C jutils sed -n 10,30p report.txt
 
 Use `grep -Fn` for numbered fixed strings on bounded text. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
 
+For large text files, use `grep -Fc needle`, `grep -c '^$'` for empty lines, `grep -c '.'` for nonempty lines, or the record counters below. They stream beyond 32 MiB. Prefer a standalone command when a NUL byte, a record over 32 MiB or more than 2,147,483,647 records could require native fallback.
+
 For empty input, `awk 'END {print NR}'` prints zero, `sed -n '$='` prints nothing and `grep -c '^'` prints zero with status 1.
 
 Use `cut -b 8-19` for byte columns, `awk -F: '{print $2}'` for a field, `sort -u` for sorted distinct lines and `uniq -c` for adjacent runs. For one directory, `ls -1A` includes hidden entries and `find DIR -maxdepth 1 -type f -print` selects direct regular files. See the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility) for exact flags, limits, `cat`, `tr` and other forms.

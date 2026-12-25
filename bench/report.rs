@@ -54,6 +54,9 @@ fn load<'a>(data: &mut Data<'a>, csv: &'a str, startup: bool) -> io::Result<()> 
 }
 
 fn value(v: f64) -> String {
+    if v < 10.0 {
+        return format!("{v:.3}");
+    }
     let mut text = format!("{v:.1}");
     let mut i = text.len() - 2;
     while i > 3 {
@@ -86,6 +89,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         "m4-tools.csv",
         "m4-counts.csv",
         "m4-dense.csv",
+        "m4-stream.csv",
         "m4-counts-startup.csv",
     ]
     .map(|name| fs::read_to_string(bench.join(name)));
@@ -94,7 +98,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         load(
             &mut data,
             file.as_ref().map_err(|e| io::Error::other(e.to_string()))?,
-            i == 3,
+            i + 1 == files.len(),
         )?;
     }
     let get = |name: &str, label: &str, n| {
@@ -224,8 +228,9 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         }
         table(&mut readme, title, &rows)?;
     }
-    let mut description =
-        String::from("JUtils record counting throughput compared with GNU awk and macOS awk.");
+    let mut description = String::from(
+        "JUtils record counts on 1.75 MiB of source compared with GNU awk and macOS awk.",
+    );
     for (n, [ours, gnu, bsd]) in &bars {
         let jobs = if *n == 1 { "job" } else { "jobs" };
         write!(
@@ -236,26 +241,34 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         )
         .unwrap();
     }
+    let large = get("awk-logs", "JUtils", 1)?.rate;
+    let gnu = large / get("awk-logs", "GNU", 1)?.rate;
+    let bsd = large / get("awk-logs", "BSD", 1)?.rate;
+    write!(
+        description,
+        " On 112 MiB at one job, {large:.1} files per second, {gnu:.2}× GNU awk and {bsd:.2}× macOS awk."
+    )
+    .unwrap();
     let image = readme
         .lines()
         .find(|line| line.starts_with("![") && line.ends_with("](bench/counts.svg)"))
         .ok_or_else(|| io::Error::other("missing README counts chart"))?;
     readme = readme.replacen(image, &format!("![{description}](bench/counts.svg)"), 1);
-    Ok((readme, chart(&bars, &description)))
+    Ok((readme, chart(&bars, &description, large, gnu, bsd)))
 }
 
-fn chart(bars: &[(usize, [f64; 3])], description: &str) -> String {
+fn chart(bars: &[(usize, [f64; 3])], description: &str, large: f64, gnu: f64, bsd: f64) -> String {
     let peak = bars
         .iter()
         .flat_map(|(_, rates)| rates)
         .copied()
         .fold(0., f64::max);
     let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="636" viewBox="0 0 1000 636" role="img" aria-labelledby="title desc">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="754" viewBox="0 0 1000 754" role="img" aria-labelledby="title desc">
 <title id="title">JUtils throughput compared with GNU awk and macOS awk</title>
 <desc id="desc">{description}</desc>
-<!-- Source: bench/m4-counts.csv (awk-code) -->
-<rect width="1000" height="636" rx="20" fill="#090e1b"/>
+<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-stream.csv (awk-logs) -->
+<rect width="1000" height="754" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
 <text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Counting records with awk</text>
 <text x="36" y="89" font-size="20" fill="#becadc">1.75 MiB of source per file  ·  Higher throughput is better</text>
@@ -309,7 +322,22 @@ fn chart(bars: &[(usize, [f64; 3])], description: &str) -> String {
             svg.push_str("</g>\n");
         }
     }
-    svg.push_str("</g></svg>\n");
+    writeln!(
+        svg,
+        r##"<rect x="28" y="629" width="944" height="99" rx="12" fill="#1b1c35"/>
+<g font-size="18" font-weight="600" fill="#c8d2e4">
+<text x="52" y="663">112 MiB of source  ·  1 job</text>
+<text x="560" y="663" text-anchor="middle">vs GNU awk</text>
+<text x="835" y="663" text-anchor="middle">vs macOS awk</text>
+</g>
+<g font-size="30" font-weight="700" fill="#b9a4ff">
+<text x="52" y="705">{large:.1} files/s</text>
+<text x="560" y="705" text-anchor="middle">{gnu:.2}×</text>
+<text x="835" y="705" text-anchor="middle">{bsd:.2}×</text>
+</g>
+</g></svg>"##
+    )
+    .unwrap();
     svg
 }
 

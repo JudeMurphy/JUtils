@@ -1,4 +1,4 @@
-use crate::files::{Outcome, blocks, number, regular};
+use crate::files::{Outcome, number, regular, scan_blocks};
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem::Finder, memrchr};
 use std::{
     env,
@@ -14,10 +14,26 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 "END {print NR}" | "END { print NR }" | "END{print NR}",
                 path,
             ],
-        ) if !path.contains('=') => record_count(tool, regular(path)?, out),
-        ("sed", ["-n", "$=", path]) => record_count(tool, regular(path)?, out),
+        ) if !path.contains('=') => record_count(tool, regular(path)?, Rows::All, out),
+        ("sed", ["-n", "$=", path]) => record_count(tool, regular(path)?, Rows::All, out),
         ("grep", ["-c", "^" | "$" | "", path]) if env::var_os("GREP_OPTIONS").is_none() => {
-            record_count(tool, regular(path)?, out)
+            record_count(tool, regular(path)?, Rows::All, out)
+        }
+        (
+            "grep",
+            [
+                flag @ ("-c" | "-cv" | "-vc"),
+                re @ ("^$" | "." | "^."),
+                path,
+            ],
+        ) if env::var_os("GREP_OPTIONS").is_none() => {
+            let empty = (*re == "^$") != flag.contains('v');
+            record_count(
+                tool,
+                regular(path)?,
+                if empty { Rows::Empty } else { Rows::Nonempty },
+                out,
+            )
         }
         ("grep", [options @ .., needle, path]) => {
             let flag = match options {
@@ -56,20 +72,10 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 ..Search::default()
             };
             if matches!(mode, Mode::Count) {
-                // No output before EOF. Inspect chunks for NULs while counting.
-                if f.metadata().ok()?.len() > MAX_TEXT {
-                    return None;
-                }
-                let mut input = f.take(MAX_TEXT + 1);
-                let mut binary = false;
-                if let Err(err) = chunks(&mut input, |buf| {
-                    binary |= memchr(0, buf).is_some();
-                    search.scan(buf, &finder, mode, out)
-                }) {
-                    return Some(Err(err));
-                }
-                if binary || input.limit() == 0 {
-                    return None;
+                match scan_chunks(f, true, |buf| search.scan(buf, &finder, mode, out)) {
+                    Ok(true) if search.matches <= i32::MAX as u64 => (),
+                    Ok(_) => return None,
+                    Err(e) => return Some(Err(e)),
                 }
             } else {
                 let data = text(f)?;
@@ -196,30 +202,117 @@ fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) 
 
 // These BSD tools have different NUL conventions. Decide before emitting a byte.
 const MAX_TEXT: u64 = 32 * 1024 * 1024;
-// These expressions count records, including a final unterminated row. Delay all
-// output until EOF so binary input and growing files can still use the native tool.
-fn record_count(tool: &str, f: File, out: &mut impl Write) -> Outcome {
-    if f.metadata().ok()?.len() > MAX_TEXT {
-        return None;
+
+// Counts produce no output until EOF. Validate each record instead of imposing
+// the whole-file memory limit on streams. Reject binary input before copying it.
+fn checked_blocks(
+    input: impl Read,
+    check: bool,
+    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut carry = 0;
+    scan_blocks(input, |buf| {
+        if check {
+            let room = MAX_TEXT as usize - carry;
+            if memchr(0, buf).is_some()
+                || (buf.len() > room && memchr(b'\n', &buf[..room]).is_none())
+            {
+                return Ok(false);
+            }
+            carry = memrchr(b'\n', buf).map_or(carry + buf.len(), |i| buf.len() - i - 1);
+        }
+        visit(buf)?;
+        Ok(true)
+    })
+}
+
+enum Rows {
+    All,
+    Empty,
+    Nonempty,
+}
+
+// An LF following another LF terminates an empty record. Treat the start
+// of the file as a virtual LF and carry the previous byte across reads.
+fn newline_pairs(buf: &[u8], mut prev: bool) -> (usize, usize) {
+    let (mut lines, mut empty) = (0, 0);
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let (blocks, buf) = buf.as_chunks::<16>();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is baseline and each load covers one complete vector.
+        unsafe {
+            let mut last = vdupq_n_u8(if prev { 255 } else { 0 });
+            for group in blocks.chunks(255) {
+                let mut lf = vdupq_n_u8(0);
+                let mut pairs = vdupq_n_u8(0);
+                for block in group {
+                    let hits = vceqq_u8(vld1q_u8(block.as_ptr()), vdupq_n_u8(b'\n'));
+                    let before = vextq_u8::<15>(last, hits);
+                    lf = vsubq_u8(lf, hits);
+                    pairs = vsubq_u8(pairs, vandq_u8(before, hits));
+                    last = hits;
+                }
+                lines += vaddlvq_u8(lf) as usize;
+                empty += vaddlvq_u8(pairs) as usize;
+            }
+            prev = vgetq_lane_u8::<15>(last) != 0;
+        }
     }
-    let mut input = f.take(MAX_TEXT + 1);
-    let (mut lines, mut partial, mut binary) = (0, false, false);
-    if let Err(e) = blocks(&mut input, |buf| {
-        binary |= memchr(0, buf).is_some();
-        lines += memchr_iter(b'\n', buf).count();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86_64. Each unaligned load reads 16 bytes.
+        unsafe {
+            for block in blocks {
+                let bytes = _mm_loadu_si128(block.as_ptr().cast());
+                let hits = _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(10))) as u16;
+                lines += hits.count_ones() as usize;
+                empty += (hits & ((hits << 1) | u16::from(prev))).count_ones() as usize;
+                prev = hits & 0x8000 != 0;
+            }
+        }
+    }
+    for &byte in buf {
+        let lf = byte == b'\n';
+        lines += usize::from(lf);
+        empty += usize::from(lf && prev);
+        prev = lf;
+    }
+    (lines, empty)
+}
+
+fn record_count(tool: &str, f: impl Read, rows: Rows, out: &mut impl Write) -> Outcome {
+    let (mut lines, mut empty, mut partial) = (0, 0, false);
+    match checked_blocks(f, true, |buf| {
+        if matches!(rows, Rows::All) {
+            lines += memchr_iter(b'\n', buf).count();
+        } else {
+            let (n, blank) = newline_pairs(buf, !partial);
+            lines += n;
+            empty += blank;
+        }
         partial = !buf.ends_with(b"\n");
         Ok(())
     }) {
-        return Some(Err(e));
-    }
-    if binary || input.limit() == 0 {
-        return None;
+        Ok(true) => (),
+        Ok(false) => return None,
+        Err(e) => return Some(Err(e)),
     }
     let total = lines + usize::from(partial);
+    if total > i32::MAX as usize {
+        return None;
+    }
     if total == 0 && tool == "sed" {
         return Some(Ok(0));
     }
-    Some(writeln!(out, "{total}").map(|_| u8::from(tool == "grep" && total == 0)))
+    let count = match rows {
+        Rows::All => total,
+        Rows::Empty => empty,
+        Rows::Nonempty => total - empty,
+    };
+    Some(writeln!(out, "{count}").map(|_| u8::from(tool == "grep" && count == 0)))
 }
 
 fn text(f: File) -> Option<Vec<u8>> {
@@ -250,10 +343,18 @@ pub fn split(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 // Hand over complete records in blocks. Only a record straddling reads is copied.
-fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+fn chunks(input: impl Read, emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    scan_chunks(input, false, emit).map(|_| ())
+}
+
+fn scan_chunks(
+    input: impl Read,
+    check: bool,
+    mut emit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut pending = Vec::new();
-    blocks(input, |buf| {
-        let mut rest = &buf[..];
+    let valid = checked_blocks(input, check, |buf| {
+        let mut rest = buf;
         if !pending.is_empty() {
             let n = memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
             pending.extend_from_slice(&rest[..n]);
@@ -271,10 +372,10 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
         pending.extend_from_slice(rest);
         Ok(())
     })?;
-    if !pending.is_empty() {
+    if valid && !pending.is_empty() {
         emit(&pending)?;
     }
-    Ok(())
+    Ok(valid)
 }
 
 fn slice(range: &str, path: &str, out: &mut impl Write) -> Outcome {
@@ -717,6 +818,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_records_match_scalar_across_vectors_and_short_reads() {
+        let data = (0usize..8192)
+            .map(|i| {
+                if i.wrapping_mul(7919) % 19 < 12 {
+                    b'\n'
+                } else {
+                    b'x'
+                }
+            })
+            .collect::<Vec<_>>();
+        let dense = [b'\n'; 8192];
+        for input in [&data[..], &dense[..]] {
+            for start in 0..16 {
+                for size in [0, 1, 15, 16, 17, 31, 63, 4079, 4080, 4081, 8159, 8160, 8161] {
+                    let buf = &input[start..start + size];
+                    for prev in [false, true] {
+                        let lines = buf.iter().filter(|&&x| x == b'\n').count();
+                        let empty = buf.windows(2).filter(|p| *p == b"\n\n").count()
+                            + usize::from(prev && buf.first() == Some(&b'\n'));
+                        assert_eq!(newline_pairs(buf, prev), (lines, empty));
+                    }
+                }
+            }
+        }
+        for i in (0..=data.len()).step_by(127) {
+            let mut out = vec![];
+            let input = data[..i].chain(&data[i..]);
+            let expected = data
+                .split_inclusive(|&c| c == b'\n')
+                .filter(|s| *s == b"\n")
+                .count();
+            assert_eq!(
+                record_count("grep", input, Rows::Empty, &mut out)
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            assert_eq!(out, format!("{expected}\n").as_bytes());
+        }
+    }
+
+    #[test]
     fn read_errors_are_not_eof() {
         struct Broken;
         impl Read for Broken {
@@ -727,6 +870,13 @@ mod tests {
         let mut output = vec![];
         let input = (&b"first\n"[..]).chain(Broken);
         assert!(grep(input, Finder::new("first"), Mode::Wc, &mut output).is_err());
+        assert!(output.is_empty());
+        let input = (&b"\n\n"[..]).chain(Broken);
+        assert!(
+            record_count("grep", input, Rows::Empty, &mut output)
+                .unwrap()
+                .is_err()
+        );
         assert!(output.is_empty());
     }
 

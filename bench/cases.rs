@@ -37,6 +37,11 @@ pub const COUNTERS: Cases = &[
     ("grep-lines", &["grep", "-c", "^", "lines"]),
     ("fold-code", &["grep", "-i", "NeEDLe", "code"]),
     ("fold-large", &["grep", "-ic", "NeEDLe", "large"]),
+    ("awk-logs", &["awk", "END {print NR}", "logs"]),
+    ("sed-logs", &["sed", "-n", "$=", "logs"]),
+    ("grep-logs", &["grep", "-Fc", "needle", "logs"]),
+    ("blank-lines", &["grep", "-c", "^$", "lines"]),
+    ("sed-dense-log", &["sed", "-n", "$=", "dense-log"]),
 ];
 
 pub const EXTRA: Cases = &[

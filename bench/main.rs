@@ -229,13 +229,7 @@ fn main() -> io::Result<()> {
     let mut rng = Seed::new(431);
     writeln!(results, "{HEADER}")?;
     for (name, plans) in matrix {
-        let input = match name.as_str() {
-            "tr" | "tr-upper" | "delete" => "code",
-            "large-tr" => "large",
-            "strip-cr" => "crlf",
-            _ => "/dev/null",
-        };
-        let source = dir.join(input);
+        let source = dir.join(plans::stdin_file(&name));
         let source = source.to_str().unwrap();
         let run = |jobs, rounds, index: usize| {
             measure(jobs, rounds, source, &plans[index].1, drain, |exe| {

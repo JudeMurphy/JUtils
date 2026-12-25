@@ -15,13 +15,23 @@ fn argv(args: &[&str]) -> Plan {
     args.iter().map(|s| s.to_string()).collect()
 }
 
-fn fixture(dir: &Path, suite: &str, cases: &Matrix) -> io::Result<()> {
+pub fn stdin_file(name: &str) -> &'static str {
+    match name {
+        "tr" | "tr-upper" | "delete" => "code",
+        "large-tr" => "large",
+        "strip-cr" => "crlf",
+        _ => "/dev/null",
+    }
+}
+
+fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
     use std::fmt::Write as _;
     let needs = |arg: &str| {
-        cases.iter().any(|(_, variants)| {
-            variants
-                .iter()
-                .any(|(_, plan)| plan.iter().any(|v| v == arg))
+        cases.iter().any(|(name, variants)| {
+            stdin_file(name) == arg
+                || variants
+                    .iter()
+                    .any(|(_, plan)| plan.iter().any(|v| v == arg))
         })
     };
     let git = cases
@@ -45,13 +55,15 @@ fn fixture(dir: &Path, suite: &str, cases: &Matrix) -> io::Result<()> {
     if git || needs("lines") {
         fs::write(dir.join("lines"), vec![b'\n'; 10_000_000])?;
     }
-    if !git
-        && !needs("code")
-        && !needs("tr")
-        && !needs("large")
-        && !needs("logs")
-        && suite != "--counters"
-    {
+    if needs("dense-log") {
+        let mut file = File::create(dir.join("dense-log"))?;
+        let block = vec![b'\n'; 1 << 20];
+        for _ in 0..40 {
+            file.write_all(&block)?;
+        }
+    }
+    let code_file = git || excerpts || needs("code") || needs("crlf") || needs("large");
+    if !code_file && !needs("logs") {
         return Ok(());
     }
     let mut code = String::with_capacity(1835027);
@@ -67,16 +79,19 @@ fn fixture(dir: &Path, suite: &str, cases: &Matrix) -> io::Result<()> {
         .unwrap();
         code.extend_from_within(start..);
     }
-    if git || needs("large") || needs("logs") || cases.iter().any(|(n, _)| n == "large-tr") {
+    if git || needs("large") {
         let mut f = File::create(dir.join("large"))?;
         for _ in 0..16 {
             f.write_all(code.as_bytes())?;
         }
-        if needs("logs") {
-            let mut logs = File::create(dir.join("logs"))?;
-            for _ in 0..64 {
-                logs.write_all(code.as_bytes())?;
-            }
+    }
+    if needs("logs") {
+        let mut logs = File::create(dir.join("logs"))?;
+        for _ in 0..64 {
+            logs.write_all(code.as_bytes())?;
+        }
+        if !code_file {
+            return Ok(());
         }
     }
     if git {
@@ -101,7 +116,7 @@ fn fixture(dir: &Path, suite: &str, cases: &Matrix) -> io::Result<()> {
     }
     code.push_str("changed module:end\n");
     fs::write(dir.join("code"), &code)?;
-    if suite == "--filters" {
+    if needs("crlf") {
         fs::write(dir.join("crlf"), code.replace("\n", "\r\n"))?;
     }
     Ok(())
@@ -320,8 +335,10 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
     if !cfg.only.iter().any(|case| case == "sequence") {
         m.retain(|(name, _)| cfg.selected(name));
     }
-    fixture(dir, suite, &m)?;
-    if suite == "--counters" && (cfg.selected("head-batch") || cfg.selected("tail-batch")) {
+    let excerpts =
+        suite == "--counters" && (cfg.selected("head-batch") || cfg.selected("tail-batch"));
+    fixture(dir, &m, excerpts)?;
+    if excerpts {
         let code = fs::read(dir.join("code"))?;
         let paths: Vec<_> = (0..64).map(|i| format!("part-{i}")).collect();
         for (i, path) in paths.iter().enumerate() {
@@ -433,14 +450,38 @@ fn failures_reach_the_caller() {
 }
 
 #[test]
-fn seeded_inputs_match_published_workloads() {
+fn standalone_filter_creates_stdin_fixture() {
     let dir = tempfile::tempdir().unwrap();
-    fixture(
+    let args = ["--filters", "--only", "strip-cr"];
+    let cfg = Settings::parse(args.into_iter().map(String::from)).unwrap();
+    let plans = matrix(&cfg, dir.path(), "jutils").unwrap();
+    let input = fs::read(dir.path().join(stdin_file(&plans[0].0))).unwrap();
+    assert!(input.ends_with(b"changed module:end\r\n"));
+}
+
+#[test]
+fn dense_counter_only_creates_its_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--counters", "--only", "sed-dense-log"];
+    let cfg = Settings::parse(args.into_iter().map(String::from)).unwrap();
+    let plans = matrix(&cfg, dir.path(), "jutils").unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let file = dir.path().join("dense-log");
+    assert_eq!(file.metadata().unwrap().len(), 40 << 20);
+    let count = verify(
+        &argv(&["/usr/bin/wc", "-l"]),
         dir.path(),
-        "--large",
-        &utilities("--large", LARGE, "jutils"),
+        file.to_str().unwrap(),
     )
     .unwrap();
+    assert_eq!(String::from_utf8(count).unwrap().trim(), "41943040");
+}
+
+#[test]
+fn seeded_inputs_match_published_workloads() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path(), &utilities("--large", LARGE, "jutils"), false).unwrap();
     let digests = command("/usr/bin/shasum", dir.path())
         .args(["-a", "256", "code", "large"])
         .output()

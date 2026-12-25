@@ -23,6 +23,10 @@ const COMMANDS: &[&[&str]] = &[
     &["grep", "a"],
     &["grep", "-c", "^"],
     &["grep", "-c", "$"],
+    &["grep", "-c", "^$"],
+    &["grep", "-cv", "^$"],
+    &["grep", "-c", "."],
+    &["grep", "-vc", "^."],
     &["grep", "-c", ""],
     &["sed", "-n", "$="],
     &["awk", "END {print NR}"],
@@ -680,6 +684,44 @@ fn sort_runs() {
     c.put(bytes);
     expect(c.j(&["batch", "sort", "in"]), 2, b"");
 }
+#[test]
+fn counts_stream_across_files_larger_than_the_text_limit() {
+    let c = Case::new();
+    let mut data = b"src/module.rs: fn find_needle() { return; }\n".repeat(800_000);
+    assert!(data.len() > 32 << 20);
+    data.extend_from_slice(b"\nneedle\nincomplete");
+    c.put(&data);
+    for cmd in [
+        &["awk", "END {print NR}"][..],
+        &["sed", "-n", "$="],
+        &["grep", "-c", "^"],
+        &["grep", "-c", "^$"],
+        &["grep", "-vc", "^$"],
+        &["grep", "-c", "^."],
+        &["grep", "-Fc", "needle"],
+        &["grep", "-ic", "NEEDLE"],
+        &["grep", "-vc", "needle"],
+    ] {
+        let args = [cmd, &["in"]].concat();
+        same(
+            &args,
+            c.j(&[&["batch"][..], &args].concat()),
+            c.invoke(&args, true, false),
+        );
+    }
+    // One NUL in the final block invalidates a count without leaking a prefix.
+    data.push(0);
+    c.put(data);
+    for cmd in [
+        &["awk", "END{print NR}"][..],
+        &["sed", "-n", "$="],
+        &["grep", "-c", "^$"],
+        &["grep", "-Fc", "needle"],
+    ] {
+        expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+    }
+}
+
 #[test]
 fn text_limit() {
     let c = Case::new();

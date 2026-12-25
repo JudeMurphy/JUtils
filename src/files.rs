@@ -202,14 +202,26 @@ fn literal(s: &str) -> bool {
 }
 
 pub fn blocks(
-    mut input: impl Read,
+    input: impl Read,
     mut consume: impl FnMut(&mut [u8]) -> io::Result<()>,
 ) -> io::Result<()> {
+    scan_blocks(input, |buf| consume(buf).map(|_| true)).map(|_| ())
+}
+
+// A validator may stop before EOF to delegate the untouched output to the host.
+pub fn scan_blocks(
+    mut input: impl Read,
+    mut consume: impl FnMut(&mut [u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
     let mut buf = [0; BLOCK];
     loop {
         match input.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => consume(&mut buf[..n])?,
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if !consume(&mut buf[..n])? {
+                    return Ok(false);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
