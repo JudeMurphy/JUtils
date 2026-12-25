@@ -7,6 +7,7 @@ struct Row {
     rate: f64,
     median: f64,
     p95: f64,
+    peak_mib: f64,
 }
 type Data<'a> = HashMap<(&'a str, &'a str, usize), Row>;
 
@@ -31,7 +32,7 @@ fn load<'a>(data: &mut Data<'a>, csv: &'a str, startup: bool) -> io::Result<()> 
         if variant.starts_with("previous") {
             continue;
         }
-        let [rate, p50, p95, _, _] = metrics else {
+        let [rate, p50, p95, _, rss] = metrics else {
             return Err(bad());
         };
         let number = |s: &str| {
@@ -44,6 +45,7 @@ fn load<'a>(data: &mut Data<'a>, csv: &'a str, startup: bool) -> io::Result<()> 
             rate: number(rate)?,
             median: number(p50)?,
             p95: number(p95)?,
+            peak_mib: number(rss)? / 1_048_576.,
         };
         let key = (name, variant, jobs.parse().map_err(|_| bad())?);
         if row.rate == 0. || data.insert(key, row).is_some() {
@@ -129,8 +131,22 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     let mut summary = String::new();
     let numbered = get("cat-window", "JUtils", 1)?.rate;
     writeln!(summary,"| [Number a 21-line excerpt in 112 MiB](#repository-traversal) | **{numbered:.1} files/s** | {:.2}× macOS cat + sed · {:.2}× GNU cat + sed |", numbered/get("cat-window","BSD",1)?.rate, numbered/get("cat-window","GNU",1)?.rate).unwrap();
+    for (case, order) in [("sort-cycling", "cycling"), ("sort-shuffled", "shuffled")] {
+        let rate = get(case, "JUtils", 1)?.rate;
+        writeln!(
+            summary,
+            "| [Deduplicate 1.2M paths, {order}](#filtering-and-deduplication) | **{} files/s** | {:.2}× macOS sort · {:.2}× GNU sort |",
+            value(rate), rate / get(case, "BSD", 1)?.rate, rate / get(case, "GNU", 1)?.rate
+        ).unwrap();
+    }
     let inspect = get("inspect", "JUtils", 30)?.rate;
     writeln!(summary,"| [Six path checks, 30 jobs](#path-checks-in-one-process) | **{} runs/s** | {:.2}× macOS utilities |", value(inspect), inspect/get("inspect","BSD",30)?.rate).unwrap();
+    let files = get("files", "batch", 30)?.rate;
+    writeln!(
+        summary,
+        "| [Seven file reads, 30 jobs](#agent-workflows) | **{} runs/s** | {:.2}× macOS utilities |",
+        value(files), files / get("files", "BSD", 30)?.rate
+    ).unwrap();
     let git = get("sequence", "batch", 30)?.rate;
     writeln!(summary,"| [Inspect files and Git, 30 jobs](#agent-workflows) | **{} runs/s** | {:.2}× macOS tools and Apple Git |", value(git), git/get("sequence","BSD",30)?.rate).unwrap();
     table(&mut readme, "", &summary)?;
@@ -276,9 +292,9 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
                 cmd.push_str(" < code");
             }
             write!(rows, "| `{cmd}` |").unwrap();
-            let rate = get(&name, "JUtils", 1)?.rate;
+            let ours = get(&name, "JUtils", 1)?;
             if !git {
-                write!(rows, " {} |", value(rate)).unwrap();
+                write!(rows, " {} |", value(ours.rate)).unwrap();
             }
             for &rival in rivals {
                 let key = match rival {
@@ -292,7 +308,10 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
                 write!(rows, " {cell} |").unwrap();
             }
             if !git {
-                write!(rows, " {:.2}× |", rate / best(&name, 1)?).unwrap();
+                write!(rows, " {:.2}× |", ours.rate / best(&name, 1)?).unwrap();
+            }
+            if title == "Filtering and deduplication" {
+                write!(rows, " {:.2} |", ours.peak_mib).unwrap();
             }
             rows.push('\n');
         }

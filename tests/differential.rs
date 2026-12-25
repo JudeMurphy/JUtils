@@ -1046,6 +1046,41 @@ fn grouped_and_interleaved_rows() {
 }
 
 #[test]
+fn repeated_lists_keep_changes_across_blocks() {
+    let c = Case::new();
+    let mut data = b"src/b.rs\nsrc/a.rs\n\nsrc/c.rs\n".repeat(48_000);
+    for at in [131_071, 131_072, data.len() - 19] {
+        data[at] = b'Z';
+    }
+    // Same 8-byte suffix, different paths and no fixed cycle.
+    for i in 0..8192 {
+        data.extend_from_slice(format!("crate-{}/src/lib.rs\n", i * i % 997).as_bytes());
+        if i % 127 == 0 {
+            data.extend_from_slice(b"tiny\n\n");
+        }
+    }
+    data.extend_from_slice(b"src/end.rs");
+    c.put(&data);
+    for args in [&["sort", "-u"][..], &["awk", "!seen[$0]++"]] {
+        c.fast_on_file(args);
+    }
+    // More than a million records force sort through the streaming table.
+    // Empty lines already occur in the input, so the answer stays the same.
+    let args = ["sort", "-u", "in"];
+    let expected = c.invoke(&args, true, false);
+    let mut large = vec![b'\n'; 1_000_001];
+    large.extend_from_slice(&data);
+    c.put(large);
+    same(&args, c.j(&["batch", "sort", "-u", "in"]), expected);
+
+    data.push(0);
+    c.put(data);
+    for tool in [["sort", "-u"], ["awk", "!seen[$0]++"]] {
+        expect(c.j(&["batch", tool[0], tool[1], "in"]), 2, b"");
+    }
+}
+
+#[test]
 fn record_lengths_match_awk() {
     const PROGRAMS: &[&str] = &[
         "length>0",

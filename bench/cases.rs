@@ -170,6 +170,11 @@ pub const SELECTORS: Cases = &[
     ("awk-unique", &["awk", "!seen[$0]++", "paths"]),
     ("sort-paths", &["sort", "-u", "paths"]),
     ("sort-cycling", &["sort", "-u", "cycling"]),
+    ("awk-cycling", &["awk", "!seen[$0]++", "cycling"]),
+    ("sort-shuffled", &["sort", "-u", "shuffled"]),
+    ("awk-shuffled", &["awk", "!seen[$0]++", "shuffled"]),
+    ("cat-numbered", &["cat", "-n", "large"]),
+    ("nl-numbered", &["nl", "-ba", "large"]),
     ("uniq-paths", &["uniq", "-c", "paths"]),
 ];
 

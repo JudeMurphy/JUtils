@@ -159,14 +159,13 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             )
         }
         ("cat", ["-n", path]) => {
-            let mut n = 0u64;
+            let mut prefix = records::LineNumber::new(1);
             let mut start = true;
             Some(
                 blocks(regular(path)?, |buf| {
                     for row in records::split(buf) {
                         if start {
-                            n += 1;
-                            records::write_number(out, n, 6, b'\t')?;
+                            out.write_all(prefix.next())?;
                         }
                         out.write_all(row)?;
                         start = row.ends_with(b"\n");

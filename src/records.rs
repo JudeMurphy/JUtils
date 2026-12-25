@@ -270,25 +270,26 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 return distinct(f, true, out);
             }
             let data = text(f)?;
-            let count = memchr_iter(b'\n', &data).count();
+            let data = if unique { unique_span(&data) } else { &data };
+            let count = memchr_iter(b'\n', data).count();
             if count > 1_000_000 {
                 return if unique {
-                    distinct(&data[..], true, out)
+                    distinct(data, true, out)
                 } else {
                     None
                 };
             }
             if unique {
                 let mut lines = Vec::with_capacity(count + 1);
-                lines.extend(runs(&data).map(|(row, _)| body(row)));
+                lines.extend(runs(data).map(|(row, _)| body(row)));
                 lines.sort_unstable();
                 lines.dedup();
                 return Some(write_lines(lines.into_iter(), out));
             }
             // Sample first so high-cardinality inputs can keep the smaller line index.
-            let sample: Vec<_> = split(&data).map(body).take(129).collect();
+            let sample: Vec<_> = split(data).map(body).take(129).collect();
             if sample.windows(2).filter(|p| p[0] == p[1]).count() >= 32 {
-                let mut runs: Vec<_> = runs(&data).map(|(row, n)| (body(row), n)).collect();
+                let mut runs: Vec<_> = runs(data).map(|(row, n)| (body(row), n)).collect();
                 runs.sort_unstable_by_key(|r| r.0);
                 if args.len() == 2 {
                     runs.reverse();
@@ -300,7 +301,7 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 ))
             } else {
                 let mut lines = Vec::with_capacity(count + 1);
-                lines.extend(split(&data).map(body));
+                lines.extend(split(data).map(body));
                 lines.sort_unstable();
                 if args.len() == 2 {
                     lines.reverse();
@@ -1139,11 +1140,11 @@ fn select_lines(f: File, start: usize, end: usize, pages: bool) -> Option<io::Re
     }
 }
 
-fn number_lines(data: &[u8], mut first: u64, all: bool, out: &mut impl Write) -> io::Result<u8> {
+fn number_lines(data: &[u8], first: u64, all: bool, out: &mut impl Write) -> io::Result<u8> {
+    let mut prefix = LineNumber::new(first);
     for row in split(data) {
         if all || row != b"\n" {
-            write_number(out, first, 6, b'\t')?;
-            first += 1;
+            out.write_all(prefix.next())?;
         } else {
             out.write_all(b"      \t")?;
         }
@@ -1202,7 +1203,7 @@ fn awk(data: &[u8], sep: Option<u8>, field: usize, out: &mut impl Write) -> io::
 }
 
 // Decimal prefixes on every output line share one stack buffer and one write.
-pub fn write_number(out: &mut impl Write, mut n: u64, width: usize, suffix: u8) -> io::Result<()> {
+fn decimal(mut n: u64, width: usize, suffix: u8) -> ([u8; 21], usize) {
     let mut bytes = [b' '; 21];
     bytes[20] = suffix;
     let mut start = 20;
@@ -1211,8 +1212,41 @@ pub fn write_number(out: &mut impl Write, mut n: u64, width: usize, suffix: u8) 
         bytes[start] = b'0' + (n % 10) as u8;
         n /= 10;
         if n == 0 {
-            return out.write_all(&bytes[start.min(20 - width)..]);
+            return (bytes, start.min(20 - width));
         }
+    }
+}
+
+fn write_number(out: &mut impl Write, n: u64, width: usize, suffix: u8) -> io::Result<()> {
+    let (bytes, start) = decimal(n, width, suffix);
+    out.write_all(&bytes[start..])
+}
+
+// Consecutive line numbers usually differ by just the units digit.
+pub struct LineNumber {
+    bytes: [u8; 21],
+    start: usize,
+}
+
+impl LineNumber {
+    pub fn new(first: u64) -> Self {
+        let (bytes, start) = decimal(first - 1, 6, b'\t');
+        Self { bytes, start }
+    }
+
+    pub fn next(&mut self) -> &[u8] {
+        let mut i = 19;
+        while self.bytes[i] == b'9' {
+            self.bytes[i] = b'0';
+            i -= 1;
+        }
+        if self.bytes[i] == b' ' {
+            self.bytes[i] = b'1';
+            self.start = self.start.min(i);
+        } else {
+            self.bytes[i] += 1;
+        }
+        &self.bytes[self.start..]
     }
 }
 
@@ -1245,13 +1279,45 @@ fn runs(mut data: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
     })
 }
 
+// A repeated list may end partway through its last copy. Only discard
+// whole rows, after checking every byte of the overlap, including the tail.
+fn unique_span(data: &[u8]) -> &[u8] {
+    if data.len() >= 4096 && data.ends_with(b"\n") {
+        // Bound the search on ordinary, non-repeating input.
+        let end = (data.len() / 2).min(64 << 10);
+        if let Some(i) = memchr::memmem::find(&data[1..end + 32], &data[..32]) {
+            let period = i + 1;
+            if data[i] == b'\n' && data[period..] == data[..data.len() - period] {
+                return &data[..period];
+            }
+        }
+    }
+    data
+}
+
 fn distinct(input: impl Read, sorted: bool, out: &mut impl Write) -> Outcome {
     // Retain one copy per key. The insertion index restores awk's input order.
     let mut seen = std::collections::HashMap::<Box<[u8]>, usize>::new();
     let mut bytes = 0;
     match scan_chunks(input, true, |buf| {
-        for (row, _) in runs(buf) {
+        let buf = unique_span(buf);
+        // Avoid hashing common paths over and over within one read. The index
+        // only suggests a candidate. Always compare the entire record.
+        let mut recent = None;
+        for (row, copies) in runs(buf) {
             let key = body(row);
+            if copies == 1
+                && buf.len() >= 32 << 10
+                && let Some(tail) = key.last_chunk::<8>()
+            {
+                let slots = recent.get_or_insert_with(|| [b"".as_slice(); 2048]);
+                let hash = u64::from_le_bytes(*tail).wrapping_mul(0x9e3779b97f4a7c15);
+                let slot = &mut slots[(hash >> 53) as usize];
+                if *slot == key {
+                    continue;
+                }
+                *slot = key;
+            }
             if !seen.contains_key(key) {
                 bytes += key.len();
                 if seen.len() == 262_144 || bytes > 16 << 20 {
@@ -1288,6 +1354,44 @@ fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequential_numbers_carry_and_grow() {
+        for power in 1..=19 {
+            let first = 10u64.pow(power) - 9;
+            let mut prefix = LineNumber::new(first);
+            for n in first..first + 21 {
+                assert_eq!(prefix.next(), format!("{n:6}\t").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn unique_span_requires_complete_identical_records() {
+        for period in [
+            b"\n".as_slice(),
+            b"abc\n\n",
+            b"z/a\nx/b\xFF\n",
+            b"a long shared prefix with no delimiter yet\nb\n",
+        ] {
+            let mut data = period.repeat(9000 / period.len());
+            assert_eq!(unique_span(&data), period);
+            for at in [0, 32, 4095, data.len() / 2, data.len() - 2, data.len() - 1] {
+                data[at] ^= 1;
+                assert_eq!(unique_span(&data), data);
+                data[at] ^= 1;
+            }
+        }
+        let mut data = b"two\nthree\n".repeat(8192);
+        data.extend_from_slice(b"two\n");
+        assert_eq!(unique_span(&data), b"two\nthree\n");
+        data.pop();
+        assert_eq!(unique_span(&data), data);
+        // Repeating bytes at an offset inside a row do not repeat whole rows.
+        let mut shifted = b"before\nafter".repeat(512);
+        shifted.extend_from_slice(b"before\n");
+        assert_eq!(unique_span(&shifted), shifted);
+    }
 
     #[test]
     fn records_match_reference_for_every_short_input() {

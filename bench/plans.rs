@@ -40,7 +40,13 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
     if git || needs("tree") {
         fs::create_dir(dir.join("tree"))?;
         for i in 0..512 {
-            File::create(dir.join(format!("tree/file{i:03}.rs")))?;
+            let file = File::create(dir.join(format!("tree/file{i:03}.rs")))?;
+            if git {
+                // Keep unchanged files outside Git's same-second index check.
+                file.set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_735_689_600),
+                )?;
+            }
         }
     }
     if needs("code.link") {
@@ -80,14 +86,21 @@ fn fixture(dir: &Path, cases: &Matrix, excerpts: bool) -> io::Result<()> {
             file.write_all(&block)?;
         }
     }
-    for (name, run, stride) in [("paths", 256, 1), ("cycling", 1, 17)] {
+    for (name, run, stride) in [("paths", 256, 1), ("cycling", 1, 17), ("shuffled", 1, 17)] {
         if !needs(name) {
             continue;
         }
         let rows: Vec<_> = (0..512).map(|i| format!("src/module_{i}.rs\n")).collect();
         let mut file = io::BufWriter::with_capacity(128 << 10, File::create(dir.join(name))?);
-        for i in 0..1_200_000 {
-            file.write_all(rows[i / run * stride % rows.len()].as_bytes())?;
+        // Use the same multiset as cycling, with a deterministic random order.
+        let mut keys: Vec<_> = (0..1_200_000)
+            .map(|i| (i / run * stride % rows.len()) as u16)
+            .collect();
+        if name == "shuffled" {
+            Seed::new(918).shuffle(&mut keys);
+        }
+        for key in keys {
+            file.write_all(rows[key as usize].as_bytes())?;
         }
         file.flush()?;
     }
@@ -567,6 +580,26 @@ fn failures_reach_the_caller() {
 }
 
 #[test]
+fn git_fixture_has_one_change_and_stable_tracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = Settings::parse(["--only", "git-status"].into_iter().map(String::from)).unwrap();
+    matrix(&cfg, root, "jutils").unwrap();
+    let index = root
+        .join(".git/index")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+    for entry in fs::read_dir(root.join("tree")).unwrap() {
+        let modified = entry.unwrap().metadata().unwrap().modified().unwrap();
+        assert!(index.duration_since(modified).unwrap().as_secs() > 0);
+    }
+    let status = verify(&argv(&["git", "status", "--porcelain"]), root, "/dev/null").unwrap();
+    assert_eq!(status, b" M code\n?? empty\n?? large\n?? lines\n");
+}
+
+#[test]
 fn standalone_filter_creates_stdin_fixture() {
     let dir = tempfile::tempdir().unwrap();
     let args = ["--filters", "--only", "strip-cr"];
@@ -640,6 +673,10 @@ fn selector_path_fixtures_match_original_inputs() {
         (
             "cycling",
             "f90733806f9260a2497d2a5f36b841581fe685778e6c839fc520f0a9461f1ae9",
+        ),
+        (
+            "shuffled",
+            "45513e4305d987779089a221365698cda1d21a0cd2cc13351eee4820d1ff8c45",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
