@@ -36,9 +36,9 @@ Use the normal workspace trust and tool approval prompts. Check `claude mcp get 
 {"reads":[["index","files","src",".rs"],["index","lines","src","fn main",".rs"],["head","-n","5","README.md"]]}
 ```
 
-Codex CLI 0.180.0 discovered both tools, checked reads and repeated code queries in two isolated projects, and rejected parent traversal. Claude Code 2.1.356 reported a connected stdio server and discovered the skills. A live Claude model call remains unverified. The [protocol tests](../tests/session.rs) check initialization, ordered reads and rejected operations.
+Codex CLI 0.180.0 discovered both tools and the array schema in two isolated projects. It verified single and grouped queries, per-row errors, warm index reuse and parent traversal rejection. Claude Code 2.1.356 reported a connected stdio server and discovered the skills. A live Claude model call remains unverified. The [protocol tests](../tests/session.rs) check initialization, ordered reads and rejected operations.
 
-A client should only enable this integration if the worker process runs with the intended filesystem restrictions. MCP tool permissions and permissions on shell commands can differ. The [MCP implementation](../src/mcp.rs) supports the stdio initialize handshake, ping, tool discovery and calls. `jutils_read` returns an ordered JSON array as text. `jutils_understand` returns one JSON object as text. Check `isError` before decoding. It has no shell execution fallback, resource subscriptions, prompts or remote transports.
+A client should only enable this integration if the worker process runs with the intended filesystem restrictions. MCP tool permissions and permissions on shell commands can differ. The [MCP implementation](../src/mcp.rs) supports the stdio initialize handshake, ping, tool discovery and calls. Both tools return JSON as text on success. `jutils_understand` returns one context object for a string query. An array query and `jutils_read` both return ordered rows. Check for a JSON-RPC error first. For a tool error, inspect the text. A failed single query can return a plain diagnostic. A batch with `isError: true` can still contain successful rows. The server has no shell execution fallback, resource subscriptions, prompts or remote transports.
 
 ## Native runner protocol
 
@@ -100,7 +100,13 @@ Streaming `cut` and text-mode `grep` reject records that would require buffering
 
 ## Code context
 
-Call `jutils_understand` with `{"root":"src","query":"payment processing"}` or send `["understand","src","payment processing"]` in a read set. The CLI equivalent is `jutils understand --root src "payment processing"`. When you already know several independent symbols, send one `jutils_read` request. Keep the same root for each related lookup.
+Call `jutils_understand` with `{"root":"src","query":"payment processing"}` or send `["understand","src","payment processing"]` in a read set. The CLI equivalent is `jutils understand --root src "payment processing"`. For independent lookups under one root, pass an array of 1–128 strings to `jutils_understand`. Each string is a separate query. The optional `full` flag applies to all of them.
+
+```json
+{"root":"src","query":["context_row","with_sources","valid_id"]}
+```
+
+An array always produces rows, even with one element. Duplicates preserve their positions. Inspect each `status` and its `context` or `error`. The 64 KiB request and 2 MiB combined reply budgets also apply here. After updating the binary, reconnect the client to refresh tool discovery. If `tools/list` advertises only a string query, use `jutils_read`. It also supports different roots, mixed file reads and per-query full excerpts.
 
 ```json
 {"reads":[["understand","src","context_row"],["understand","src","with_sources"],["understand","src","valid_id","full"]]}
@@ -163,6 +169,22 @@ mkdir -p target/reply-test
 jq -nc '{id:1,reads:[range(0;8)|["cat","zeros"]]}' >target/reply-test/input
 (cd target/reply-test && /usr/bin/time -l ../../dist/jutils-agent < input >/dev/null)
 (cd target/reply-test && ../../dist/jutils-agent < input | shasum -a 256)
+```
+
+### MCP memory check
+
+MCP carries the results as JSON text inside a JSON-RPC reply. The server now moves that text into the response without copying it at each layer. With the same eight reads and the same M4, [five alternating pairs](../bench/m4-mcp-memory.csv) measured median peak RSS of **19.84 MiB**, down **37.8%** from 31.89 MiB at [ff3fc48](https://github.com/JudeMurphy/JUtils/tree/ff3fc48e4d1b3e9595c3093e0112d531d065108a). The initialization and read replies matched byte for byte across builds. Their combined output was 14,680,529 bytes with SHA-256 `9ed3c22742aa6a6b8064f45cd6dde9bcbec55071557231c5b8829ac67ed7b36d`. This measures the worker process alone.
+
+Use the same `zeros` file and paired procedure above. Run each build from its checkout.
+
+```sh
+cat >target/reply-test/mcp-input <<'JSON'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+JSON
+jq -nc '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"jutils_read",arguments:{reads:[range(0;8)|["cat","zeros"]]}}}' >>target/reply-test/mcp-input
+(cd target/reply-test && /usr/bin/time -l ../../dist/jutils-agent --mcp <mcp-input >/dev/null)
+(cd target/reply-test && ../../dist/jutils-agent --mcp <mcp-input | shasum -a 256)
 ```
 
 ## Choosing between projects

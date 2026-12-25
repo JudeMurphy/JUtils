@@ -161,6 +161,14 @@ impl Session {
                 .collect::<Result<Vec<_>, _>>()?;
             commands.push(argv);
         }
+        self.execute_reads(&commands, scratch)
+    }
+
+    fn execute_reads(
+        &self,
+        commands: &[Vec<&str>],
+        scratch: &mut Buffer,
+    ) -> Result<Vec<Value>, &'static str> {
         if commands.len() == 1 {
             return Ok(vec![self.one(&commands[0], scratch)]);
         }
@@ -171,7 +179,7 @@ impl Session {
         let mut ids = HashMap::new();
         let mut unique = Vec::new();
         let mut positions = Vec::with_capacity(commands.len());
-        for argv in &commands {
+        for argv in commands {
             positions.push(*ids.entry(argv).or_insert_with(|| {
                 unique.push(argv.as_slice());
                 unique.len() - 1

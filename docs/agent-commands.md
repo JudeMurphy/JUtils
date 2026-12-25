@@ -1,12 +1,14 @@
 # Mac command guide for Codex and Claude Code
 
-Use [JUtils](../.agents/skills/jutils/SKILL.md) for supported file reads, [JBash](https://github.com/JudeMurphy/JBash/blob/main/.agents/skills/jbash/SKILL.md) for shell logic and [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/.agents/skills/jterm/SKILL.md) when the user requests a visible session.
+Use [JUtils](../.agents/skills/jutils/SKILL.md) for supported file reads, [JBash](https://github.com/JudeMurphy/JBash/blob/main/.agents/skills/jbash/SKILL.md) for shell logic and [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/.agents/skills/jterm/SKILL.md) for streamed background jobs or a requested visible session.
 
 After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code. These examples assume trusted binaries on PATH, captured stdout, UTF-8 arguments and unset `COMMAND_MODE`. Prefix JUtils reads with `LC_ALL=C` for byte semantics. Preserve the locale for language-sensitive work.
 
 ## Choose a runner
 
-For many independent reads in one approved project, prefer the [JUtils worker](worker.md) when the host provides it. The `jutils_read` tool accepts an array of argument lists and returns one result per read. Reuse one process across calls. For one-off CLI work, use `batch` when output can be concatenated and a nonzero status should stop subsequent reads.
+Read a known file directly. For several unfamiliar symbols, call [`jutils_understand`](worker.md#code-context) once with `{"root":"src","query":["context_row","with_sources"]}`. Check each row’s `status` and `context` or `error`. Use a fresh request after edits.
+
+For mixed reads in one approved project, prefer the [JUtils worker](worker.md) when the host provides it. The `jutils_read` tool accepts an array of argument lists and returns one result per read. Reuse one process across calls. For one-off CLI work, use `batch` when output can be concatenated and a nonzero status should stop subsequent reads.
 
 ```json
 {"reads":[["index","files","src","main"],["index","lines","src","fn run",".rs"],["head","-n","5","README.md"]]}

@@ -5,6 +5,7 @@
 <p align="center">
   <a href="#build-and-use">Get started</a> ·
   <a href="#agent-sessions">Agent sessions</a> ·
+  <a href="#mcp-for-codex-and-claude-code">MCP</a> ·
   <a href="#code-context">Code context</a> ·
   <a href="#inspect-a-checkout">Inspect files</a> ·
   <a href="#deduplicate-a-path-list">Deduplicate paths</a> ·
@@ -27,7 +28,7 @@
 | [Seven file reads, 30 jobs](#agent-workflows) | **2,180.8 runs/s** | 19.86× macOS utilities |
 | [Inspect files and Git, 30 jobs](#agent-workflows) | **249.4 runs/s** | 3.63× macOS tools and Apple Git |
 
-The first four rows use one job. The last four show total throughput across 30 jobs. Both `sort -u` tests use the same paths in different orders. These CLI results use the [recorded utility build](bench/m4-SHA256SUMS) from the [CLI benchmark revision](https://github.com/JudeMurphy/JUtils/tree/70553c66e6840ee3e208ae05b28b3d1e607946c5). The [session results](#session-throughput) cover the [JCore build](bench/m4-core-SHA256SUMS).
+The first four rows use one job. The last four show total throughput across 30 jobs. Both `sort -u` tests use the same paths in different orders. These CLI results use the [recorded utility build](bench/m4-SHA256SUMS) from the [CLI benchmark revision](https://github.com/JudeMurphy/JUtils/tree/70553c66e6840ee3e208ae05b28b3d1e607946c5). The [session results](#session-throughput) cover the [JCore build](bench/m4-core-SHA256SUMS) at [ff3fc48](https://github.com/JudeMurphy/JUtils/tree/ff3fc48e4d1b3e9595c3093e0112d531d065108a).
 
 The [six-read review](#file-and-process-commands) combines a comparison, a process check and four file reads. For a single `ps`, `mkdir`, `cp` or `rm`, the macOS executable won at one job.
 
@@ -44,6 +45,21 @@ READS
 
 Every read has its own status. Combine only independent reads that share the same approvals, working directory and sandbox. The worker accepts relative paths to physical files and rejects symlinks, writes and shell programs. Its literal index includes hidden and ignored files and excludes `.git`. Use ripgrep for ignore-aware searches. Close stdin to release the session.
 
+### MCP for Codex and Claude Code
+
+[Enable the read-only server](docs/worker.md#codex-and-claude-code) for one approved project. Configure it separately from the [agent skill](#git-and-agents). After an upgrade, reconnect the client to load the new tool schema.
+
+| Goal in this checkout | MCP tool | Arguments |
+| --- | --- | --- |
+| Trace one function | `jutils_understand` | `{"root":"src","query":"context_row"}` |
+| Trace two functions in one scan | `jutils_understand` | `{"root":"src","query":["context_row","with_sources"]}` |
+| Preview a file and count lines | `jutils_read` | `{"reads":[["head","-n","5","src/main.rs"],["wc","-l","src/main.rs"]]}` |
+| Search up to 512 literals | `jutils_read` | `{"reads":[["index","many","src","fn request","fn worker"]]}` |
+
+A string query returns one context object. An array of 1–128 queries shares one check of the source files and returns ordered rows. Inspect each row even when `isError` is true. Send a fresh request after edits. Use [mixed reads](docs/worker.md#code-context) for different directories or older servers. Git and shell commands require separate authorization outside MCP.
+
+On the M4, the server used **19.84 MiB median peak memory** for a [14 MiB MCP reply](docs/worker.md#large-replies), **37.8% less** than `ff3fc48` with identical bytes. This measures a large binary read over stdio.
+
 ### Code context
 
 Start with a function name or keywords. One call returns definitions, snippets of directly called functions, references, callers, imports and candidate tests. The worker reopens source files on each request and reuses parses only after checking the contents. Rust, Python, JavaScript, JSX, TypeScript and TSX are supported.
@@ -54,8 +70,6 @@ Start with a function name or keywords. One call returns definitions, snippets o
 # Use only in an approved checkout with trusted Git configuration and helpers.
 ./dist/jutils impact --git /usr/bin/git --root src
 ```
-
-In Codex or Claude Code, call `jutils_understand` with `{"root":"src","query":"context_row"}`. To look up independent symbols together, send `{"reads":[["understand","src","context_row"],["understand","src","with_sources"]]}` to `jutils_read`. For many literal searches, send `{"reads":[["index","many","src","fn request","fn worker"]]}` to `jutils_read`. One pass handles up to 512 patterns.
 
 Treat [syntax matches and test suggestions](docs/worker.md#code-context) as leads. Check `parse_errors`, `truncated` and `omitted`. Use `--full` or `"full":true` when needed. Verify the source and run the required tests. Git impact compares with `HEAD` and includes non-ignored untracked paths. Only the CLI and an explicitly Git-enabled raw session can request it.
 
@@ -290,12 +304,12 @@ For the shapes above, other locales, missing inputs and special files use native
 
 ### Git and agents
 
-The [JUtils skill](.agents/skills/jutils/SKILL.md) helps Codex and Claude Code inspect directories, extract numbered source and batch compatible reads. See the [command guide](docs/agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](docs/worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
+The [JUtils skill](.agents/skills/jutils/SKILL.md) helps Codex and Claude Code trace related symbols, inspect files and batch compatible reads. See the [command guide](docs/agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](docs/worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
 
 | Agent | Example prompt |
 | --- | --- |
 | Claude Code | `/jutils Count lines containing "fn " in src/main.rs and show the first five lines.` |
-| Codex | `$jutils Count lines containing "fn " in src/main.rs and show the first five lines.` |
+| Codex | `$jutils Trace context_row and with_sources together. Check their callers and suggest relevant tests.` |
 
 To adopt JUtils in another project, make the trusted binary available to the agent. Copy the [skill folder](.agents/skills/jutils) to `.claude/skills/jutils` for Claude Code or `.agents/skills/jutils` for Codex. For both, keep the Codex folder and the relative symlink `.claude/skills/jutils` → `../../.agents/skills/jutils` used here. Copying the link alone leaves it without a target. Remove the project skill entries to opt out.
 

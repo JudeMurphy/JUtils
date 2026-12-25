@@ -1,3 +1,4 @@
 interface:
   display_name: "JUtils"
-  short_description: "Find callers, inspect changes and batch project reads"
+  short_description: "Trace related symbols and batch read-only project queries"
+  default_prompt: "Use $jutils to trace these functions together and identify which tests cover their callers."

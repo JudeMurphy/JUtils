@@ -541,6 +541,90 @@ fn mcp_understand_returns_structured_context_without_git() {
 }
 
 #[test]
+fn mcp_symbol_batches_match_reads_and_refresh_after_edits() {
+    let tmp = fixture();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    symlink("src", tmp.path().join("alias")).unwrap();
+    let file = src.join("api.rs");
+    fs::write(&file, "fn start() { step(); }\nfn step() {}\n").unwrap();
+    let mut c = Client::new(tmp.path(), &["--mcp"]);
+    let request = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":3,"method":method,"params":params});
+    c.send(request(
+        "initialize",
+        json!({"protocolVersion":"2025-06-18"}),
+    ));
+    c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let call = |args: Value| {
+        request(
+            "tools/call",
+            json!({"name":"jutils_understand","arguments":args}),
+        )
+    };
+    let rows = |reply: Value| -> Value {
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let batch = call(json!({"root":"src","query":["start","step","start"],"full":true}));
+    let first = rows(c.send(batch.clone()));
+    assert_eq!(first[0]["context"]["index"]["parsed"], 1);
+    assert_eq!(first.as_array().unwrap().len(), 3);
+    assert_eq!(first[1]["context"]["index"]["parsed"], 0);
+    assert_eq!(first[1]["context"]["callers"][0]["caller"], "start");
+    assert_eq!(first[0], first[2]);
+    let mixed = request(
+        "tools/call",
+        json!({"name":"jutils_read","arguments":{"reads":[
+            ["understand","src","start","full"],["understand","src","step","full"],["understand","src","start","full"]
+        ]}}),
+    );
+    assert_eq!(rows(c.send(batch.clone())), rows(c.send(mixed)));
+    fs::write(&file, "fn start() { next(); }\nfn next() {}\n").unwrap();
+    let next = rows(c.send(batch));
+    assert_eq!(next[0]["context"]["callees"][0]["name"], "next");
+    assert_eq!(next[1]["context"]["definitions"], json!([]));
+    let partial = c.send(call(json!({"root":"src","query":["next","   "]})));
+    assert_eq!(partial["result"]["isError"], true);
+    let partial = rows(partial);
+    assert_eq!(partial[0]["status"], 0);
+    assert_eq!(partial[1]["status"], 2);
+    for root in ["..", "/", "alias"] {
+        let denied = c.send(call(json!({"root":root,"query":["start","step"]})));
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(
+            rows(denied)
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["status"] == 2)
+        );
+    }
+    for query in [
+        json!([]),
+        json!(["start", false]),
+        json!(["x\0y"]),
+        json!([["git", "status"]]),
+        json!(vec!["x"; 129]),
+    ] {
+        assert_eq!(
+            c.send(call(json!({"query":query})))["error"]["code"],
+            -32602
+        );
+    }
+    let max = call(json!({"root":"src","query":vec!["start";128],"full":true}));
+    assert_eq!(rows(c.send(max.clone())).as_array().unwrap().len(), 128);
+    fs::write(
+        &file,
+        format!("fn start() {{ /* {} */ }}", "a".repeat(17000)),
+    )
+    .unwrap();
+    assert_eq!(c.send(max)["error"]["code"], -32602);
+    assert_eq!(
+        rows(c.send(call(json!({"root":"src","query":["start"]}))))[0]["status"],
+        0
+    );
+}
+
+#[test]
 fn impact_handles_spaces_untracked_files_and_deletions() {
     let tmp = fixture();
     let dir = tmp.path();
