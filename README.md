@@ -117,7 +117,7 @@ For the shapes above, other locales, missing inputs and special files use native
 
 ### Git and agents
 
-The [JUtils agent skill](.agents/skills/jutils/SKILL.md) teaches agents when to batch reads, fuse searches, or keep commands separate. Both agents use the same instructions in this checkout.
+The [JUtils skill](.agents/skills/jutils/SKILL.md) helps Codex and Claude Code count records, extract fields and batch compatible reads. Use [JBash](https://github.com/JudeMurphy/JBash#agent-skill) for shell control flow and [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session. Both agents share the same skill in this checkout.
 
 | Agent | Example prompt |
 | --- | --- |

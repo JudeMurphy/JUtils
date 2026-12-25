@@ -1,44 +1,45 @@
 ---
 name: jutils
-description: Use JUtils in an opted-in macOS project to inspect known files, count literal matches, extract fields, or batch short reads during coding and debugging.
+description: Use JUtils on macOS to inspect known files, count records or literal matches, extract fields, or combine compatible reads in an opted-in project. Use the project's search tools for discovery.
 ---
 
 # JUtils
 
-Use the project's trusted JUtils executable. The examples assume `jutils` is on PATH. Check `command -v jutils` and `jutils --help` if availability or version is uncertain. In the JUtils checkout, an existing `./dist/jutils` or `./target/release/jutils` also works. If unavailable, use the project's usual tools. Adoption does not require installing shims, changing PATH or editing global settings.
+Choose JUtils for supported reads of named files. Use `rg` for repository discovery or ignore-aware search and `ast-grep` for syntax queries. Use JBash or the project shell for conditions, loops and general pipelines. Use JTerm only for a requested visible session.
 
-Respect the project's search tools, sandbox and approvals for every operation. Keep recursive or ignore-aware searches with `rg` and syntax queries with `ast-grep` when those semantics matter. Use JUtils for the follow-up reads.
+Use a trusted project binary or check `command -v jutils` and `jutils --help`. In the JUtils checkout, a trusted `./dist/jutils` or `./target/release/jutils` works too. If unavailable, use the usual tools unless the user specifically needs JUtils. Respect the sandbox and approvals for every underlying command.
 
-## Pick the command
+## Choose a form
 
-Capture stdout. The Rust paths expect regular files, non-terminal output and `COMMAND_MODE` unset. Scope `LC_ALL=C` to individual commands when byte semantics are appropriate. Preserve the original locale for language-sensitive work.
+| Need | Use |
+| --- | --- |
+| One read or transformation | `jutils TOOL ARGS...`. Unsupported forms can run the native macOS utility, including its side effects. Use `--gnu` only for requested GNU semantics with the corresponding GNU tool installed. |
+| Pass matching lines to a count | `pipe` with `::` between stages. It accepts the literal search below, or `cat FILE :: grep -aF TEXT` with an optional final `:: wc -l`. |
+| Several reads in one process | `batch` with `:::` between commands. It appends output without separators and stops at the first nonzero status. Named files reopen and stdin is shared. |
+| Independent failures, output boundaries, separate approvals or an operand equal to `:::` | Use separate calls. Keep ordinary shell pipes for other stages, `pipefail` or per-stage status. |
+
+Capture stdout. Standalone Rust paths and batches expect non-terminal output, UTF-8 arguments and unset `COMMAND_MODE`. Prefer regular files. Set `LC_ALL=C` per command only when byte semantics are right. Preserve the locale for language-sensitive work. Bounded text means at most 32 MiB without NUL bytes.
 
 ```sh
-# Locate a literal in a known text file, then inspect a line range.
-LC_ALL=C jutils grep -aFn 'fn ' src/main.rs
-LC_ALL=C jutils sed -n 10,30p src/main.rs
+# A zero-match count should still let the excerpt run.
+LC_ALL=C jutils batch pipe grep -aF 'fn ' src/main.rs :: wc -l ::: head -n 5 src/main.rs
 
-# Extract one colon-delimited field or list distinct lines in byte order.
-LC_ALL=C jutils awk -F: '{print $2}' report.txt
-LC_ALL=C jutils sort -u paths.txt
+# Count records including a final unterminated one. wc -l counts only newline bytes.
+LC_ALL=C jutils awk 'END {print NR}' report.txt
 
-# Count lines without a literal, or extract byte columns from a fixed-width report.
-LC_ALL=C jutils grep -vc PASS report.txt
-LC_ALL=C jutils cut -b 8-19 report.txt
-
-# Count matching lines in one scan.
-LC_ALL=C jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
-
-# Gather independent results with one process launch.
-LC_ALL=C jutils batch wc -l src/main.rs ::: wc -c src/main.rs
+# Find a short ASCII literal ignoring case, then inspect a known range separately.
+LC_ALL=C jutils grep -in error report.txt
+LC_ALL=C jutils sed -n 10,30p report.txt
 ```
 
-- **Standalone** — Use `jutils TOOL ARGS...` for one operation. Unsupported forms can execute the native utility, including its side effects. Preserve flags and quote paths and literals. Use `-aF` only for literal searches where treating binary data as text is intended.
-- **Pipeline** — `::` connects stages. The supported shapes are `grep -aF TEXT FILE :: wc -l` and `cat FILE :: grep -aF TEXT` with an optional final `:: wc -l`. Keep ordinary pipes for other shapes, `pipefail`, or individual exit statuses.
-- **Batch** — `:::` separates commands. Use it when ordered, concatenated output and stopping on the first nonzero status are correct. No separators are added. Each named file is reopened. Stdin is shared. Keep commands separate if they need distinct approvals, output boundaries or independent failures.
+Use `grep -Fn` for numbered fixed strings on bounded text. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
 
-## Handle results
+For empty input, `awk 'END {print NR}'` prints zero, `sed -n '$='` prints nothing and `grep -c '^'` prints zero with status 1.
 
-A standalone grep returns 1 for no match, which also stops a batch. A final `wc -l` prints zero and succeeds for no matches. Check stderr even on success because a native pipeline can report an earlier error. On an unavailable batch stage (status 2), retain earlier output and run the affected read separately for diagnostics. Never silently drop errors or replay completed work.
+Use `cut -b 8-19` for byte columns, `awk -F: '{print $2}'` for a field, `sort -u` for sorted distinct lines and `uniq -c` for adjacent runs. For one directory, `ls -1A` includes hidden entries and `find DIR -maxdepth 1 -type f -print` selects direct regular files. See the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility) for exact flags, limits, `cat`, `tr` and other forms.
 
-Keep Git outside batches. `jutils git` delegates to PATH Git. Use `jutils apple-git` for direct `status`, `diff`, `log`, `show`, `grep` or `cat-file` reads only when the project permits Xcode Git and `xcrun --find git` resolves to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Follow the normal Git workflow and approval rules for mutations.
+## Preserve results
+
+- A grep miss returns 1 and stops a batch. A final `wc -l` returns 0 for no matches. Check stderr even on success because native pipelines return the final stage's status.
+- An unavailable batch stage returns 2. Keep earlier output and diagnostics. Retry only the affected read separately if appropriate. Never replay completed work or treat missing input as empty.
+- Keep Git outside batches. `jutils git` delegates to PATH Git. Consider `jutils apple-git` only for approved direct `status`, `diff`, `log`, `show`, `grep` or `cat-file` reads with `DEVELOPER_DIR` unset and `xcrun --find git` resolving to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Both wrappers can execute mutations. Keep normal Git approvals.
