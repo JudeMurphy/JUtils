@@ -44,6 +44,16 @@ pub const COUNTERS: Cases = &[
     ("sed-dense-log", &["sed", "-n", "$=", "dense-log"]),
 ];
 
+pub const EXCERPTS: Cases = &[
+    ("awk-window", &["awk", "NR>=1900000 && NR<=1900020", "logs"]),
+    ("awk-row", &["awk", "NR==30000 {print $2}", "code"]),
+    ("awk-fields", &["awk", "{n+=NF} END {print n+0}", "large"]),
+    ("awk-final", &["awk", "END {print $0}", "large"]),
+    ("sed-final", &["sed", "-n", "$p", "lines"]),
+    ("sed-filter", &["sed", "-n", "/^needle/p", "large"]),
+    ("grep-prefix", &["grep", "-c", "^needle", "logs"]),
+];
+
 pub const SELECTORS: Cases = &[
     ("awk-filter", &["awk", "/needle/", "logs"]),
     ("awk-project", &["awk", "/needle/ {print $2}", "logs"]),

@@ -91,6 +91,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         "m4-dense.csv",
         "m4-stream.csv",
         "m4-selectors.csv",
+        "m4-excerpts.csv",
         "m4-counts-startup.csv",
     ]
     .map(|name| fs::read_to_string(bench.join(name)));
@@ -188,6 +189,11 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             &["BSD", "GNU", "uutils"][..],
         ),
         (
+            "Record excerpts and anchors",
+            EXCERPTS,
+            &["BSD", "GNU", "rg"][..],
+        ),
+        (
             "Git throughput",
             READS,
             &["Apple", "Xcode", "JUtils", "PATH", "pass"][..],
@@ -200,7 +206,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             let mut cmd = argv
                 .iter()
                 .map(|arg| {
-                    if arg.starts_with('/') || arg.contains([' ', '$', '^']) {
+                    if arg.starts_with('/') || arg.contains([' ', '$', '^', '>', '<']) {
                         format!("'{arg}'")
                     } else {
                         arg.to_string()
@@ -247,36 +253,43 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         )
         .unwrap();
     }
-    let large = get("awk-filter", "JUtils", 1)?.rate;
-    let gnu = large / get("awk-filter", "GNU", 1)?.rate;
-    let bsd = large / get("awk-filter", "BSD", 1)?.rate;
-    write!(
-        description,
-        " Filtering 112 MiB at one job, {large:.1} files per second, {gnu:.2}× GNU awk and {bsd:.2}× macOS awk."
-    )
-    .unwrap();
+    let mut panels = Vec::new();
+    for (id, tool, label) in [
+        ("awk-window", "awk", "21 rows from 112 MiB"),
+        ("sed-final", "sed", "Last of 10 million blank lines"),
+    ] {
+        let rate = get(id, "JUtils", 1)?.rate;
+        let gnu = rate / get(id, "GNU", 1)?.rate;
+        let bsd = rate / get(id, "BSD", 1)?.rate;
+        write!(description, " {label} at one job, {rate:.1} files per second, {gnu:.2}× GNU {tool} and {bsd:.2}× macOS {tool}.").unwrap();
+        panels.push((label, tool, [rate, gnu, bsd]));
+    }
     let image = readme
         .lines()
         .find(|line| line.starts_with("![") && line.ends_with("](bench/counts.svg)"))
         .ok_or_else(|| io::Error::other("missing README counts chart"))?;
     readme = readme.replacen(image, &format!("![{description}](bench/counts.svg)"), 1);
-    Ok((readme, chart(&bars, &description, large, gnu, bsd)))
+    Ok((readme, chart(&bars, &description, &panels)))
 }
 
-fn chart(bars: &[(usize, [f64; 3])], description: &str, large: f64, gnu: f64, bsd: f64) -> String {
+fn chart(
+    bars: &[(usize, [f64; 3])],
+    description: &str,
+    panels: &[(&str, &str, [f64; 3])],
+) -> String {
     let peak = bars
         .iter()
         .flat_map(|(_, rates)| rates)
         .copied()
         .fold(0., f64::max);
     let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="754" viewBox="0 0 1000 754" role="img" aria-labelledby="title desc">
-<title id="title">JUtils throughput compared with GNU awk and macOS awk</title>
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="864" viewBox="0 0 1000 864" role="img" aria-labelledby="title desc">
+<title id="title">JUtils throughput compared with GNU and macOS awk and sed</title>
 <desc id="desc">{description}</desc>
-<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-selectors.csv (awk-filter) -->
-<rect width="1000" height="754" rx="20" fill="#090e1b"/>
+<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-excerpts.csv (awk-window, sed-final) -->
+<rect width="1000" height="864" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
-<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Counting and filtering with awk</text>
+<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and excerpts</text>
 <text x="36" y="89" font-size="20" fill="#becadc">Count records in 1.75 MiB of source  ·  Higher throughput is better</text>
 <g transform="translate(819 27)">
 <rect width="145" height="34" rx="7" fill="#b9a4ff" fill-opacity=".10"/>
@@ -328,22 +341,27 @@ fn chart(bars: &[(usize, [f64; 3])], description: &str, large: f64, gnu: f64, bs
             svg.push_str("</g>\n");
         }
     }
-    writeln!(
-        svg,
-        r##"<rect x="28" y="629" width="944" height="99" rx="12" fill="#1b1c35"/>
+    for (i, (label, tool, [rate, gnu, bsd])) in panels.iter().enumerate() {
+        let offset = 110 * i;
+        writeln!(
+            svg,
+            r##"<g transform="translate(0 {offset})">
+<rect x="28" y="629" width="944" height="99" rx="12" fill="#1b1c35"/>
 <g font-size="18" font-weight="600" fill="#c8d2e4">
-<text x="52" y="663">Filter 112 MiB for “needle”  ·  1 job</text>
-<text x="560" y="663" text-anchor="middle">vs GNU awk</text>
-<text x="835" y="663" text-anchor="middle">vs macOS awk</text>
+<text x="52" y="663">{label}  ·  1 job</text>
+<text x="560" y="663" text-anchor="middle">vs GNU {tool}</text>
+<text x="835" y="663" text-anchor="middle">vs macOS {tool}</text>
 </g>
 <g font-size="30" font-weight="700" fill="#b9a4ff">
-<text x="52" y="705">{large:.1} files/s</text>
+<text x="52" y="705">{rate:.1} files/s</text>
 <text x="560" y="705" text-anchor="middle">{gnu:.2}×</text>
 <text x="835" y="705" text-anchor="middle">{bsd:.2}×</text>
 </g>
-</g></svg>"##
-    )
-    .unwrap();
+</g>"##
+        )
+        .unwrap();
+    }
+    svg.push_str("</g></svg>\n");
     svg
 }
 

@@ -22,6 +22,16 @@ use tempfile::TempDir;
 const COMMANDS: &[&[&str]] = &[
     &["grep", "a"],
     &["grep", "-c", "^"],
+    &["grep", "-n", "^a"],
+    &["grep", "-c", "a$"],
+    &["grep", "^a$"],
+    &["sed", "-n", "/^a/p"],
+    &["sed", "-n", "$p"],
+    &["awk", "END {print $0}"],
+    &["awk", "NR>=2 && NR<=5"],
+    &["awk", "NR==2 {print $2}"],
+    &["awk", "{n+=NF} END {print n+0}"],
+    &["awk", "/a$/"],
     &["grep", "-c", "$"],
     &["grep", "-c", "^$"],
     &["grep", "-cv", "^$"],
@@ -99,7 +109,7 @@ const FALLBACK: &[&[&str]] = &[
     &["cut", "-c", "2--"],
     &["sed", "-n", "0p"],
     &["grep", "-E", "["],
-    &["grep", "-n", "^a"],
+    &["grep", "-n", "^a.*b$"],
     &["grep", "-c", "a.*"],
     &["grep", "-c", "[a-z]"],
     &["cut", "-f", "0"],
@@ -238,6 +248,15 @@ impl Case {
     }
     fn on_file(&self, cmd: &[&str]) {
         self.compare(&[cmd, &["in"]].concat());
+    }
+
+    fn fast_on_file(&self, cmd: &[&str]) {
+        let args = [cmd, &["in"]].concat();
+        same(
+            &args,
+            self.j(&[&["batch"], &args[..]].concat()),
+            self.invoke(&args, true, false),
+        );
     }
 
     fn check_bytes(&self, data: &[u8]) {
@@ -743,6 +762,103 @@ fn grouped_and_interleaved_rows() {
 }
 
 #[test]
+fn default_field_totals_match_awk() {
+    const SUM: &str = "{n+=NF} END {print n+0}";
+    let c = Case::new();
+    for bytes in [
+        b"".as_slice(),
+        b" \t\n\n\t\t ",
+        b" \tx\ty  z  \t\n\xff\x0b\x0c\r\nA\rB\t \n C  D  ",
+        "  世界\t🙂 \n\u{a0} \t".as_bytes(),
+    ] {
+        c.put(bytes);
+        c.fast_on_file(&["awk", SUM]);
+        c.fast_on_file(&["awk", "{ n += NF } END { print n + 0 }"]);
+    }
+    // A single field spans two reads. The following record has 131,073 fields.
+    let mut data = vec![b'a'; (128 << 10) + 3];
+    data.push(b'\n');
+    data.extend_from_slice(&b"x ".repeat(131_073));
+    data.extend_from_slice(b"\t\n");
+    data.extend_from_slice(&b"a b c d e f g h i j\n".repeat(100_000));
+    c.put(&data);
+    c.fast_on_file(&["awk", SUM]);
+
+    // The fast path must still be able to delegate before writing any result.
+    data.extend_from_slice(b"x\0y z");
+    c.put(data);
+    expect(c.j(&["batch", "awk", SUM, "in"]), 2, b"");
+    c.on_file(&["awk", SUM]);
+    c.put(b"a:b c\n");
+    for cmd in [
+        &["awk", "-F:", SUM][..],
+        &["awk", "{n+=NF} END {print n+1}"],
+    ] {
+        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+        c.on_file(cmd);
+    }
+}
+
+#[test]
+fn anchors_and_excerpts() {
+    let c = Case::new();
+    c.put(b"xfoo\nno\nfoofoo\nfoo x\nfoo xfoo\nfoo\r\nfoo\n\nfoo");
+    for cmd in [
+        &["grep", "-n", "^foo$"][..],
+        &["grep", "-n", "foo$"],
+        &["grep", "-n", "^foo"],
+        &["sed", "-n", "/^foo$/p"],
+        &["awk", "/foo$/ {print $1}"],
+        &["awk", "NR == 3, NR == 3"],
+        &["awk", "NR <= 8 {print}"],
+        &["awk", "NR == 20"],
+    ] {
+        c.fast_on_file(cmd);
+    }
+    for program in [
+        "NR==01",
+        "NR==3,NR==2",
+        "NR==1 {print $01}",
+        "NR==1 {exit}",
+        "NR<=1+1",
+    ] {
+        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        c.on_file(&["awk", program]);
+    }
+    c.on_file(&["grep", "-F", "^foo$"]);
+    let mut data = b"a:b\n".repeat(32_767);
+    data.extend_from_slice(b"foo:middle:row\n");
+    data.extend_from_slice(&b"more lines here\n".repeat(2_100_000));
+    data.extend_from_slice(b"final");
+    c.put(&data);
+    let checks = [
+        (
+            &["awk", "-F:", "NR==32768 {print $2}"][..],
+            &b"middle\n"[..],
+        ),
+        (
+            &["awk", "NR==32767,NR==32769"],
+            b"a:b\nfoo:middle:row\nmore lines here\n",
+        ),
+        (
+            &["awk", "NR >= 2132769 && NR <= 2132770 {print $0}"],
+            b"final\n",
+        ),
+        (&["sed", "-n", "/^foo/p"], b"foo:middle:row\n"),
+        (&["sed", "-n", "$p"], b"final"),
+        (&["awk", "END {print}"], b"final\n"),
+    ];
+    for (cmd, bytes) in checks {
+        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 0, bytes);
+    }
+    data.push(0);
+    c.put(data);
+    for (cmd, _) in checks {
+        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+    }
+}
+
+#[test]
 fn sparse_awk_filters() {
     let c = Case::new();
     let mut bytes = vec![b'x'; (128 << 10) - 2];
@@ -800,6 +916,7 @@ fn counts_stream_across_files_larger_than_the_text_limit() {
         &["awk", "END {print NR}"][..],
         &["sed", "-n", "$="],
         &["grep", "-c", "^"],
+        &["grep", "-c", "^needle"],
         &["grep", "-c", "^$"],
         &["grep", "-vc", "^$"],
         &["grep", "-c", "^."],
@@ -807,12 +924,7 @@ fn counts_stream_across_files_larger_than_the_text_limit() {
         &["grep", "-ic", "NEEDLE"],
         &["grep", "-vc", "needle"],
     ] {
-        let args = [cmd, &["in"]].concat();
-        same(
-            &args,
-            c.j(&[&["batch"][..], &args].concat()),
-            c.invoke(&args, true, false),
-        );
+        c.fast_on_file(cmd);
     }
     // One NUL in the final block invalidates a count without leaking a prefix.
     data.push(0);
@@ -838,6 +950,8 @@ fn text_limit() {
             &["awk", "END {print NR}"][..],
             &["sed", "-n", "$="],
             &["grep", "-c", "^"],
+            &["grep", "-c", "a$"],
+            &["awk", "{n+=NF} END {print n+0}"],
             &["grep", "-Fc", "a"],
         ] {
             let result = c.j(&[&["batch"][..], args, &["in"]].concat());

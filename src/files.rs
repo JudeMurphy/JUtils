@@ -179,7 +179,9 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             number(n)?,
             out,
         )),
-        ("sed", ["-n", range, path]) if c && *range != "$=" => {
+        ("sed", ["-n", range, path])
+            if c && range.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+        {
             let range = range.strip_suffix('p')?;
             let (start, end) = range.split_once(',').unwrap_or((range, range));
             let (start, end) = (number(start)?, number(end)?);
@@ -228,8 +230,10 @@ pub fn scan_blocks(
     }
 }
 
-// Count starts of words in the C locale. The carry crosses both vectors and reads.
-fn word_counts(buf: &[u8], prev_space: &mut bool) -> (u64, u64) {
+// The carry crosses both vectors and reads. Besides space, default awk fields
+// split on tab and LF, while C-locale wc also splits on VT, FF and CR.
+pub(crate) fn word_counts<const AWK: bool>(buf: &[u8], prev_space: &mut bool) -> (u64, u64) {
+    let controls = if AWK { 2 } else { 5 };
     let (mut words, mut lines) = (0u64, 0u64);
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let (blocks, buf) = buf.as_chunks::<16>();
@@ -247,7 +251,7 @@ fn word_counts(buf: &[u8], prev_space: &mut bool) -> (u64, u64) {
                     let bytes = vld1q_u8(block.as_ptr());
                     let spaces = vorrq_u8(
                         vceqq_u8(bytes, vdupq_n_u8(b' ')),
-                        vcltq_u8(vsubq_u8(bytes, vdupq_n_u8(9)), vdupq_n_u8(5)),
+                        vcltq_u8(vsubq_u8(bytes, vdupq_n_u8(9)), vdupq_n_u8(controls)),
                     );
                     let prev = vextq_u8::<15>(last, spaces);
                     starts = vsubq_u8(starts, vbicq_u8(prev, spaces));
@@ -271,7 +275,7 @@ fn word_counts(buf: &[u8], prev_space: &mut bool) -> (u64, u64) {
                     _mm_cmpeq_epi8(bytes, _mm_set1_epi8(32)),
                     _mm_and_si128(
                         _mm_cmpgt_epi8(bytes, _mm_set1_epi8(8)),
-                        _mm_cmpgt_epi8(_mm_set1_epi8(14), bytes),
+                        _mm_cmpgt_epi8(_mm_set1_epi8(9 + controls as i8), bytes),
                     ),
                 );
                 let mask = _mm_movemask_epi8(spaces) as u16;
@@ -284,7 +288,7 @@ fn word_counts(buf: &[u8], prev_space: &mut bool) -> (u64, u64) {
         }
     }
     for &byte in buf {
-        let space = byte == b' ' || byte.wrapping_sub(b'\t') < 5;
+        let space = byte == b' ' || byte.wrapping_sub(b'\t') < controls;
         words += u64::from(*prev_space && !space);
         lines += u64::from(byte == b'\n');
         *prev_space = space;
@@ -301,7 +305,7 @@ fn count(input: impl Read, flag: &str, path: Option<&str>, out: &mut impl Write)
     blocks(input, |buf| {
         bytes += buf.len() as u64;
         if count_words {
-            let (w, l) = word_counts(buf, &mut prev_space);
+            let (w, l) = word_counts::<false>(buf, &mut prev_space);
             words += w;
             n += l;
         } else {
@@ -386,36 +390,43 @@ fn window(
             if n == 0 {
                 break;
             }
-            // Only blocks straddling a range boundary need individual offsets.
-            if end - line >= 128 {
-                let after = line + memchr_iter(b'\n', &buf[..n]).count();
-                if after < start || (line >= start && after <= end) {
-                    if line >= start {
-                        out.write_all(&buf[..n])?;
-                    }
-                    line = after;
-                    continue;
-                }
-            }
-            let mut from = if line >= start { 0 } else { n };
-            let mut to = n;
-            for i in memchr_iter(b'\n', &buf[..n]) {
-                line += 1;
-                if line == start {
-                    from = i + 1;
-                }
-                if line > end {
-                    to = i + 1;
-                    break;
-                }
-            }
-            out.write_all(&buf[from..to])?;
+            out.write_all(line_range(&buf[..n], &mut line, start, end))?;
             if line > end {
                 break;
             }
         }
     }
     Ok(0)
+}
+
+// Only blocks straddling a range boundary need individual offsets.
+pub(crate) fn line_range<'a>(
+    buf: &'a [u8],
+    line: &mut usize,
+    start: usize,
+    end: usize,
+) -> &'a [u8] {
+    if *line > end {
+        return &[];
+    }
+    if end - *line >= 128 {
+        let after = *line + memchr_iter(b'\n', buf).count();
+        if after < start || (*line >= start && after <= end) {
+            *line = after;
+            return if after < start { &[] } else { buf };
+        }
+    }
+    let mut from = if *line >= start { 0 } else { buf.len() };
+    for i in memchr_iter(b'\n', buf) {
+        *line += 1;
+        if *line == start {
+            from = i + 1;
+        }
+        if *line > end {
+            return &buf[from..=i];
+        }
+    }
+    &buf[from..]
 }
 
 fn directory(path: &str, ls: bool, hidden: bool, out: &mut impl Write) -> Outcome {
@@ -464,18 +475,21 @@ fn word_counts_match_bytes_across_blocks() {
         }
     }
     data.extend_from_slice(b"x x");
-    let space = |x: &u8| matches!(x, 9..=13 | 32);
-    let words = data.split(space).filter(|s| !s.is_empty()).count() as u64;
-    let lines = data.iter().filter(|&&x| x == 10).count() as u64;
-    for size in [1, 15, 16, 17, 4079, 4080, 4081, BLOCK] {
-        let mut carry = true;
-        let mut sum = (0, 0);
-        for bytes in data.chunks(size) {
-            let (w, l) = word_counts(bytes, &mut carry);
-            sum.0 += w;
-            sum.1 += l;
+    fn check<const AWK: bool>(data: &[u8], space: fn(&u8) -> bool) {
+        let words = data.split(space).filter(|s| !s.is_empty()).count() as u64;
+        let lines = data.iter().filter(|&&x| x == 10).count() as u64;
+        for size in [1, 15, 16, 17, 4079, 4080, 4081, BLOCK] {
+            let mut carry = true;
+            let mut sum = (0, 0);
+            for bytes in data.chunks(size) {
+                let (w, l) = word_counts::<AWK>(bytes, &mut carry);
+                sum.0 += w;
+                sum.1 += l;
+            }
+            assert_eq!(sum, (words, lines));
+            assert!(!carry);
         }
-        assert_eq!(sum, (words, lines));
-        assert!(!carry);
     }
+    check::<false>(&data, |x| matches!(x, 9..=13 | 32));
+    check::<true>(&data, |x| matches!(x, 9 | 10 | 32));
 }

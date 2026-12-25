@@ -334,6 +334,7 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
             "--extra" => EXTRA,
             "--counters" => COUNTERS,
             "--selectors" => SELECTORS,
+            "--excerpts" => EXCERPTS,
             "--filters" => FILTERS,
             "--large" => LARGE,
             "--scans" => SCANS,

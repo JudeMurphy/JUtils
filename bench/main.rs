@@ -26,7 +26,7 @@ const STARTUP_HEADER: &str =
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const JOBS: [usize; 4] = [1, 8, 16, 30];
 const HELP: &str =
-    "benchmark [--counters|--selectors|--extra|--records|--slices|--filters|--scans|--words|--large]
+    "benchmark [--counters|--selectors|--excerpts|--extra|--records|--slices|--filters|--scans|--words|--large]
           [--baseline PATH] [--only CASE ...] [--out PATH]
           [--jobs N ...] [--batches N] [--rounds N]
 benchmark --startup [--jobs N ...] [--out PATH]
@@ -90,7 +90,7 @@ impl Settings {
                 "--out" => cfg.out = Some(args.next().ok_or_else(missing)?.into()),
                 "--baseline" => cfg.baseline = Some(executable(args.next().ok_or_else(missing)?)?),
                 "--startup" | "--report" | "--extra" | "--records" | "--filters" | "--counters"
-                | "--large" | "--scans" | "--slices" | "--words" | "--selectors"
+                | "--large" | "--scans" | "--slices" | "--words" | "--selectors" | "--excerpts"
                     if cfg.suite.is_empty() =>
                 {
                     cfg.suite = arg
@@ -225,7 +225,10 @@ fn main() -> io::Result<()> {
         };
     }
     let matrix = plans::matrix(&cfg, dir, &j)?;
-    let drain = matches!(cfg.suite.as_str(), "--counters" | "--selectors");
+    let drain = matches!(
+        cfg.suite.as_str(),
+        "--counters" | "--selectors" | "--excerpts"
+    );
     let mut rng = Seed::new(431);
     writeln!(results, "{HEADER}")?;
     for (name, plans) in matrix {

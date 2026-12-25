@@ -30,6 +30,9 @@ LC_ALL=C jutils awk 'END {print NR}' report.txt
 # Find a short ASCII literal ignoring case, then inspect a known range separately.
 LC_ALL=C jutils grep -in error report.txt
 LC_ALL=C jutils sed -n 10,30p report.txt
+LC_ALL=C jutils awk 'NR>=9000 && NR<=9020 {print $2}' report.txt
+LC_ALL=C jutils awk '{n+=NF} END {print n+0}' report.txt
+LC_ALL=C jutils sed -n '/^error/p' report.txt
 ```
 
 Use `grep -Fn` for numbered fixed strings on bounded text. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
@@ -38,7 +41,7 @@ For large text files, use `grep -Fc needle`, `grep -c '^$'` for empty lines, `gr
 
 For empty input, `awk 'END {print NR}'` prints zero, `sed -n '$='` prints nothing and `grep -c '^'` prints zero with status 1.
 
-Use `awk '/error/ {print $2}'` to extract a field from matching rows. For literal filters, stick to 1–128 ASCII letters, digits, spaces, underscores or hyphens. Keep dynamic data out of awk programs. To deduplicate a path list, choose `awk '!seen[$0]++'` for first-seen order, `sort -u` for sorted output or `uniq -c` for adjacent run counts. Prefer standalone reads for large sets that may need native fallback.
+Use `awk '/error/ {print $2}'` to extract a field from matching rows. For literal filters, stick to 1–128 ASCII letters, digits, spaces, underscores or hyphens. Add `^` or `$` for an anchored match. Use `tail -n 1` for a quick look at the end of a regular file. Use `sed -n '$p'` when the entire file must be read and `awk 'END {print $0}'` when you need a terminating newline even for empty input. Keep dynamic data out of awk programs. To deduplicate a path list, choose `awk '!seen[$0]++'` for first-seen order, `sort -u` for sorted output or `uniq -c` for adjacent run counts. Prefer standalone reads for large sets that may need native fallback.
 
 Use `cut -b 8-19` for byte columns and `awk -F: '{print $2}'` for a field. For one directory, `ls -1A` includes hidden entries and `find DIR -maxdepth 1 -type f -print` selects direct regular files. See the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility) for exact flags, limits, `cat`, `tr` and other forms.
 
