@@ -1,0 +1,453 @@
+use crate::{ROOT, Seed, Settings, cases::*, command, process::capture};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+type Plan = Vec<String>;
+type Variants = Vec<(&'static str, Plan)>;
+type Matrix = Vec<(String, Variants)>;
+
+fn argv(args: &[&str]) -> Plan {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+fn fixture(dir: &Path, suite: &str, cases: &Matrix) -> io::Result<()> {
+    use std::fmt::Write as _;
+    let needs = |arg: &str| {
+        cases.iter().any(|(_, variants)| {
+            variants
+                .iter()
+                .any(|(_, plan)| plan.iter().any(|v| v == arg))
+        })
+    };
+    let git = cases
+        .iter()
+        .any(|(name, _)| name.starts_with("git-") || name == "sequence");
+    if git || needs("tree") {
+        fs::create_dir(dir.join("tree"))?;
+        for i in 0..512 {
+            File::create(dir.join(format!("tree/file{i:03}.rs")))?;
+        }
+    }
+    if needs("wide") {
+        fs::create_dir(dir.join("wide"))?;
+        for i in 0..8192 {
+            File::create(dir.join(format!("wide/module_{i}.rs")))?;
+        }
+    }
+    if git || needs("empty") {
+        File::create(dir.join("empty"))?;
+    }
+    if git || needs("lines") {
+        fs::write(dir.join("lines"), vec![b'\n'; 10_000_000])?;
+    }
+    if !git
+        && !needs("code")
+        && !needs("tr")
+        && !needs("large")
+        && !needs("logs")
+        && suite != "--counters"
+    {
+        return Ok(());
+    }
+    let mut code = String::with_capacity(1835027);
+    let mut rng = Seed::new(71);
+    for i in 0..16384 {
+        let start = code.len();
+        let kind = if i % 127 == 0 { "needle" } else { "source" };
+        writeln!(
+            code,
+            "{kind} module_{:05}:pub fn read_{i:05}() -> usize {{ 42 }}",
+            rng.below(20000)
+        )
+        .unwrap();
+        code.extend_from_within(start..);
+    }
+    if git || needs("large") || needs("logs") || cases.iter().any(|(n, _)| n == "large-tr") {
+        let mut f = File::create(dir.join("large"))?;
+        for _ in 0..16 {
+            f.write_all(code.as_bytes())?;
+        }
+        if needs("logs") {
+            let mut logs = File::create(dir.join("logs"))?;
+            for _ in 0..64 {
+                logs.write_all(code.as_bytes())?;
+            }
+        }
+    }
+    if git {
+        fs::write(dir.join("code"), &code)?;
+        for args in [
+            &["init", "-q"][..],
+            &["add", "code", "tree"],
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            if !command("git", dir).args(args).status()?.success() {
+                return Err(io::Error::other(format!("git {args:?} failed")));
+            }
+        }
+    }
+    code.push_str("changed module:end\n");
+    fs::write(dir.join("code"), &code)?;
+    if suite == "--filters" {
+        fs::write(dir.join("crlf"), code.replace("\n", "\r\n"))?;
+    }
+    Ok(())
+}
+
+fn bins() -> Vec<PathBuf> {
+    let mut paths = vec![];
+    for formula in fs::read_dir(Path::new(ROOT).join("target/competitors"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for version in fs::read_dir(formula.path()).into_iter().flatten().flatten() {
+            paths.push(version.path().join("bin"));
+        }
+    }
+    paths
+}
+fn which(bins: &[PathBuf], name: &str) -> Option<String> {
+    let executable = |p: &PathBuf| {
+        p.is_file()
+            && p.metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    };
+    let mut local = bins.iter().map(|p| p.join(name)).filter(executable);
+    if let Some(path) = local.next()
+        && local.next().is_none()
+    {
+        return path.into_os_string().into_string().ok();
+    }
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|p| p.join(name))
+        .find(executable)?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+fn utilities(suite: &str, cases: Cases, j: &str) -> Matrix {
+    let bins = bins();
+    let mut result = vec![];
+    for &(name, cmd) in cases {
+        let tool = cmd[0];
+        let root = if matches!(tool, "ls" | "cat") {
+            "/bin"
+        } else {
+            "/usr/bin"
+        };
+        let mut bsd = argv(cmd);
+        bsd[0] = format!("{root}/{tool}");
+        let mut variants = vec![("BSD", bsd), ("JUtils", [argv(&[j]), argv(cmd)].concat())];
+        if suite != "--extra" && name != "count-uniq" {
+            if tool != "wc" {
+                for (label, prefix) in [("GNU", "g"), ("uutils", "uu-")] {
+                    if let Some(path) = which(&bins, &format!("{prefix}{tool}")) {
+                        variants.push((label, [vec![path], argv(&cmd[1..])].concat()));
+                    }
+                }
+            }
+            if tool == "grep"
+                && let Some(rg) = which(&bins, "rg")
+            {
+                let mut plan = argv(&[
+                    &rg,
+                    "--no-config",
+                    "--no-heading",
+                    "--no-filename",
+                    "--color=never",
+                ]);
+                plan.extend(argv(&cmd[1..]));
+                variants.push(("rg", plan));
+            }
+            if tool == "find"
+                && let Some(fd) = which(&bins, "fd")
+            {
+                variants.push((
+                    "fd",
+                    argv(&[
+                        &fd,
+                        "-j1",
+                        "--hidden",
+                        "--no-ignore",
+                        "--color",
+                        "never",
+                        "--max-depth",
+                        "1",
+                        "--type",
+                        "f",
+                        ".",
+                        "tree",
+                    ]),
+                ));
+            }
+        }
+        result.push((name.into(), variants));
+    }
+    result
+}
+
+fn standard(j: &str) -> Matrix {
+    const APPLE: &str = "/usr/bin/git";
+    const XCODE: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+    let xcode = Path::new(XCODE).is_file();
+    let git = which(&[], "git").unwrap_or_else(|| "git".into());
+    let mut m = vec![(
+        "startup".into(),
+        vec![
+            ("BSD", argv(&["/bin/cat", "empty"])),
+            ("JUtils", argv(&[j, "cat", "empty"])),
+        ],
+    )];
+    m.extend(utilities("", COMMANDS, j));
+    m.push((
+        "pipeline".into(),
+        vec![
+            (
+                "BSD",
+                argv(&[
+                    "/bin/cat",
+                    "code",
+                    "|",
+                    "/usr/bin/grep",
+                    "-aF",
+                    "needle",
+                    "|",
+                    "/usr/bin/wc",
+                    "-l",
+                ]),
+            ),
+            (
+                "JUtils",
+                argv(&[
+                    j, "pipe", "cat", "code", "::", "grep", "-aF", "needle", "::", "wc", "-l",
+                ]),
+            ),
+        ],
+    ));
+    for &(name, cmd) in READS {
+        let with = |prefix: &[&str]| [argv(prefix), argv(cmd)].concat();
+        let mut variants = vec![
+            ("Apple", with(&[APPLE])),
+            ("JUtils", with(&[j, "apple-git"])),
+            ("PATH", with(&[&git])),
+            ("pass", with(&[j, "git"])),
+        ];
+        if xcode {
+            variants.push(("Xcode", with(&[XCODE])));
+        }
+        m.push((format!("git-{name}"), variants));
+    }
+    let lookup = |case: &str, label: &str| -> &Plan {
+        &m.iter()
+            .find(|(n, _)| n == case)
+            .unwrap()
+            .1
+            .iter()
+            .find(|(k, _)| *k == label)
+            .unwrap()
+            .1
+    };
+    let mut files = vec![];
+    for label in ["BSD", "JUtils", "batch"] {
+        let batch = label == "batch";
+        let mut plan = if batch { argv(&[j, "batch"]) } else { vec![] };
+        for (i, case) in ["grep", "head", "sed", "cut", "tail", "find", "pipeline"]
+            .iter()
+            .enumerate()
+        {
+            if i > 0 {
+                plan.push(if batch { ":::".into() } else { ";".into() });
+            }
+            let args = lookup(case, if batch { "JUtils" } else { label });
+            plan.extend_from_slice(&args[usize::from(batch)..]);
+        }
+        files.push((label, plan));
+    }
+    let mut sequence = vec![];
+    for (label, git, i) in [
+        ("BSD", "Apple", 0),
+        ("direct", if xcode { "Xcode" } else { "Apple" }, 0),
+        ("JUtils", "JUtils", 1),
+        ("batch", "JUtils", 2),
+    ] {
+        let mut plan = vec![];
+        for case in ["git-status", "git-diff"] {
+            plan.extend_from_slice(lookup(case, git));
+            plan.push(";".into());
+        }
+        plan.extend_from_slice(&files[i].1);
+        sequence.push((label, plan));
+    }
+    m.push(("files".into(), files));
+    m.push(("sequence".into(), sequence));
+    m
+}
+
+pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
+    let suite = cfg.suite.as_str();
+    let mut m = if suite.is_empty() {
+        standard(j)
+    } else {
+        let cases = match suite {
+            "--extra" => EXTRA,
+            "--counters" => COUNTERS,
+            "--filters" => FILTERS,
+            "--large" => LARGE,
+            "--scans" => SCANS,
+            "--words" => WORDS,
+            "--slices" => SLICES,
+            "--records" => RECORDS,
+            _ => unreachable!(),
+        };
+        utilities(suite, cases, j)
+    };
+    // A workflow run also checks each constituent command in isolation.
+    if !cfg.only.iter().any(|case| case == "sequence") {
+        m.retain(|(name, _)| cfg.selected(name));
+    }
+    fixture(dir, suite, &m)?;
+    if suite == "--counters" && (cfg.selected("head-batch") || cfg.selected("tail-batch")) {
+        let code = fs::read(dir.join("code"))?;
+        let paths: Vec<_> = (0..64).map(|i| format!("part-{i}")).collect();
+        for (i, path) in paths.iter().enumerate() {
+            let start = i * 112;
+            fs::write(dir.join(path), &code[start..start + 256 * 1024])?;
+        }
+        for tool in ["head", "tail"] {
+            let name = format!("{tool}-batch");
+            if !cfg.selected(&name) {
+                continue;
+            }
+            let mut batch = argv(&[j, "batch"]);
+            let mut expected = vec![];
+            for path in &paths {
+                if batch.len() > 2 {
+                    batch.push(":::".into());
+                }
+                batch.extend(argv(&[tool, path]));
+                expected.extend(verify(
+                    &argv(&[&format!("/usr/bin/{tool}"), path]),
+                    dir,
+                    "/dev/null",
+                )?);
+            }
+            if verify(&batch, dir, "/dev/null")? != expected {
+                return Err(io::Error::other(format!("{tool} batch differs from BSD")));
+            }
+            m.push((name, vec![("JUtils", batch)]));
+        }
+    }
+    for name in &cfg.only {
+        if !m.iter().any(|(n, _)| n == name) {
+            return Err(io::Error::other(format!("unknown case: {name}")));
+        }
+    }
+    if let Some(old) = &cfg.baseline {
+        for (_, variants) in &mut m {
+            for (label, previous) in [
+                ("JUtils", "previous"),
+                ("batch", "previous-batch"),
+                ("pass", "previous-pass"),
+            ] {
+                if let Some((_, plan)) = variants.iter().find(|(k, _)| *k == label) {
+                    variants.push((
+                        previous,
+                        plan.iter()
+                            .map(|a| if a == j { old.clone() } else { a.clone() })
+                            .collect(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(m)
+}
+
+// Check every stage, including stderr and failures masked by a downstream count.
+pub fn verify(plan: &[String], dir: &Path, input: &str) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    for step in plan.split(|s| s == ";") {
+        let mut children =
+            crate::measure::pipeline(step, input, true, true, &|exe| command(exe, dir))?;
+        if children.len() == 1 {
+            let mut result = checked(children.pop().unwrap(), step)?;
+            if output.is_empty() {
+                output = result;
+            } else {
+                output.append(&mut result);
+            }
+            continue;
+        }
+        // Drain all streams in parallel, including diagnostics from upstream.
+        std::thread::scope(|s| -> io::Result<()> {
+            let handles: Vec<_> = children
+                .into_iter()
+                .map(|p| s.spawn(move || checked(p, step)))
+                .collect();
+            for h in handles {
+                output.extend(h.join().unwrap()?);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(output)
+}
+
+fn checked(p: std::process::Child, step: &[String]) -> io::Result<Vec<u8>> {
+    let result = capture(p, 30)?;
+    if !result.status.success() || !result.stderr.is_empty() {
+        return Err(io::Error::other(format!(
+            "{step:?} exited {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    Ok(result.stdout)
+}
+
+#[test]
+fn failures_reach_the_caller() {
+    let dir = Path::new(ROOT);
+    for plan in [
+        &["/usr/bin/false", "|", "/usr/bin/true"],
+        &["/bin/cat", "|", "/no-such-stage"],
+    ] {
+        assert!(verify(&argv(plan), dir, "/dev/null").is_err());
+    }
+    assert!(verify(&argv(&["/bin/echo"]), dir, "/no-such-file").is_err());
+}
+
+#[test]
+fn seeded_inputs_match_published_workloads() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(
+        dir.path(),
+        "--large",
+        &utilities("--large", LARGE, "jutils"),
+    )
+    .unwrap();
+    let digests = command("/usr/bin/shasum", dir.path())
+        .args(["-a", "256", "code", "large"])
+        .output()
+        .unwrap();
+    assert!(digests.status.success());
+    assert_eq!(
+        String::from_utf8(digests.stdout).unwrap(),
+        "5f0d421d924dc20976884951ec086f7915eda59a9beb021961d731d679181387  code\na3ba5cd27bd63fb9d2fcdc0f0e788bfd7210f8aae4a3db48c52379ba762f1f84  large\n"
+    );
+}

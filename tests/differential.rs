@@ -1,0 +1,817 @@
+//! Compare complete stdout, stderr and exit status with the host BSD tools.
+#[path = "../tools/process.rs"]
+mod process;
+#[path = "../tools/seed.rs"]
+mod seed;
+
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, File},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    thread,
+};
+use tempfile::TempDir;
+
+const COMMANDS: &[&[&str]] = &[
+    &["grep", "a"],
+    &["grep", "-c", "^"],
+    &["grep", "-c", "$"],
+    &["grep", "-c", ""],
+    &["sed", "-n", "$="],
+    &["awk", "END {print NR}"],
+    &["grep", "-i", "a"],
+    &["grep", "-ni", "A"],
+    &["grep", "-ic", "Ab"],
+    &["grep", "-n", "a"],
+    &["grep", "-c", "a"],
+    &["grep", "-v", "a"],
+    &["grep", "-vn", "a"],
+    &["grep", "-vc", "a"],
+    &["grep", "-Fv", "."],
+    &["grep", "-nF", "."],
+    &["grep", "-cF", "aa"],
+    &["grep", "-aF", "a"],
+    &["grep", "-aFn", "a"],
+    &["grep", "-Fc", "a"],
+    &["grep", "-F", "."],
+    &["grep", "-aFc", "aa"],
+    &["cut", "-d", ":", "-f", "2"],
+    &["cut", "-d", ":", "-f", "1"],
+    &["cut", "-d:", "-f2"],
+    &["cut", "-f", "1"],
+    &["cut", "-f2"],
+    &["cut", "-f4"],
+    &["cut", "-b", "2-4"],
+    &["cut", "-c", "2-"],
+    &["cut", "-b3"],
+    &["cut", "-c1-12"],
+    &["head", "-c", "13"],
+    &["tail", "-c", "5"],
+    &["sed", "-n", "2p"],
+    &["head"],
+    &["head", "-n", "2"],
+    &["tail"],
+    &["tail", "-n", "3"],
+    &["cat"],
+    &["cat", "-n"],
+    &["sed", "-n", "2,5p"],
+    &["sed", "s/a/ab/g"],
+    &["sed", "s/aa//g"],
+    &["sort", "-u"],
+    &["awk", "-F:", "{print $1}"],
+    &["awk", "-F", ":", "{print $2}"],
+    &["wc"],
+    &["wc", "-w"],
+    &["wc", "-l"],
+    &["wc", "-c"],
+    &["wc", "-cl"],
+    &["sort"],
+    &["sort", "-r"],
+    &["uniq"],
+    &["uniq", "-c"],
+    &["awk", "{print $1}"],
+    &["awk", "{print $3}"],
+];
+
+const FALLBACK: &[&[&str]] = &[
+    &["head", "-n", "-1"],
+    &["tail", "-n", "+2"],
+    &["head", "-c", "0"],
+    &["tail", "-c", "+2"],
+    &["cut", "-b", "1-2,4"],
+    &["cut", "-c", "4-2"],
+    &["cut", "-c", "2--"],
+    &["sed", "-n", "0p"],
+    &["grep", "-E", "["],
+    &["grep", "-n", "^a"],
+    &["grep", "-c", "a.*"],
+    &["grep", "-c", "[a-z]"],
+    &["cut", "-f", "0"],
+    &["sed", "s/a/ä/"],
+    &["awk", "{print NF}"],
+    &["sort", "-n"],
+    &["awk", "-F", "[: ]", "{print $2}"],
+    &["sed", "s/./z/g"],
+    &["sed", "s/a/&&/g"],
+    &["wc", "-m"],
+    &["grep", "-i", "A"],
+    &["cat", "-b"],
+];
+
+const FAST: &[&[&str]] = &[
+    &["grep", "one", "in"],
+    &["grep", "-n", "one", "in"],
+    &["grep", "-nv", "one", "in"],
+    &["grep", "-cv", "one", "in"],
+    &["grep", "-vF", "two", "in"],
+    &["cut", "-b", "2-4", "in"],
+    &["cut", "-c3-", "in"],
+    &["head", "-c", "4", "in"],
+    &["tail", "-c", "5", "in"],
+    &["sed", "-n", "2p", "in"],
+    &["grep", "-in", "OnE", "in"],
+    &["grep", "-ci", "tWo", "in"],
+    &["grep", "-c", "two", "in"],
+    &["grep", "-nF", "one", "in"],
+    &["grep", "-cF", "two", "in"],
+    &["sed", "s/one/three/g", "in"],
+    &["sort", "-u", "in"],
+    &["awk", "-F:", "{print $2}", "in"],
+    &["cat", "-n", "in"],
+    &["wc", "in"],
+    &["wc", "-w", "in"],
+    &["cut", "-d:", "-f2", "in"],
+    &["cut", "-f2", "in"],
+    &["ls", "-1A", "."],
+    &["find", ".", "-maxdepth", "1", "-type", "f"],
+    &["tr", "a-z", "A-Z"],
+];
+
+const BROKEN_PIPE: &[&[&str]] = &[
+    &["cat", "in"],
+    &["sed", "s/a/A/g", "in"],
+    &["awk", "-F:", "{print $1}", "in"],
+    &["grep", "-aF", "a", "in"],
+    &["pipe", "cat", "in", "::", "grep", "-aF", "a"],
+    &["batch", "cat", "in", ":::", "cat", "in"],
+];
+
+struct Case {
+    dir: TempDir,
+    file: PathBuf,
+    bin: PathBuf,
+    locale: &'static str,
+}
+
+impl Case {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("in");
+        let bin = PathBuf::from(
+            env::var_os("JUTILS").unwrap_or_else(|| env!("CARGO_BIN_EXE_jutils").into()),
+        )
+        .canonicalize()
+        .unwrap();
+        Self {
+            dir,
+            file,
+            bin,
+            locale: "C",
+        }
+    }
+
+    fn put(&self, bytes: impl AsRef<[u8]>) {
+        fs::write(&self.file, bytes).unwrap();
+    }
+
+    fn command(&self, exe: impl AsRef<OsStr>) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.process_group(0)
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", self.locale)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_PAGER", "cat")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn invoke(&self, args: &[&str], native: bool, redirect: bool) -> Output {
+        let mut cmd = if native {
+            let tool = if args[0] == "apple-git" {
+                "git"
+            } else {
+                args[0]
+            };
+            let dir = if matches!(tool, "ls" | "cat") {
+                "/bin"
+            } else {
+                "/usr/bin"
+            };
+            let mut cmd = self.command(format!("{dir}/{tool}"));
+            cmd.arg0(tool);
+            cmd.args(&args[1..]);
+            cmd
+        } else {
+            let mut cmd = self.command(&self.bin);
+            cmd.args(args);
+            cmd
+        };
+        if redirect {
+            cmd.stdin(File::open(&self.file).unwrap());
+        }
+        run(&mut cmd)
+    }
+
+    fn j(&self, args: &[&str]) -> Output {
+        self.invoke(args, false, false)
+    }
+    fn compare(&self, args: &[&str]) {
+        self.check(args, false);
+    }
+    fn check(&self, args: &[&str], stdin: bool) {
+        same(
+            args,
+            self.invoke(args, false, stdin),
+            self.invoke(args, true, stdin),
+        );
+    }
+    fn on_file(&self, cmd: &[&str]) {
+        self.compare(&[cmd, &["in"]].concat());
+    }
+
+    fn check_bytes(&self, data: &[u8]) {
+        self.put(data);
+        for cmd in COMMANDS {
+            self.on_file(cmd);
+        }
+        for args in [
+            &["tr", "-d", "a"][..],
+            &["tr", "-d", r"\000"],
+            &["tr", "a", "Z"],
+            &["tr", "A-Z", "a-z"],
+            &["tr", "a-z", "A-Z"],
+            &["wc", "-l"],
+        ] {
+            self.check(args, true);
+        }
+        let search = self.invoke(&["grep", "-aF", "a", "in"], true, false);
+        let lines = memchr::memchr_iter(b'\n', &search.stdout).count();
+        let pipe = ["pipe", "cat", "in", "::", "grep", "-aF", "a"];
+        same(&pipe, self.j(&pipe), search);
+        let wc = format!(" {lines:7}\n");
+        expect(
+            self.j(&[&pipe[..], &["::", "wc", "-l"]].concat()),
+            0,
+            wc.as_bytes(),
+        );
+        expect(
+            self.j(&["pipe", "grep", "-aF", "a", "in", "::", "wc", "-l"]),
+            0,
+            wc.as_bytes(),
+        );
+    }
+}
+
+fn run(cmd: &mut Command) -> Output {
+    process::capture(cmd.spawn().unwrap(), 15).unwrap_or_else(|e| panic!("{cmd:?}: {e}"))
+}
+fn same(args: &[&str], got: Output, want: Output) {
+    if got != want {
+        for (name, x) in [("got", got), ("expected", want)] {
+            eprintln!(
+                "{name} {:?}, {} bytes, prefix {:?}, stderr {}",
+                x.status,
+                x.stdout.len(),
+                &x.stdout[..x.stdout.len().min(80)],
+                String::from_utf8_lossy(&x.stderr)
+            );
+        }
+        panic!("mismatch on {args:?}");
+    }
+}
+fn expect(result: Output, status: i32, bytes: &[u8]) {
+    assert_eq!(
+        result.status.code(),
+        Some(status),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stderr.is_empty(), status != 2);
+    assert!(
+        result.stdout == bytes,
+        "output differs, got {} bytes expected {}",
+        result.stdout.len(),
+        bytes.len()
+    );
+}
+
+#[test]
+fn examples() {
+    let c = Case::new();
+    for bytes in [
+        b"".as_slice(),
+        b"\n\n",
+        b"a:a\na:a",
+        b"a\x00b:c\x00d\na\n",
+        "a:東京 😃\r\né\ne\u{0301}\nß".as_bytes(),
+        &(0..=255).collect::<Vec<u8>>(),
+        b"\xfe:\xff\r\na\na\n\na",
+        b"\n  0001 a\t0023\n1e4\n",
+        b"a:b",
+        &[
+            &vec![b'z'; 131071][..],
+            b"aa:zz\na\n",
+            &vec![b'a'; 270000],
+            b"\n",
+        ]
+        .concat(),
+    ] {
+        c.check_bytes(bytes);
+    }
+}
+
+#[test]
+fn fuzz() {
+    use std::sync::Mutex;
+    let rounds: usize = env::var("FUZZ")
+        .unwrap_or_else(|_| "30".into())
+        .parse()
+        .unwrap();
+    let seed = env::var("SEED")
+        .unwrap_or_else(|_| "4903".into())
+        .parse::<i128>()
+        .unwrap()
+        .unsigned_abs()
+        .try_into()
+        .expect("SEED magnitude exceeds 64 bits");
+    let alphabet = (0..=255).collect::<Vec<u8>>();
+    let alphabets = [
+        alphabet.as_slice(),
+        b":\t\n\naa 0123\r",
+        b"\n:a\x00\xff",
+        b"ab\n",
+    ];
+    let mut rng = seed::Seed::new(seed);
+    // Assign complete rounds in seed order. Each worker owns its directory.
+    let cases = Mutex::new((0..rounds).map(|i| {
+        let chars = alphabets[rng.below(4)];
+        let n = rng.below(4095) + 1;
+        let bytes = rng.sample(chars, n);
+        let flag = format!("-{}", String::from_utf8(rng.sample(b"!?#012", 5)).unwrap());
+        let tool = ["head", "wc", "cut", "tail", "grep", "uniq"][rng.below(6)];
+        (i, bytes, flag, tool)
+    }));
+    thread::scope(|s| {
+        for _ in 0..rounds.min(4) {
+            s.spawn(|| {
+                let c = Case::new();
+                loop {
+                    let Some((i, bytes, flag, tool)) = cases.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = std::panic::catch_unwind(|| {
+                        c.check_bytes(&bytes);
+                        c.compare(&[tool, &flag, "in"]);
+                    });
+                    if let Err(err) = result {
+                        eprintln!("failed SEED={seed} round {i}");
+                        std::panic::resume_unwind(err);
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn record_boundaries() {
+    let c = Case::new();
+    let counts = [
+        &["grep", "-c", "^"][..],
+        &["sed", "-n", "$="],
+        &["awk", "END {print NR}"],
+    ];
+    for n in [8191, 8192, 8193, 131071, 131072, 131073] {
+        c.put(
+            [
+                &vec![b'a'; n][..],
+                b"bACa\n",
+                &b"aBac\n".repeat(128),
+                b"abaC",
+            ]
+            .concat(),
+        );
+        for cmd in [
+            &["grep", "-ic", "AbAc"][..],
+            &["grep", "-in", "abaC"],
+            counts[0],
+            counts[1],
+            &["awk", "END { print NR }"],
+            &["awk", "END{print NR}"],
+            &["head"],
+            &["tail", "-n", "128"],
+            &["sed", "-n", "1,2p"],
+        ] {
+            c.on_file(cmd);
+        }
+    }
+    c.put([&vec![b'\n'; 131072][..], b"x\0a"].concat());
+    for cmd in counts {
+        c.on_file(cmd);
+        expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+    }
+}
+
+#[test]
+fn tree() {
+    let c = Case::new();
+    let dir = c.dir.path();
+    c.put(b"ok\n");
+    fs::create_dir(dir.join("sub")).unwrap();
+    for name in [".hidden", "a b", "a\nb", "é", "Z", "-flag", "sub/child"] {
+        File::create(dir.join(name)).unwrap();
+    }
+    for (name, dest) in [
+        ("link", "in"),
+        ("gone", "absent"),
+        ("loop", "loop"),
+        ("dir", "sub"),
+    ] {
+        symlink(dest, dir.join(name)).unwrap();
+        c.compare(&["cat", name]);
+    }
+    for d in [".", "sub", "dir", "gone", "sub/"] {
+        for flag in ["-1", "-1A", "-A1"] {
+            c.compare(&["ls", flag, d]);
+        }
+        c.compare(&["find", d, "-maxdepth", "1", "-type", "f"]);
+        c.compare(&["find", d, "-maxdepth", "1", "-type", "f", "-print"]);
+    }
+    let path = OsStr::from_bytes(b"bad\xff");
+    same(
+        &["cat"],
+        run(c.command(&c.bin).arg("cat").arg(path)),
+        run(c.command("cat").arg(path)),
+    );
+    fs::set_permissions(&c.file, fs::Permissions::from_mode(0o000)).unwrap();
+    for cmd in COMMANDS {
+        c.on_file(cmd);
+    }
+}
+
+#[test]
+fn fallback() {
+    let mut c = Case::new();
+    c.put("a:\nÉ\n");
+    for cmd in FALLBACK {
+        c.on_file(cmd);
+    }
+    for cmd in COMMANDS {
+        c.compare(&[*cmd, &["absent"]].concat());
+    }
+    c.locale = "en_US.UTF-8";
+    for cmd in COMMANDS {
+        c.on_file(cmd);
+    }
+    c.locale = "C";
+    for stage in [
+        &["cat", "missing", "::", "grep", "-aF", "a"][..],
+        &["cat", "in", "::", "rm", "in"],
+        &["grep", "-aF", "a", "in", "::", "wc", "-l", "::"],
+    ] {
+        let out = c.j(&[&["pipe"][..], stage].concat());
+        assert!(
+            !out.status.success()
+                && !out.stderr.is_empty()
+                && out.stdout.is_empty()
+                && c.file.exists()
+        );
+    }
+}
+
+#[test]
+fn batch() {
+    let c = Case::new();
+    let payload = b"a:one\nb:two\na:last";
+    c.put(payload);
+    expect(
+        c.j(&[
+            "batch", "head", "-n", "1", "in", ":::", "tail", "-n", "1", "in", ":::", "pipe",
+            "grep", "-aF", "a", "in", "::", "wc", "-l",
+        ]),
+        0,
+        b"a:one\na:last       2\n",
+    );
+    expect(
+        c.j(&[
+            "batch", "cat", "in", ":::", "grep", "-aF", "absent", "in", ":::", "cat", "in",
+        ]),
+        1,
+        payload,
+    );
+    let literal = "a file; echo literal";
+    fs::write(c.dir.path().join(literal), payload).unwrap();
+    expect(
+        c.j(&["batch", "cat", literal, ":::", "wc", "-l", literal]),
+        0,
+        &[payload.as_slice(), b"       2 a file; echo literal\n"].concat(),
+    );
+    for stage in [
+        &[][..],
+        &[":::"],
+        &["git", "add", "in"],
+        &["sed", "-i", "", "s/a/z/", "in"],
+        &["grep", "-c", "a.*", "in"],
+        &["sed", "s/./z/g", "in"],
+        &["sed", "s/a/&&/g", "in"],
+        &["awk", "-F", "[: ]", "{print $2}", "in"],
+        &["cat", "absent"],
+        &["batch", "cat", "in"],
+    ] {
+        expect(
+            c.j(&[&["batch", "cat", "in", ":::"][..], stage].concat()),
+            2,
+            payload,
+        );
+        assert_eq!(fs::read(&c.file).unwrap(), payload);
+    }
+}
+
+#[test]
+fn fast_forms_in_batch() {
+    let c = Case::new();
+    c.put(b"x\tone:a\nz\ttwo:b\n");
+    let mut args = vec!["batch"];
+    let mut expected = vec![];
+    for &stage in FAST {
+        if args.len() > 1 {
+            args.push(":::");
+        }
+        args.extend_from_slice(stage);
+        let part = c.invoke(stage, true, true);
+        assert!(part.status.success() && part.stderr.is_empty());
+        expected.extend(part.stdout);
+    }
+    expect(c.invoke(&args, false, true), 0, &expected)
+}
+
+#[test]
+fn literal_records() {
+    let c = Case::new();
+    c.check_bytes(b"no field\nx:002:y\na::b\n:\naaaa:3.0\nlast:hi");
+    c.put([&vec![b'x'; 131071][..], b"aaaaa\nx:y\nx:y\nab:ab"].concat());
+    for cmd in [
+        &["sed", "s/aa/y/g"][..],
+        &["awk", "-F:", "{print $2}"],
+        &["sort", "-u"],
+    ] {
+        c.on_file(cmd);
+    }
+    for sep in [":", ",", ";", "|", "/", "="] {
+        c.put(format!("no field\nx{sep}002{sep}y\na{sep}{sep}b\n{sep}end"));
+        c.compare(&["awk", &format!("-F{sep}"), "{print $1}", "in"]);
+        c.compare(&["awk", "-F", sep, "{print $2}", "in"]);
+    }
+}
+#[test]
+fn translation_boundaries() {
+    let c = Case::new();
+    for n in [63, 64, 65, 131071, 131072, 131073] {
+        let mut data = vec![b'a'; n];
+        data[n - 1] = b'b';
+        c.put(data);
+        c.check(&["tr", "a", "b"], true);
+        c.check(&["tr", "b", "a"], true);
+    }
+}
+#[test]
+fn native_pipe() {
+    let mut c = Case::new();
+    c.locale = "en_US.UTF-8";
+    c.put("été\n");
+    for path in ["missing", "in"] {
+        for cmd in [
+            &["cat", path, "::", "grep", "-aF", "é"][..],
+            &["grep", "-aF", "é", path],
+        ] {
+            let script = cmd.join(" ").replace("::", "|") + " | wc -l";
+            same(
+                cmd,
+                c.j(&[&["pipe"][..], cmd, &["::", "wc", "-l"]].concat()),
+                run(c.command("/bin/sh").args(["-c", &script])),
+            );
+        }
+    }
+}
+#[test]
+fn large_concurrent() {
+    let c = Case::new();
+    c.put(b"aa:bb\n".repeat(1_500_000));
+    c.compare(&["tail", "-n", "50000", "in"]);
+    c.compare(&["grep", "-Fc", "a", "in"]);
+    thread::scope(|s| {
+        for _ in 0..30 {
+            s.spawn(|| c.compare(&["wc", "-l", "in"]));
+        }
+    });
+    c.put(vec![b'\n'; 10_000_000]);
+    c.compare(&["wc", "-lc", "in"]);
+    c.compare(&["wc", "-c", "in"]);
+    c.put(b"changed");
+    c.compare(&["wc", "-l", "in"]);
+}
+#[test]
+fn slices() {
+    let c = Case::new();
+    for n in 0..=6 {
+        c.put([&b"\n12\n"[..], &b"abcdef"[..n]].concat());
+        for positions in ["1", "2-4", "3-", "1-3", "2-2"] {
+            c.compare(&["cut", "-c", positions, "in"]);
+        }
+    }
+    c.put(b"12\n".repeat(50));
+    for opt in ["-n", "-c"] {
+        c.compare(&["tail", opt, "010", "in"]);
+    }
+    for opt in ["-vc", "-vn", "-v"] {
+        c.compare(&["grep", opt, "12", "in"]);
+    }
+}
+#[test]
+fn blocks() {
+    let c = Case::new();
+    let block = 128 * 1024;
+    for suffix in [b"".as_slice(), b"\n"] {
+        c.put(
+            [
+                b"x\n".repeat(block * 2).as_slice(),
+                &b"y ".repeat(block),
+                b"last",
+                suffix,
+            ]
+            .concat(),
+        );
+        for n in [128, 129, 65535, 65536, 65537, 131072, 300000] {
+            for tool in ["head", "tail"] {
+                for opt in ["-n", "-c"] {
+                    c.compare(&[tool, opt, &n.to_string(), "in"]);
+                }
+            }
+            c.compare(&["sed", "-n", &format!("{n},{}p", n + 130), "in"]);
+        }
+        c.compare(&["cat", "-n", "in"]);
+        c.compare(&["wc", "in"]);
+        c.compare(&["wc", "-w", "in"]);
+    }
+    c.put([&vec![b' '; block - 1][..], b"aa\tb\x0bc\x0cd\r\ne"].concat());
+    c.compare(&["wc", "in"]);
+}
+#[test]
+fn sort_runs() {
+    let c = Case::new();
+    for first in [b"a\n".repeat(129), b"b\na\n".repeat(65)] {
+        c.put(
+            [
+                first.as_slice(),
+                &b"\n|\n\t\nx\nx\nxy\nx\n".repeat(1000),
+                b"x",
+            ]
+            .concat(),
+        );
+        c.compare(&["sort", "in"]);
+        c.compare(&["sort", "-r", "in"]);
+    }
+    let mut bytes = vec![b'\n'; 1_000_000];
+    c.put(&bytes);
+    expect(c.j(&["batch", "sort", "in"]), 0, &bytes);
+    bytes.push(b'\n');
+    c.put(bytes);
+    expect(c.j(&["batch", "sort", "in"]), 2, b"");
+}
+#[test]
+fn text_limit() {
+    let c = Case::new();
+    for size in [8 << 20, 32 << 20, (32 << 20) + 1] {
+        let mut bytes = vec![b'x'; size];
+        bytes[size - 2..].copy_from_slice(b"a\n");
+        c.put(bytes);
+        for args in [
+            &["awk", "END {print NR}"][..],
+            &["sed", "-n", "$="],
+            &["grep", "-c", "^"],
+            &["grep", "-Fc", "a"],
+        ] {
+            let result = c.j(&[&["batch"][..], args, &["in"]].concat());
+            if size <= 32 << 20 {
+                expect(result, 0, b"1\n");
+            } else {
+                expect(result, 2, b"");
+            }
+        }
+        c.compare(&["grep", "-Fc", "a", "in"]);
+    }
+    c.put([&vec![b'x'; 9 << 20][..], b"\0a\n"].concat());
+    c.compare(&["grep", "-F", "a", "in"]);
+    c.put([b"a\n".repeat(65536).as_slice(), b"ax\0last\n"].concat());
+    for flag in ["-c", "-Fc"] {
+        c.compare(&["grep", flag, "a", "in"]);
+        expect(c.j(&["batch", "grep", flag, "a", "in"]), 2, b"");
+    }
+}
+#[test]
+fn folded_literals_and_prefixes() {
+    let c = Case::new();
+    c.put(
+        [
+            b"AaAaA\nAaB\nTT\n123_a-B\n\xc3\x89 aAb\nAA".as_slice(),
+            &vec![b'a'; 65535],
+        ]
+        .concat(),
+    );
+    for flag in ["-i", "-ni", "-in", "-ic", "-ci"] {
+        for needle in [
+            "aab",
+            "aa",
+            "123_A-b",
+            &"a".repeat(64),
+            &"a".repeat(65),
+            "a.*",
+            "É",
+            "",
+        ] {
+            c.compare(&["grep", flag, needle, "in"]);
+        }
+    }
+    c.put([b"A\r\n\tb\0Z".repeat(32000).as_slice(), b"\r"].concat());
+    for key in [r"\r", r"\n", r"\t", r"\000", "Z", "a-z", "[:digit:]"] {
+        c.check(&["tr", "-d", key], true);
+    }
+    c.put([b"a\n".repeat(10001).as_slice(), &b"b\n".repeat(999), b"c"].concat());
+    c.compare(&["uniq", "-c", "in"]);
+    c.compare(&["cat", "-n", "in"]);
+}
+#[test]
+fn broken_pipe() {
+    let c = Case::new();
+    c.put(b"ab\n".repeat(100_000));
+    for args in BROKEN_PIPE {
+        let mut child = c.command(&c.bin).args(*args).spawn().unwrap();
+        drop(child.stdout.take());
+        let output = process::capture(child, 5).unwrap();
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGPIPE),
+            "{args:?} {:?} {:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+#[test]
+fn gnu_dispatch() {
+    let c = Case::new();
+    c.put(b"c\nb\na\n");
+    let args = ["--gnu", "sort", "in"];
+    assert_eq!(c.j(&args).status.code(), Some(127));
+    symlink("/usr/bin/sort", c.dir.path().join("gsort")).unwrap();
+    expect(
+        run(c.command(&c.bin).args(args).env("PATH", c.dir.path())),
+        0,
+        b"a\nb\nc\n",
+    );
+}
+#[test]
+fn boundaries() {
+    let c = Case::new();
+    c.put([b"z\n".repeat(65535).as_slice(), b"ababa\n\naaaa\r\nab"].concat());
+    for flag in ["-aF", "-aFn", "-aFc", "-Fn"] {
+        for needle in ["ab", "aba", "a\r", "aa", "a.b", "é"] {
+            c.compare(&["grep", flag, needle, "in"]);
+        }
+    }
+    c.compare(&["sed", "-n", "2,2p", "in"]);
+    c.compare(&["head", "-n", "65536", "in"]);
+    c.compare(&["cut", "-d", "a", "-f", "2048", "in"]);
+}
+#[test]
+fn git() {
+    let c = Case::new();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "test"],
+    ] {
+        assert!(run(c.command("git").args(args)).status.success());
+    }
+    c.put(b"first\n");
+    assert!(c.j(&["git", "add", "in"]).status.success());
+    assert!(c.j(&["git", "commit", "-qm", "test"]).status.success());
+    for content in ["second\n", "third\n"] {
+        c.put(content);
+        for tool in ["git", "apple-git"] {
+            for args in [
+                &["status", "--porcelain"][..],
+                &["diff"],
+                &["log", "-1"],
+                &["show", "HEAD:in"],
+                &["grep", "third"],
+                &["cat-file", "-p", "HEAD"],
+                &["show", "badrev"],
+            ] {
+                c.compare(&[&[tool][..], args].concat());
+            }
+        }
+    }
+}

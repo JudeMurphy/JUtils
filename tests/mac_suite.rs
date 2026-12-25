@@ -1,0 +1,98 @@
+//! Opt-in integration check for trusted local macOS builds.
+use std::{env, fs, path::PathBuf, process::Command, time::Duration};
+use wait_timeout::ChildExt;
+
+#[test]
+#[ignore = "requires a logged-in Mac, JTERM_APP and JBASH"]
+fn mac_suite() {
+    let binary = env::var_os("JUTILS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_jutils").into())
+        .canonicalize()
+        .unwrap();
+    let shell = PathBuf::from(env::var_os("JBASH").expect("set JBASH"))
+        .canonicalize()
+        .unwrap();
+    let source = PathBuf::from(env::var_os("JTERM_APP").expect("set JTERM_APP"))
+        .canonicalize()
+        .unwrap();
+    let version = Command::new(&shell).arg("--version").output().unwrap();
+    assert!(version.status.success() && version.stdout.starts_with(b"JBash "));
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    let app = work.join("JTerm.app");
+    assert!(
+        Command::new("/usr/bin/ditto")
+            .arg(source)
+            .arg(&app)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/plutil")
+            .args([
+                "-replace",
+                "CFBundleIdentifier",
+                "-string",
+                "local.judemurphy.JTermSuiteChecks"
+            ])
+            .arg(app.join("Contents/Info.plist"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&app)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(work.join("data"), b"p:foo\np:bar\np:foo\n").unwrap();
+    fs::write(
+        work.join(".zshrc"),
+        "unset HISTFILE\nexec \"$JBASH\" \"$ZDOTDIR/test.sh\"\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("test.sh"),
+        r#"set -e
+test -t 0
+test -t 1
+test "$TERM_PROGRAM" = JTerm
+cd "$ZDOTDIR"
+test -f data
+path=src/example.rs
+case "$path" in src/*.rs) echo "$path" > matched ;; *) exit 1 ;; esac
+LC_ALL=C "$JUTILS" batch grep -vn foo data ::: cut -c 3- data ::: \
+    head -c 2 data ::: tail -c 4 data ::: sed -n 2p data > result
+cat result
+"#,
+    )
+    .unwrap();
+    let mut child = Command::new(app.join("Contents/MacOS/JTerm"))
+        .args(["-Restore", "NO", "-SaveText", "NO"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", work)
+        .env("ZDOTDIR", work)
+        .env("JBASH", shell)
+        .env("JUTILS", binary)
+        .spawn()
+        .unwrap();
+    match child.wait_timeout(Duration::from_secs(20)).unwrap() {
+        Some(status) => assert!(status.success()),
+        None => {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("JTerm timeout");
+        }
+    }
+    assert_eq!(fs::read(work.join("matched")).unwrap(), b"src/example.rs\n");
+    assert_eq!(
+        fs::read(work.join("result")).unwrap(),
+        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n"
+    );
+}

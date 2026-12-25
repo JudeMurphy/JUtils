@@ -1,0 +1,120 @@
+//! Case names and argv are shared by the runner and README tables.
+pub type Cases = &'static [(&'static str, &'static [&'static str])];
+pub const COMMANDS: Cases = &[
+    ("grep", &["grep", "-aF", "needle", "code"]),
+    ("cut", &["cut", "-d", ":", "-f", "2", "code"]),
+    ("head", &["head", "-n", "100", "code"]),
+    ("tail", &["tail", "-n", "100", "code"]),
+    ("cat", &["cat", "code"]),
+    ("sed", &["sed", "-n", "30,100p", "code"]),
+    ("ls", &["ls", "-1", "tree"]),
+    (
+        "find",
+        &["find", "tree", "-maxdepth", "1", "-type", "f", "-print"],
+    ),
+    ("wc", &["wc", "-l", "lines"]),
+    ("sort", &["sort", "code"]),
+    ("uniq", &["uniq", "code"]),
+    ("tr", &["tr", ":", ","]),
+    ("awk", &["awk", "{print $1}", "code"]),
+];
+
+pub const READS: Cases = &[
+    ("status", &["status", "--porcelain"]),
+    ("diff", &["diff", "--", "code"]),
+    ("log", &["log", "-1", "--format=%s"]),
+    ("show", &["show", "HEAD:code"]),
+    ("grep", &["grep", "-F", "needle", "--", "code"]),
+    ("cat-file", &["cat-file", "-p", "HEAD:code"]),
+];
+
+pub const COUNTERS: Cases = &[
+    ("awk-code", &["awk", "END {print NR}", "code"]),
+    ("sed-code", &["sed", "-n", "$=", "code"]),
+    ("grep-code", &["grep", "-c", "^", "code"]),
+    ("awk-lines", &["awk", "END {print NR}", "lines"]),
+    ("sed-lines", &["sed", "-n", "$=", "lines"]),
+    ("grep-lines", &["grep", "-c", "^", "lines"]),
+    ("fold-code", &["grep", "-i", "NeEDLe", "code"]),
+    ("fold-large", &["grep", "-ic", "NeEDLe", "large"]),
+];
+
+pub const EXTRA: Cases = &[
+    ("grep-count", &["grep", "-Fc", "needle", "large"]),
+    ("cut-attached", &["cut", "-d:", "-f2", "code"]),
+    ("head-deep", &["head", "-n", "450000", "large"]),
+    ("tail-deep", &["tail", "-n", "450000", "large"]),
+    ("cat-number", &["cat", "-n", "code"]),
+    ("sed-deep", &["sed", "-n", "450000,450001p", "large"]),
+    ("ls-all", &["ls", "-1A", "wide"]),
+    (
+        "find-default",
+        &["find", "wide", "-maxdepth", "1", "-type", "f"],
+    ),
+    ("wc-words", &["wc", "-w", "code"]),
+    ("wc-default", &["wc", "code"]),
+    ("sort-large", &["sort", "large"]),
+    ("uniq-large", &["uniq", "large"]),
+    ("tr-upper", &["tr", "a-z", "A-Z"]),
+    ("awk-large", &["awk", "{print $1}", "large"]),
+    ("head-dense", &["head", "-n", "9000000", "lines"]),
+    ("tail-dense", &["tail", "-n", "9000000", "lines"]),
+    ("sed-dense", &["sed", "-n", "9000000,9000100p", "lines"]),
+];
+
+pub const RECORDS: Cases = &[
+    ("substitute", &["sed", "s/needle/ready/g", "code"]),
+    ("column", &["awk", "-F:", "{print $2}", "code"]),
+    ("unique", &["sort", "-u", "code"]),
+];
+
+pub const SLICES: Cases = &[
+    ("invert", &["grep", "-v", "needle", "code"]),
+    ("invert-count", &["grep", "-vc", "needle", "code"]),
+    ("invert-number", &["grep", "-vn", "needle", "code"]),
+    ("byte-range", &["cut", "-b", "8-19", "code"]),
+    ("char-suffix", &["cut", "-c", "8-", "code"]),
+    ("field", &["cut", "-d:", "-f2", "code"]),
+    ("byte-head", &["head", "-c", "4096", "code"]),
+    ("byte-tail", &["tail", "-c", "4096", "code"]),
+    ("one-line", &["sed", "-n", "16000p", "code"]),
+    ("field-awk", &["awk", "-F:", "{print $2}", "code"]),
+    ("field-big", &["cut", "-d:", "-f2", "large"]),
+    ("field-awk-big", &["awk", "-F:", "{print $2}", "large"]),
+];
+
+pub const FILTERS: Cases = &[
+    ("fold", &["grep", "-i", "NeEDLe", "code"]),
+    ("fold-count", &["grep", "-ic", "NeEDLe", "code"]),
+    ("fold-number", &["grep", "-in", "NeEDLe", "code"]),
+    ("number-all", &["grep", "-n", "module", "code"]),
+    ("number-cat", &["cat", "-n", "code"]),
+    ("count-uniq", &["uniq", "-c", "code"]),
+    ("delete", &["tr", "-d", ":"]),
+    ("strip-cr", &["tr", "-d", "\\r"]),
+];
+
+pub const SCANS: Cases = &[
+    ("plain", &["grep", "needle", "code"]),
+    ("number", &["grep", "-n", "needle", "code"]),
+    ("count", &["grep", "-c", "needle", "code"]),
+    ("fixed-count", &["grep", "-Fc", "needle", "large"]),
+    ("fixed-number", &["grep", "-Fn", "needle", "large"]),
+    ("stream", &["grep", "-aF", "needle", "large"]),
+];
+
+pub const WORDS: Cases = &[
+    ("words-code", &["wc", "-w", "code"]),
+    ("words-large", &["wc", "-w", "large"]),
+    ("words-logs", &["wc", "-w", "logs"]),
+    ("counts-code", &["wc", "code"]),
+    ("counts-large", &["wc", "large"]),
+    ("counts-logs", &["wc", "logs"]),
+];
+
+pub const LARGE: Cases = &[
+    ("large-grep", &["grep", "-aF", "needle", "large"]),
+    ("large-cut", &["cut", "-d", ":", "-f", "2", "large"]),
+    ("large-tr", &["tr", ":", ","]),
+    ("large-sed", &["sed", "-n", "30,100p", "large"]),
+];

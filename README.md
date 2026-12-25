@@ -47,7 +47,7 @@ mkdir -p "$HOME/.local/bin"
 cp -n target/release/jutils "$HOME/.local/bin/jutils"
 ```
 
-For both architectures, install the two Rust targets and run the release script with Python 3 available.
+For both architectures, install the two Rust targets and run the release script. Cargo builds both slices together. A [Rust helper](scripts/build_id.rs) sets reproducible Mach-O identifiers before signing.
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -244,29 +244,32 @@ The first four timings are median launch and empty-file copy times in millisecon
 
 ## How to reproduce
 
-Build the [universal binary](#build-and-use) and use Python 3.10 or newer from the project root.
+Build the [universal binary](#build-and-use), then run these commands from the project root. The Rust driver generates fixtures, checks results and times commands in one process. Use `--only` to run selected cases.
 
 ```sh
-cargo build --locked --release --example measure
+cargo build --locked --release --example benchmark
+bench=target/release/examples/benchmark
 export JUTILS="$PWD/dist/jutils"
-python3 bench/run.py --out target/m4-tools.csv
-python3 bench/run.py --counters --out target/m4-counts.csv \
+"$bench" --out target/m4-tools.csv
+"$bench" --counters --out target/m4-counts.csv \
   --only awk-code sed-code grep-code fold-code head-batch tail-batch
-python3 bench/run.py --counters --out target/m4-dense.csv \
+"$bench" --counters --out target/m4-dense.csv \
   --only awk-lines sed-lines grep-lines fold-large --jobs 1
-python3 bench/startup.py > target/m4-counts-startup.csv
+"$bench" --startup --out target/m4-counts-startup.csv
 ```
 
-For a benchmark refresh, replace the four matching CSVs in `bench/` together, update the machine details and binary hashes, then run `python3 bench/report.py`. The report replaces the headline, chart and tables in place.
+For a benchmark refresh, replace the four matching CSVs in `bench/` together, update the machine details and binary hashes, then run `target/release/examples/benchmark --report`. The [report generator](bench/report.rs) updates the headline, chart and tables in place. `cargo test --locked --example benchmark` checks them against the CSVs.
 
 <details>
 <summary>Inputs, timing and competitor versions</summary>
 
-1. The [driver](bench/run.py) creates a temporary Git repository with 512 files in `tree` and 16,384 pairs of generated records in `code`. Every 127th pair matches. It commits the fixture and adds one changed line. Git uses isolated configuration and disables optional locks for every variant.
+The published CSVs used a separate timing executable. The [Rust runner](bench/main.rs) uses the same seeded inputs, shuffled order and sampling rules. When comparing builds, measure them together with `--baseline PATH`.
+
+1. The [default suite](bench/plans.rs) creates a temporary Git repository with 512 files in `tree` and 16,384 pairs of generated records in `code`. Every 127th pair matches. It commits the fixture and adds one changed line. Git uses isolated configuration and disables optional locks for every variant.
 2. The runner checks output, diagnostics and exit codes before timing. For `find` it compares the same pathnames with duplicates, allowing different traversal orders. GNU and uutils `wc` use different count padding and are excluded.
-3. The [timing harness](examples/measure.rs) starts jobs together without a shell and uses the C locale. Each variant runs in three shuffled batches with at least two rounds per job and ten operations per batch. The counter suite drains stdout through a pipe. Other tests use `/dev/null`, which can allow shortcuts.
+3. The [timing harness](bench/measure.rs) starts jobs together without a shell and uses the C locale. Each variant runs in three shuffled batches with at least two rounds per job and ten operations per batch. The counter suite drains stdout through a pipe. Other tests use `/dev/null`, which can allow shortcuts.
 4. Rates divide completed operations by total elapsed batch time. p95 uses nearest rank. The CSVs include elapsed time, mean child CPU time and maximum single-child RSS. Small differences can reflect noise.
-5. The [startup test](bench/startup.py) runs 20 pairs per concurrency, first on a fresh copy written with `F_NOCACHE` and then on the same path. This approximates a cold executable. System caches remain in place.
+5. The [startup test](bench/main.rs) runs 20 pairs per concurrency, first on a fresh copy written with `F_NOCACHE` and then on the same path. This approximates a cold executable. System caches remain in place.
 
 The driver finds optional competitors on PATH using Homebrew names such as `gcut`, `uu-cut`, `rg` and `fd`, or under `target/competitors/FORMULA/VERSION/bin`. The build used Xcode 26.4 and SDK 26.4. The measured versions were macOS BSD tools (grep 2.6.0-FreeBSD, awk 20200816), Apple Git 2.50.1 (Apple Git-155), Homebrew Git 2.56.1, GNU Coreutils 9.13, grep 3.12, sed 4.10, findutils 4.11.0, gawk 5.4.2, uutils 0.13.0, ripgrep 16.0.0 and fd 10.5.2.
 
@@ -280,23 +283,24 @@ Run from the checkout after building `dist/jutils` with the release script.
 rustup component add rustfmt clippy
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-JUTILS=dist/jutils FUZZ=125 SEED=4903 python3 tests/differential.py
+cargo test --locked --bin jutils --examples
+JUTILS=dist/jutils FUZZ=125 SEED=4903 cargo test --locked --test differential
 # On Apple Silicon, also test the standalone ARM64 executable.
-JUTILS=dist/jutils-aarch64 FUZZ=10 SEED=1987 python3 tests/differential.py
+JUTILS=dist/jutils-aarch64 FUZZ=10 SEED=1987 cargo test --locked --test differential
 ```
 
-Rust tests compare word and line counts for every pair of byte values across eight block sizes. They compare folded searches with a scalar reference at every supported literal length and across 65 alignments. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.py) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads, case folding, inverted matches, incomplete final columns, octal tail counts, byte ranges, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
+Rust tests compare word and line counts for every pair of byte values across eight block sizes. They compare folded searches with a scalar reference at every supported literal length and across 65 alignments. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [differential suite](tests/differential.rs) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, the 32 MiB limit, word boundaries across reads, case folding, inverted matches, incomplete final columns, octal tail counts, byte ranges, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
 
 ### Check all three tools together
 
 With a logged-in Mac desktop and trusted builds of [JTerm](https://github.com/JudeMurphy/JTerm) and [JBash](https://github.com/JudeMurphy/JBash), run this optional check from the JUtils root. Adjust the two paths for your checkouts.
 
 ```sh
-JUTILS=dist/jutils python3 tests/mac_suite.py ../JTerm/.build/JTerm.app ../JBash/target/universal/jbash
+JUTILS=dist/jutils JTERM_APP=../JTerm/.build/JTerm.app JBASH=../JBash/target/universal/jbash \
+  cargo test --locked --test mac_suite -- --ignored
 ```
 
-The [test](tests/mac_suite.py) opens a temporary copy of JTerm with isolated startup files. It runs JBash on a real PTY, checks a `case` filter and verifies the exact bytes of a five-command JUtils batch. It leaves the original app and shell configuration in place.
+The [test](tests/mac_suite.rs) opens a temporary copy of JTerm with isolated startup files. It runs JBash on a real PTY, checks a `case` filter and verifies the exact bytes of a five-command JUtils batch. It leaves the original app and shell configuration in place.
 
 ---
 

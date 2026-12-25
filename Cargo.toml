@@ -13,3 +13,16 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+rand_mt = { version = "6.1", default-features = false }
+tempfile = { version = "3.27", default-features = false }
+wait-timeout = "0.2"
+
+[[example]]
+name = "benchmark"
+path = "bench/main.rs"
+
+[[example]]
+name = "build-id"
+path = "scripts/build_id.rs"
