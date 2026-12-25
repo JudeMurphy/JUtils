@@ -23,6 +23,14 @@ const COMMANDS: &[&[&str]] = &[
     &["grep", "a"],
     &["grep", "-c", "^"],
     &["grep", "-n", "^a"],
+    &["grep", "-x", "a"],
+    &["grep", "-Fxc", "a"],
+    &["grep", "-Fxn", "a"],
+    &["sed", "-n", "/a/="],
+    &["awk", "/a/ {print NR}"],
+    &["awk", r#"/a/ {print NR ":" $0}"#],
+    &["awk", r#"$1 == "a" {print $2}"#],
+    &["awk", "-F:", r#"$2=="a" {print NR}"#],
     &["grep", "-c", "a$"],
     &["grep", "^a$"],
     &["sed", "-n", "/^a/p"],
@@ -800,6 +808,63 @@ fn default_field_totals_match_awk() {
 }
 
 #[test]
+fn matched_fields_and_locations() {
+    let c = Case::new();
+    c.put(b"tag:tag\n tag   tag x\ntagx:tag\nx:tag:extra\ntagt ag\ntag\n\ntag\r\ntag:tag");
+    for cmd in [
+        &["grep", "-xn", "^tag$"][..],
+        &["grep", "-Fx", "tag:tag"],
+        &["grep", "-Fcx", "tag"],
+        &["sed", "-n", "/tag$/="],
+        &["awk", "/^tag/ {print NR}"],
+        &["awk", r#"/tag$/ {print NR ":" $0}"#],
+        &["awk", r#"$1=="tag" {print NR}"#],
+        &["awk", r#"$2 == "tag" {print $3}"#],
+        &["awk", "-F:", r#"$1=="tag""#],
+        &["awk", "-F", ":", r#"$2 == "tag" {print $1}"#],
+        &["awk", "-F:", r#"$2=="tag" {n++} END {print n+0}"#],
+        &["awk", "-F:", r#"$1=="missing" {n++} END {print n+0}"#],
+    ] {
+        c.fast_on_file(cmd);
+    }
+    for program in [
+        r#"$01=="tag""#,
+        r#"$2=="0""#,
+        r#"$1 == "ta\147""#,
+        r#"$1 == "tag" || 1"#,
+        r#"$1=="tag" {print $99, NR}"#,
+        r#"$2=="tag" {print NR; exit}"#,
+    ] {
+        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        c.on_file(&["awk", program]);
+    }
+    let mut data = b"skip\n".repeat(26_214);
+    data.extend_from_slice(b"tag:yes\n");
+    data.extend_from_slice(&b"no match at all\n".repeat(2_100_000));
+    data.extend_from_slice(b"done:tag");
+    c.put(&data);
+    let checks = [
+        (
+            &["grep", "-n", "tag"][..],
+            &b"26215:tag:yes\n2126216:done:tag\n"[..],
+        ),
+        (&["grep", "-Fxn", "done:tag"], b"2126216:done:tag\n"),
+        (&["awk", "-F:", r#"$2 == "tag" {print NR}"#], b"2126216\n"),
+        (&["awk", "/tag/ {print NR}"], b"26215\n2126216\n"),
+        (&["sed", "-n", "/^tag/="], b"26215\n"),
+    ];
+    for (cmd, expected) in checks {
+        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 0, expected);
+    }
+    expect(c.j(&["batch", "grep", "-F", "absent", "in"]), 1, b"");
+    data.push(0);
+    c.put(&data);
+    for (cmd, _) in checks {
+        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+    }
+}
+
+#[test]
 fn anchors_and_excerpts() {
     let c = Case::new();
     c.put(b"xfoo\nno\nfoofoo\nfoo x\nfoo xfoo\nfoo\r\nfoo\n\nfoo");
@@ -901,8 +966,15 @@ fn sparse_awk_filters() {
         expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
         c.on_file(&["awk", program]);
     }
-    c.put(b"needle\n".repeat(4_800_000));
+    // The complete matching rows exceed 32 MiB. The projected fields fit.
+    c.put(b"needle x\n".repeat(3_800_000));
     expect(c.j(&["batch", "awk", "/needle/", "in"]), 2, b"");
+    expect(
+        c.j(&["batch", "awk", "/needle/ {print $2}", "in"]),
+        0,
+        &b"x\n".repeat(3_800_000),
+    );
+    expect(c.j(&["batch", "grep", "-Fn", "needle", "in"]), 2, b"");
 }
 
 #[test]

@@ -26,7 +26,7 @@ const STARTUP_HEADER: &str =
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const JOBS: [usize; 4] = [1, 8, 16, 30];
 const HELP: &str =
-    "benchmark [--counters|--selectors|--excerpts|--extra|--records|--slices|--filters|--scans|--words|--large]
+    "benchmark [--counters|--selectors|--excerpts|--lookups|--extra|--records|--slices|--filters|--scans|--words|--large]
           [--baseline PATH] [--only CASE ...] [--out PATH]
           [--jobs N ...] [--batches N] [--rounds N]
 benchmark --startup [--jobs N ...] [--out PATH]
@@ -37,7 +37,7 @@ struct Settings {
     suite: String,
     jobs: Vec<usize>,
     batches: usize,
-    rounds: usize,
+    rounds: Option<usize>,
     only: Vec<String>,
     out: Option<PathBuf>,
     baseline: Option<String>,
@@ -55,7 +55,7 @@ impl Settings {
             suite: String::new(),
             jobs: JOBS.to_vec(),
             batches: 3,
-            rounds: 2,
+            rounds: None,
             only: vec![],
             out: None,
             baseline: None,
@@ -86,11 +86,12 @@ impl Settings {
                     }
                 }
                 "--batches" => cfg.batches = number(&args.next().ok_or_else(missing)?)?,
-                "--rounds" => cfg.rounds = number(&args.next().ok_or_else(missing)?)?,
+                "--rounds" => cfg.rounds = Some(number(&args.next().ok_or_else(missing)?)?),
                 "--out" => cfg.out = Some(args.next().ok_or_else(missing)?.into()),
                 "--baseline" => cfg.baseline = Some(executable(args.next().ok_or_else(missing)?)?),
                 "--startup" | "--report" | "--extra" | "--records" | "--filters" | "--counters"
                 | "--large" | "--scans" | "--slices" | "--words" | "--selectors" | "--excerpts"
+                | "--lookups"
                     if cfg.suite.is_empty() =>
                 {
                     cfg.suite = arg
@@ -104,6 +105,11 @@ impl Settings {
         }
         Ok(cfg)
     }
+    fn rounds(&self, jobs: usize) -> usize {
+        self.rounds
+            .unwrap_or_else(|| 2.max(10_usize.div_ceil(jobs)))
+    }
+
     fn selected(&self, name: &str) -> bool {
         self.only.is_empty() || self.only.iter().any(|s| s == name)
     }
@@ -227,7 +233,7 @@ fn main() -> io::Result<()> {
     let matrix = plans::matrix(&cfg, dir, &j)?;
     let drain = matches!(
         cfg.suite.as_str(),
-        "--counters" | "--selectors" | "--excerpts"
+        "--counters" | "--selectors" | "--excerpts" | "--lookups"
     );
     let mut rng = Seed::new(431);
     writeln!(results, "{HEADER}")?;
@@ -244,7 +250,7 @@ fn main() -> io::Result<()> {
         for (i, (label, plan)) in plans.iter().enumerate() {
             first.push(run(1, 1, i)?.1[0].0);
             let mut bytes = plans::verify(plan, dir, source)?;
-            if name == "find" {
+            if matches!(name.as_str(), "find" | "find-wide") {
                 let mut lines: Vec<_> = bytes.split(|&b| b == b'\n').collect();
                 lines.sort_unstable();
                 bytes = lines.join(&b'\n');
@@ -269,7 +275,7 @@ fn main() -> io::Result<()> {
             for _ in 0..cfg.batches {
                 rng.shuffle(&mut order);
                 for &i in &order {
-                    stats[i].add(run(jobs, cfg.rounds.max(10_usize.div_ceil(jobs)), i)?);
+                    stats[i].add(run(jobs, cfg.rounds(jobs), i)?);
                 }
             }
             print!("{name} {jobs}");
@@ -295,11 +301,18 @@ fn main() -> io::Result<()> {
 
 #[test]
 fn percentiles_and_options() {
+    let default = Settings::parse(std::iter::empty()).unwrap();
+    assert_eq!(default.rounds(1), 10);
+    assert_eq!(default.rounds(30), 2);
+    let single =
+        Settings::parse(["--lookups", "--rounds", "1"].into_iter().map(String::from)).unwrap();
+    assert_eq!(single.rounds(1), 1);
     let mut stats = Stats::default();
     stats.add((0.5, vec![(3., 5., 7), (1., 1., 2)]));
     assert_eq!(stats.summary(), "4.000,2.0000,3.0000,3.0000,7");
     for args in [
         ["--jobs", "0"],
+        ["--rounds", "0"],
         ["--counters", "--words"],
         ["--only", "--large"],
     ] {

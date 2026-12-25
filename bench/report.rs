@@ -92,6 +92,8 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
         "m4-stream.csv",
         "m4-selectors.csv",
         "m4-excerpts.csv",
+        "m4-lookups.csv",
+        "m4-directories.csv",
         "m4-counts-startup.csv",
     ]
     .map(|name| fs::read_to_string(bench.join(name)));
@@ -194,6 +196,11 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             &["BSD", "GNU", "rg"][..],
         ),
         (
+            "Field lookups and line numbers",
+            LOOKUPS,
+            &["BSD", "GNU", "uutils", "Search"][..],
+        ),
+        (
             "Git throughput",
             READS,
             &["Apple", "Xcode", "JUtils", "PATH", "pass"][..],
@@ -224,7 +231,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
             }
             for &rival in rivals {
                 let key = match rival {
-                    "Search" if id == "find" => "fd",
+                    "Search" if matches!(id, "find" | "find-wide") => "fd",
                     "Search" => "rg",
                     _ => rival,
                 };
@@ -255,7 +262,7 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     }
     let mut panels = Vec::new();
     for (id, tool, label) in [
-        ("awk-window", "awk", "21 rows from 112 MiB"),
+        ("awk-key", "awk", "Field lookup in 112 MiB"),
         ("sed-final", "sed", "Last of 10 million blank lines"),
     ] {
         let rate = get(id, "JUtils", 1)?.rate;
@@ -286,10 +293,10 @@ fn chart(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="864" viewBox="0 0 1000 864" role="img" aria-labelledby="title desc">
 <title id="title">JUtils throughput compared with GNU and macOS awk and sed</title>
 <desc id="desc">{description}</desc>
-<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-excerpts.csv (awk-window, sed-final) -->
+<!-- Sources: bench/m4-counts.csv (awk-code), bench/m4-lookups.csv (awk-key), bench/m4-excerpts.csv (sed-final) -->
 <rect width="1000" height="864" rx="20" fill="#090e1b"/>
 <g font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" fill="#f5f8ff" style="font-variant-numeric:tabular-nums">
-<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and excerpts</text>
+<text x="36" y="55" font-size="33" font-weight="700"><tspan fill="#b9a4ff">JUtils</tspan><tspan fill="#667998">  /  </tspan>Record counts and lookups</text>
 <text x="36" y="89" font-size="20" fill="#becadc">Count records in 1.75 MiB of source  ·  Higher throughput is better</text>
 <g transform="translate(819 27)">
 <rect width="145" height="34" rx="7" fill="#b9a4ff" fill-opacity=".10"/>

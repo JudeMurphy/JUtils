@@ -218,7 +218,7 @@ fn utilities(suite: &str, cases: Cases, j: &str) -> Matrix {
                         "--type",
                         "f",
                         ".",
-                        "tree",
+                        cmd[1],
                     ]),
                 ));
             }
@@ -335,6 +335,7 @@ pub fn matrix(cfg: &Settings, dir: &Path, j: &str) -> io::Result<Matrix> {
             "--counters" => COUNTERS,
             "--selectors" => SELECTORS,
             "--excerpts" => EXCERPTS,
+            "--lookups" => LOOKUPS,
             "--filters" => FILTERS,
             "--large" => LARGE,
             "--scans" => SCANS,

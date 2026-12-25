@@ -73,9 +73,12 @@ offset=4
 [[ ${#report} -eq 14 && ${report:offset:7} == example ]] || exit 1
 status="BEGIN:$report:ENDok"
 [[ ${status#BEGIN*END} == ok ]] || exit 1
+rows=(foo bar foo)
+[[ ${#rows[@]} == 3 ]] || exit 1
 LC_ALL=C "$JUTILS" batch grep -vn foo data ::: cut -c 3- data ::: \
     head -c 2 data ::: tail -c 4 data ::: sed -n 2p data ::: grep -cv '^$' data ::: \
-    awk '!seen[$0]++' data ::: awk -F: 'NR==2 {print $2}' data > result
+    awk '!seen[$0]++' data ::: awk -F: 'NR==2 {print $2}' data ::: \
+    awk -F: '$2 == "foo" {print NR}' data > result
 cat result
 "#,
     )
@@ -101,6 +104,6 @@ cat result
     assert_eq!(fs::read(work.join("matched")).unwrap(), b"src/example.rs\n");
     assert_eq!(
         fs::read(work.join("result")).unwrap(),
-        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n3\np:foo\np:bar\nbar\n"
+        b"2:p:bar\nfoo\nbar\nfoo\np:foo\np:bar\n3\np:foo\np:bar\nbar\n1\n3\n"
     );
 }

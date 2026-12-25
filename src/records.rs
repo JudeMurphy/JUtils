@@ -49,7 +49,8 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 [
                     flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF"
                     | "-v" | "-vc" | "-cv" | "-vn" | "-nv" | "-Fv" | "-vF" | "-c" | "-n"
-                    | "-i" | "-in" | "-ni" | "-ic" | "-ci"),
+                    | "-i" | "-in" | "-ni" | "-ic" | "-ci" | "-x" | "-nx" | "-xn" | "-xc"
+                    | "-cx" | "-Fx" | "-xF" | "-Fxn" | "-Fnx" | "-Fxc" | "-Fcx"),
                 ] => *flag,
                 _ => return None,
             };
@@ -64,6 +65,10 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             } else {
                 search.literal(needle)?
             };
+            if flag.contains('x') {
+                search.prefix = true;
+                search.suffix = true;
+            }
             // Bound the work per candidate on repetitive inputs.
             if ignore_case && needle.len() > 64 {
                 return None;
@@ -80,19 +85,14 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             if flag.contains('a') {
                 return Some(grep(f, finder, mode, out));
             }
-            if matches!(mode, Mode::Count) {
-                match scan_chunks(f, true, |buf| {
-                    search.scan(buf, &finder, mode, out).map(|_| true)
-                }) {
-                    Ok(true) if search.matches <= i32::MAX as u64 => (),
-                    Ok(_) => return None,
-                    Err(e) => return Some(Err(e)),
-                }
-            } else {
-                let data = text(f)?;
-                if let Err(error) = search.scan(&data, &finder, mode, out) {
-                    return Some(Err(error));
-                }
+            if matches!(mode, Mode::Count)
+                || (!search.invert && f.metadata().ok()?.len() > MAX_TEXT)
+            {
+                return search.collect(f, finder, mode, true, out);
+            }
+            let data = text(f)?;
+            if let Err(error) = search.scan(&data, &finder, mode, out) {
+                return Some(Err(error));
             }
             Some(search.finish(mode, out))
         }
@@ -119,8 +119,18 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             Some(cut(regular(path)?, sep, field, out))
         }
         ("sed", ["-n", script, path]) => {
-            let needle = script.strip_prefix('/')?.strip_suffix("/p")?;
-            select_records(regular(path)?, needle, None, None, out)
+            let (needle, cmd) = script.strip_prefix('/')?.split_once('/')?;
+            let mode = match cmd {
+                "p" => Mode::Verbatim,
+                "=" => Mode::Index,
+                _ => return None,
+            };
+            let mut search = Search::default();
+            let needle = search.literal(needle)?;
+            if needle.len() > 128 {
+                return None;
+            }
+            search.collect(regular(path)?, Finder::new(needle), mode, false, out)
         }
         ("sed", [script, path]) => {
             let (from, to) = script
@@ -164,15 +174,34 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 };
                 return awk_excerpt(regular(path)?, start, end, sep, field, out);
             }
-            if let Some(pattern) = program.strip_prefix('/') {
-                let (needle, action) = pattern.split_once('/')?;
-                return select_records(
-                    regular(path)?,
-                    needle,
-                    Some(action.trim_start_matches([' ', '\t'])),
-                    sep,
-                    out,
-                );
+            if program.starts_with(['/', '$']) {
+                let mut search = Search::default();
+                let (needle, action) = if let Some(re) = program.strip_prefix('/') {
+                    let (re, action) = re.split_once('/')?;
+                    (search.literal(re)?, action)
+                } else {
+                    let (field, rest) = program.split_once("==")?;
+                    let field = field.strip_prefix('$')?.trim_end_matches([' ', '\t']);
+                    search.equals = Some((sep, field_number(field)?));
+                    let quoted = rest.trim_start_matches([' ', '\t']).strip_prefix('"')?;
+                    let (value, action) = quoted.split_once('"')?;
+                    // Dynamic expressions, escapes and numeric coercions stay with awk.
+                    if !value.as_bytes().first()?.is_ascii_alphabetic() || !literal(value) {
+                        return None;
+                    }
+                    (value, action)
+                };
+                if needle.len() > 128 {
+                    return None;
+                }
+                let mode = match action.trim_start_matches([' ', '\t']) {
+                    "" | "{print}" | "{print $0}" => Mode::Print,
+                    "{print NR}" => Mode::Index,
+                    "{print NR \":\" $0}" => Mode::Number,
+                    "{n++} END {print n+0}" => Mode::Count,
+                    action => Mode::Project(sep, awk_field(action)?),
+                };
+                return search.collect(regular(path)?, Finder::new(needle), mode, false, out);
             }
             let field = awk_field(program)?;
             let data = text(regular(path)?)?;
@@ -565,6 +594,8 @@ fn native_pipeline(cat: bool, path: &str, needle: &str, count: bool) -> io::Resu
 enum Mode {
     Print,
     Verbatim,
+    Project(Option<u8>, usize),
+    Index,
     Number,
     Count,
     Wc,
@@ -614,6 +645,7 @@ fn pair_mask(buf: &[u8], end: usize, first: u8, last: u8) -> u16 {
 
 #[derive(Default)]
 struct Search {
+    equals: Option<(Option<u8>, usize)>,
     prefix: bool,
     suffix: bool,
     ignore_case: bool,
@@ -668,6 +700,32 @@ impl Search {
         .find(|&i| buf[i..i + needle.len()].eq_ignore_ascii_case(needle))
     }
 
+    // Hold only the requested output until the final block passes validation.
+    fn collect(
+        mut self,
+        f: File,
+        finder: Finder<'_>,
+        mode: Mode,
+        grep: bool,
+        out: &mut impl Write,
+    ) -> Outcome {
+        let mut selected = Vec::new();
+        match scan_chunks(f, true, |buf| {
+            self.scan(buf, &finder, mode, &mut selected)?;
+            Ok(selected.len() <= MAX_TEXT as usize
+                && self.matches <= i32::MAX as u64
+                && self.index <= i32::MAX as u64)
+        }) {
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+            Ok(true) => Some(
+                out.write_all(&selected)
+                    .and_then(|()| self.finish(mode, out))
+                    .map(|status| if grep { status } else { 0 }),
+            ),
+        }
+    }
+
     fn scan(
         &mut self,
         mut buf: &[u8],
@@ -710,7 +768,7 @@ impl Search {
         }
         while let Some(hit) = self.find(finder, buf) {
             let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);
-            if matches!(mode, Mode::Number) {
+            if matches!(mode, Mode::Number | Mode::Index) {
                 self.index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;
             }
             // The first hit can fail a suffix test even if a later hit ends the row.
@@ -723,20 +781,35 @@ impl Search {
                 buf = &buf[end..];
                 continue;
             }
-            self.matches += 1;
-            if matches!(mode, Mode::Number) {
-                write_number(out, self.index, 0, b':')?;
+            let row = || &buf[memrchr(b'\n', &buf[..hit]).map_or(0, |i| i + 1)..end];
+            let field = |sep, n| awk_value(body(row()), sep, n);
+            if let Some((sep, n)) = self.equals
+                && field(sep, n) != finder.needle()
+            {
+                buf = &buf[end..];
+                continue;
             }
-            if matches!(mode, Mode::Print | Mode::Number | Mode::Verbatim) {
-                let start = memrchr(b'\n', &buf[..hit]).map_or(0, |i| i + 1);
-                out.write_all(&buf[start..end])?;
-                if !matches!(mode, Mode::Verbatim) && buf[end - 1] != b'\n' {
+            self.matches += 1;
+            match mode {
+                Mode::Index => write_number(out, self.index, 0, b'\n')?,
+                Mode::Project(sep, n) => {
+                    out.write_all(field(sep, n))?;
                     out.write_all(b"\n")?;
                 }
+                Mode::Print | Mode::Number | Mode::Verbatim => {
+                    if matches!(mode, Mode::Number) {
+                        write_number(out, self.index, 0, b':')?;
+                    }
+                    out.write_all(row())?;
+                    if !matches!(mode, Mode::Verbatim) && buf[end - 1] != b'\n' {
+                        out.write_all(b"\n")?;
+                    }
+                }
+                Mode::Count | Mode::Wc => {}
             }
             buf = &buf[end..];
         }
-        if matches!(mode, Mode::Number) {
+        if matches!(mode, Mode::Number | Mode::Index) {
             self.index += memchr_iter(b'\n', buf).count() as u64;
         }
         Ok(())
@@ -779,8 +852,12 @@ fn awk_fields(input: impl Read, out: &mut impl Write) -> Outcome {
 }
 
 fn awk_field(program: &str) -> Option<usize> {
-    let field = number(program.strip_prefix("{print $")?.strip_suffix('}')?)?;
-    (field <= 99 && !program.starts_with("{print $0")).then_some(field)
+    field_number(program.strip_prefix("{print $")?.strip_suffix('}')?)
+}
+
+fn field_number(digits: &str) -> Option<usize> {
+    let field = number(digits)?;
+    (field <= 99 && !digits.starts_with('0')).then_some(field)
 }
 
 fn awk_bounds(condition: &str) -> Option<(usize, usize)> {
@@ -862,66 +939,30 @@ fn last_record(f: File, awk: bool, out: &mut impl Write) -> Outcome {
     }
 }
 
-fn select_records(
-    f: File,
-    needle: &str,
-    action: Option<&str>,
-    sep: Option<u8>,
-    out: &mut impl Write,
-) -> Outcome {
-    let (mode, field) = match action {
-        None => (Mode::Verbatim, None),
-        Some("" | "{print}" | "{print $0}") => (Mode::Print, None),
-        Some("{n++} END {print n+0}") => (Mode::Count, None),
-        Some(field) => (Mode::Print, Some(awk_field(field)?)),
-    };
-    let mut search = Search::default();
-    let needle = search.literal(needle)?;
-    if needle.len() > 128 {
-        return None;
+fn awk_value(mut line: &[u8], sep: Option<u8>, field: usize) -> &[u8] {
+    if let Some(sep) = sep {
+        let missing = if field == 1 { line } else { &[] };
+        return column(line, sep, field).unwrap_or(missing);
     }
-    let finder = Finder::new(needle);
-    // Hold only matching records. A late NUL or dense result can still delegate.
-    let mut selected = Vec::new();
-    match scan_chunks(f, true, |buf| {
-        if !matches!(mode, Mode::Count) && buf.len() + selected.len() > MAX_TEXT as usize {
-            return Ok(false);
+    for i in 1..=field {
+        while matches!(line.first(), Some(b' ' | b'\t')) {
+            line = &line[1..];
         }
-        search.scan(buf, &finder, mode, &mut selected)?;
-        Ok(search.matches <= i32::MAX as u64)
-    }) {
-        Ok(false) => None,
-        Err(e) => Some(Err(e)),
-        Ok(true) => Some(match (mode, field) {
-            (Mode::Count, _) => writeln!(out, "{}", search.matches).map(|_| 0),
-            (_, Some(field)) => awk(&selected, sep, field, out),
-            _ => out.write_all(&selected).map(|_| 0),
-        }),
+        if line.is_empty() {
+            break;
+        }
+        let end = memchr2(b' ', b'\t', line).unwrap_or(line.len());
+        if i == field {
+            return &line[..end];
+        }
+        line = &line[end..];
     }
+    &[]
 }
 
 fn awk(data: &[u8], sep: Option<u8>, field: usize, out: &mut impl Write) -> io::Result<u8> {
     for row in split(data) {
-        let mut line = body(row);
-        if let Some(sep) = sep {
-            let missing = if field == 1 { line } else { &[] };
-            out.write_all(column(line, sep, field).unwrap_or(missing))?;
-            out.write_all(b"\n")?;
-            continue;
-        }
-        for i in 1..=field {
-            while matches!(line.first(), Some(b' ' | b'\t')) {
-                line = &line[1..];
-            }
-            if line.is_empty() {
-                break;
-            }
-            let end = memchr2(b' ', b'\t', line).unwrap_or(line.len());
-            if i == field {
-                out.write_all(&line[..end])?;
-            }
-            line = &line[end..];
-        }
+        out.write_all(awk_value(body(row), sep, field))?;
         out.write_all(b"\n")?;
     }
     Ok(0)

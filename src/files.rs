@@ -436,31 +436,93 @@ fn directory(path: &str, ls: bool, hidden: bool, out: &mut impl Write) -> Outcom
     {
         return None;
     }
-    let mut names = Vec::new();
+    // Darwin's readdir already buffers multiple entries. Copy just the selected
+    // names into one buffer, keeping offsets valid across reallocations.
+    let mut names = Vec::with_capacity(512);
+    let mut bytes = Vec::with_capacity(8192);
+    #[cfg(not(target_os = "macos"))]
     for entry in fs::read_dir(path).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name();
-        if if ls {
-            hidden || !name.as_bytes().starts_with(b".")
-        } else {
-            entry.file_type().ok()?.is_file()
-        } {
-            if names.len() >= 65536 {
-                return None;
+        if (!hidden && name.as_bytes().starts_with(b"."))
+            || (!ls && !entry.file_type().ok()?.is_file())
+        {
+            continue;
+        }
+        if names.len() == 65536 {
+            return None;
+        }
+        let start = bytes.len();
+        bytes.extend_from_slice(name.as_bytes());
+        names.push(start..bytes.len());
+        bytes.push(b'\n');
+    }
+    // SAFETY: opendir receives a terminated path. This function exclusively
+    // owns the stream until closedir below. Each entry is used only until
+    // the next readdir, and d_namlen excludes the terminating NUL.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let dir = std::ffi::CString::new(path).ok()?;
+        let stream = libc::opendir(dir.as_ptr());
+        if stream.is_null() {
+            return None;
+        }
+        let errno = libc::__error();
+        let valid = loop {
+            *errno = 0;
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                break *errno == 0;
             }
-            names.push(name);
+            let raw_name = (&raw const (*entry).d_name).cast::<u8>();
+            let name = std::slice::from_raw_parts(raw_name, (*entry).d_namlen as usize);
+            if name == b"." || name == b".." || (!hidden && name.starts_with(b".")) {
+                continue;
+            }
+            if !ls {
+                match (*entry).d_type {
+                    libc::DT_REG => (),
+                    libc::DT_UNKNOWN => {
+                        // Use the directory descriptor, even if the parent moved.
+                        let mut stat: libc::stat = std::mem::zeroed();
+                        if libc::fstatat(
+                            libc::dirfd(stream),
+                            raw_name.cast(),
+                            &mut stat,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        ) != 0
+                        {
+                            break false;
+                        }
+                        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+            if names.len() == 65536 {
+                break false;
+            }
+            let start = bytes.len();
+            bytes.extend_from_slice(name);
+            names.push(start..bytes.len());
+            bytes.push(b'\n');
+        };
+        if libc::closedir(stream) != 0 || !valid {
+            return None;
         }
     }
     if ls {
-        names.sort_unstable();
+        names.sort_unstable_by_key(|a| std::ffi::OsStr::from_bytes(&bytes[a.clone()]));
     }
     Some((|| {
+        let prefix = format!("{path}/");
         for name in names {
             if !ls {
-                write!(out, "{path}/")?;
+                out.write_all(prefix.as_bytes())?;
             }
-            out.write_all(name.as_bytes())?;
-            out.write_all(b"\n")?;
+            out.write_all(&bytes[name.start..=name.end])?;
         }
         Ok(0)
     })())

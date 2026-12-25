@@ -33,15 +33,20 @@ LC_ALL=C jutils sed -n 10,30p report.txt
 LC_ALL=C jutils awk 'NR>=9000 && NR<=9020 {print $2}' report.txt
 LC_ALL=C jutils awk '{n+=NF} END {print n+0}' report.txt
 LC_ALL=C jutils sed -n '/^error/p' report.txt
+LC_ALL=C jutils sed -n '/^error/=' report.txt
+LC_ALL=C jutils awk '$1 == "error" {print $2}' report.txt
+LC_ALL=C jutils grep -Fxc 'src/main.rs' paths.txt
 ```
 
-Use `grep -Fn` for numbered fixed strings on bounded text. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
+Use `grep -Fn` for numbered fixed strings or `grep -Fx` to match a complete line. Non-inverted searches can handle larger files with up to 32 MiB of output. The fast `-i` forms accept up to 64 bytes of ASCII letters, digits, spaces, underscores or hyphens. For `pipe`, use a nonempty single-line literal and `-aF` only when binary input should be treated as text. Keep leading-dash operands and complex regexes with the appropriate native tool.
 
 For large text files, use `grep -Fc needle`, `grep -c '^$'` for empty lines, `grep -c '.'` for nonempty lines, or the record counters below. They stream beyond 32 MiB. Prefer a standalone command when a NUL byte, a record over 32 MiB or more than 2,147,483,647 records could require native fallback.
 
 For empty input, `awk 'END {print NR}'` prints zero, `sed -n '$='` prints nothing and `grep -c '^'` prints zero with status 1.
 
-Use `awk '/error/ {print $2}'` to extract a field from matching rows. For literal filters, stick to 1–128 ASCII letters, digits, spaces, underscores or hyphens. Add `^` or `$` for an anchored match. Use `tail -n 1` for a quick look at the end of a regular file. Use `sed -n '$p'` when the entire file must be read and `awk 'END {print $0}'` when you need a terminating newline even for empty input. Keep dynamic data out of awk programs. To deduplicate a path list, choose `awk '!seen[$0]++'` for first-seen order, `sort -u` for sorted output or `uniq -c` for adjacent run counts. Prefer standalone reads for large sets that may need native fallback.
+Use `awk '/error/ {print $2}'` to extract a field from matching rows. For an exact field match, use `awk '$1 == "error" {print $2}'` with a fixed word that begins with a letter. To locate matches, use `{print NR}` for line numbers or `{print NR ":" $0}` for numbered text.
+
+For literal filters, stick to 1–128 ASCII letters, digits, spaces, underscores or hyphens. Add `^` or `$` for an anchored match. Use `tail -n 1` for a quick look at the end of a regular file. Use `sed -n '$p'` when the entire file must be read and `awk 'END {print $0}'` when you need a terminating newline even for empty input. Keep dynamic data out of awk programs. To deduplicate a path list, choose `awk '!seen[$0]++'` for first-seen order, `sort -u` for sorted output or `uniq -c` for adjacent run counts. Prefer standalone reads for large sets that may need native fallback.
 
 Use `cut -b 8-19` for byte columns and `awk -F: '{print $2}'` for a field. For one directory, `ls -1A` includes hidden entries and `find DIR -maxdepth 1 -type f -print` selects direct regular files. See the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility) for exact flags, limits, `cat`, `tr` and other forms.
 

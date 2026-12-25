@@ -44,6 +44,23 @@ pub const COUNTERS: Cases = &[
     ("sed-dense-log", &["sed", "-n", "$=", "dense-log"]),
 ];
 
+pub const LOOKUPS: Cases = &[
+    ("awk-key", &["awk", r#"$1 == "needle" {print $2}"#, "logs"]),
+    (
+        "awk-key-count",
+        &["awk", r#"$1 == "needle" {n++} END {print n+0}"#, "large"],
+    ),
+    ("awk-locations", &["awk", "/needle/ {print NR}", "large"]),
+    ("sed-locations", &["sed", "-n", "/^needle/=", "large"]),
+    ("grep-locations", &["grep", "-n", "needle", "logs"]),
+    ("grep-whole", &["grep", "-Fxc", "src/module_7.rs", "paths"]),
+    ("ls-wide", &["ls", "-1A", "wide"]),
+    (
+        "find-wide",
+        &["find", "wide", "-maxdepth", "1", "-type", "f", "-print"],
+    ),
+];
+
 pub const EXCERPTS: Cases = &[
     ("awk-window", &["awk", "NR>=1900000 && NR<=1900020", "logs"]),
     ("awk-row", &["awk", "NR==30000 {print $2}", "code"]),
