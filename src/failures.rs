@@ -107,8 +107,7 @@ impl Report {
             self.output = None;
         }
         // Pytest writes these itself while its tests can still be writing.
-        let certain =
-            s.starts_with("INTERNALERROR>") || s.starts_with("ERROR: Coverage failure");
+        let certain = s.starts_with("INTERNALERROR>") || s.starts_with("ERROR: Coverage failure");
         // npm repeats a failure that the runner already reported.
         let npm = (s.starts_with("npm ERR!") || s.starts_with("npm error "))
             && (self.details.is_empty() || self.block == Some("runner"));

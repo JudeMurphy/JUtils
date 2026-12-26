@@ -477,10 +477,7 @@ fn n1_unread_files_share_one_closing_line() {
     std::os::unix::fs::symlink("a.rs", p.join("link.rs")).unwrap();
     let named = "b.rs:0:skipped (generated)\nhuge.ts:0:skipped (>2 MiB)\n";
     let total = ".:0:skipped (70 binary, 1 generated, 1 link, 1 size)\n";
-    for (word, hit, code) in [
-        ("needle", "a.rs:1:fn needle() {}\n", 0),
-        ("absent", "", 1),
-    ] {
+    for (word, hit, code) in [("needle", "a.rs:1:fn needle() {}\n", 0), ("absent", "", 1)] {
         let r = cli(p).args(["search-many", word]).output().unwrap();
         assert_eq!(
             String::from_utf8(r.stdout).unwrap(),
@@ -544,12 +541,16 @@ fn n2_real_errors_near_test_output_stay() {
         (
             "error after the console block",
             "  ● Console\n\n    console.error\n      Error: noise\n\nTests: 1 passed, 1 total\nError: Jest: Got error running globalTeardown\n",
-            &format!("Error: Jest: Got error running globalTeardown\n{end}Tests: 1 passed, 1 total\n"),
+            &format!(
+                "Error: Jest: Got error running globalTeardown\n{end}Tests: 1 passed, 1 total\n"
+            ),
         ),
         (
             "coverage gate",
             "collected 2 items\ntests/a.py ..\nERROR: Coverage failure: total of 5 is less than fail-under=9\n==== 2 passed in 0.10s ====\n",
-            &format!("ERROR: Coverage failure: total of 5 is less than fail-under=9\n{end}==== 2 passed in 0.10s ====\n"),
+            &format!(
+                "ERROR: Coverage failure: total of 5 is less than fail-under=9\n{end}==== 2 passed in 0.10s ====\n"
+            ),
         ),
         (
             "log cut off during the tests",
@@ -653,7 +654,10 @@ fn n4_worker_refused_counts_print_no_header() {
             .unwrap();
         let got = &v["results"][i];
         assert_eq!(
-            (got["status"].as_i64(), got["out"].as_str().unwrap().as_bytes()),
+            (
+                got["status"].as_i64(),
+                got["out"].as_str().unwrap().as_bytes()
+            ),
             (
                 native.status.code().map(i64::from),
                 native.stdout.as_slice()
