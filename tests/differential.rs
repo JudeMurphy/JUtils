@@ -352,7 +352,21 @@ fn ripgrep_reads_only_explicit_files() {
         b"2:fn test\n4:fn other\n",
     );
     expect(c.j(&["batch", "rg", "absent", "in"]), 1, b"");
-    // No rg on this PATH. A regular output file must still use the Rust path.
+    // No rg on this PATH. All three ordinary output destinations must work in Rust.
+    for (destination, expected) in [
+        (Stdio::piped(), &b"2:fn test\n4:fn other\n"[..]),
+        (Stdio::null(), &b""[..]),
+    ] {
+        expect(
+            run(c
+                .command(&c.bin)
+                .args(["rg", "-nF", "fn ", "in"])
+                .env("PATH", c.dir.path())
+                .stdout(destination)),
+            0,
+            expected,
+        );
+    }
     let captured = c.dir.path().join("matches");
     expect(
         run(c

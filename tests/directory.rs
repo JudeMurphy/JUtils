@@ -63,6 +63,8 @@ fn physical_find_matches_including_sibling_order_and_changes() {
             &["tree.rs", "-name", "*.rs", "-print"],
             &[".", "-name", "*"],
             &["tree.rs", "-name", "tree.rs"],
+            &["tree.rs", "-name", "a*", "-type", "f"],
+            &["tree.rs", "-name", "tree*", "-print0"],
             &["tree.rs", "-name", "missing.rs", "-type", "f"],
             &["tree.rs", "-name", "*.rs", "-type", "l"],
             &["tree.rs", "-type", "f", "-print0"],
@@ -81,6 +83,7 @@ fn physical_find_matches_including_sibling_order_and_changes() {
     for args in [
         &["tree.rs", "-name", "a?.rs"][..],
         &["tree.rs", "-name", "[a-z]*.rs"],
+        &["tree.rs", "-name", "*a*"],
         &["tree.rs/linked.rs", "-name", "*.rs"],
         &["missing", "-name", "*.rs"],
         &["tree.rs", "-name", "*.rs", "-type", "p"],

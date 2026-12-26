@@ -711,14 +711,23 @@ fn main() -> ExitCode {
     }
 
     let native = || exec(format!("{prefix}{tool}").as_ref(), &args);
-    // ripgrep treats a closed reader specially. Keep its pipe and terminal
-    // behavior intact. Explicit batches use the same SIGPIPE for every stage.
-    if tool == "rg" && !std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file()) {
-        return native();
-    }
-    // Rust ignores SIGPIPE by default. Match the Unix command line convention.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    if tool == "rg" {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
+            return native();
+        };
+        if !dst.is_file()
+            && !dst.file_type().is_fifo()
+            && !(dst.file_type().is_char_device()
+                && std::fs::metadata("/dev/null").is_ok_and(|null| null.rdev() == dst.rdev()))
+        {
+            return native();
+        }
+        // Keep Rust's ignored SIGPIPE. Like rg, a closed reader after a match is success.
+    } else {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     let c = match env::var_os("LC_ALL").filter(|v| !v.is_empty()) {
         Some(locale) => locale == "C" || locale == "POSIX",
@@ -797,6 +806,7 @@ const XCODE_GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
 fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode {
     match result.and_then(|status| out.flush().map(|_| status)) {
         Ok(n) => ExitCode::from(n),
+        Err(e) if tool == "rg" && e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{tool}: {e}");
             ExitCode::from(if matches!(tool, "grep" | "rg") { 2 } else { 1 })
