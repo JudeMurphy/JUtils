@@ -884,6 +884,58 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
 }
 
 #[test]
+fn large_files_match_native_across_parallel_regions() {
+    let mut c = Case::new();
+    let mut rng = seed::Seed::new(5150);
+    let mut data = Vec::new();
+    while data.len() < 3 << 20 {
+        let n = 1 + rng.below(90);
+        data.extend_from_slice(&rng.sample(b"hit: ab\tx::\n\r", n));
+        data.extend_from_slice(["\n", " π 🙂\nhit \n", "\n\n"][rng.below(3)].as_bytes());
+    }
+    // One line covers a whole region and a newline sits exactly on a boundary.
+    data.splice(700_000..700_000, vec![b'y'; 600_000]);
+    data[(512 << 10) - 1] = b'\n';
+    data.extend_from_slice(b"hit:last");
+    c.put(&data);
+    for locale in ["C", "en_US.UTF-8"] {
+        c.locale = locale;
+        thread::scope(|scope| {
+            for args in [
+                &["grep", "-nF", "hit"][..],
+                &["grep", "-vn", "hit"],
+                &["grep", "-c", "^hit"],
+                &["grep", "-nE", "^hit|x$"],
+                &["grep", "-cvE", "ab|x"],
+                &["grep", "-c", "."],
+                &["sed", "-n", "/^hit/="],
+                &["sed", "s/hit/found/g"],
+                &["sed", "-n", "$="],
+                &["awk", "/hit/ {print NR}"],
+                &["awk", "{print $2}"],
+                &["cut", "-d:", "-f2"],
+                &["cut", "-b", "2-5"],
+                &["cat", "-n"],
+                &["nl", "-ba"],
+                &["rev"],
+                &["wc"],
+                &["wc", "-w"],
+            ] {
+                let c = &c;
+                scope.spawn(move || c.on_file(args));
+            }
+            scope.spawn(|| c.check(&["tr", ":", ","], true));
+        });
+    }
+    // A bad byte in the last region must reach the native tool untouched.
+    data.extend_from_slice(b"\n\0\xff\n");
+    c.put(&data);
+    for args in [&["grep", "-nF", "hit"][..], &["sed", "s/hit/x/g"], &["rev"]] {
+        c.on_file(args);
+    }
+}
+
+#[test]
 fn utf8_searches_match_native_without_normalization() {
     let mut c = Case::new();
     // Split a scalar at the block boundary, then leave the last line unterminated.
@@ -1643,9 +1695,9 @@ fn sparse_awk_filters() {
         expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
         c.on_file(&["awk", program]);
     }
-    // The complete matching rows exceed 32 MiB. The projected fields fit.
+    // The complete matching rows exceed 32 MiB. They stream after the check.
     c.put(b"needle x\n".repeat(3_800_000));
-    expect(c.j(&["batch", "awk", "/needle/", "in"]), 2, b"");
+    c.fast_on_file(&["awk", "/needle/"]);
     expect(
         c.j(&["batch", "awk", "/needle/ {print $2}", "in"]),
         0,

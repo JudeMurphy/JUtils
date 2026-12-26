@@ -18,6 +18,8 @@ mod paths;
 mod ps;
 #[allow(dead_code)] // The worker never starts a fallback pipeline.
 mod records;
+#[allow(dead_code)] // The worker reads bounded files on one thread.
+mod regions;
 mod session_git;
 #[cfg(target_os = "macos")]
 mod sha256;

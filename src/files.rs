@@ -111,7 +111,16 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         ("date", args) => crate::streams::date(args, out),
         ("comm", args) if c => crate::streams::comm(std::path::Path::new(""), args, out),
         ("rev", [path]) => {
-            crate::streams::reverse(&records::read_text(&mut regular(path)?)?, c, out)
+            let mut file = regular(path)?;
+            if (c || records::utf8_locale())
+                && let Some(meta) = records::wide(&file)
+            {
+                let work = |rows: &[u8], out: &mut _| {
+                    crate::streams::reverse(rows, c, out).unwrap_or(Ok(0))
+                };
+                return records::filter(&file, &meta, Some(records::text_check(c)), work, out);
+            }
+            crate::streams::reverse(&records::read_text(&mut file)?, c, out)
         }
         ("diff", args) if c => crate::diff::run(args, out),
         #[cfg(target_os = "macos")]
@@ -175,13 +184,29 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             find_named(path, pattern, kind, max_depth, terminator, out)
         }
         ("tr", _) if c && fs::metadata("/dev/fd/0").ok()?.is_file() => {
+            use std::os::fd::AsFd;
+            // Refuse unsupported arguments before touching the shared input.
+            translate(args, io::empty(), &mut io::sink())?.ok()?;
+            let mut file = File::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
+            if let Some(meta) = records::wide(&file)
+                && file.stream_position().is_ok_and(|at| at == 0)
+            {
+                let work = |rows: &[u8], out: &mut _| translate(args, rows, out).unwrap_or(Ok(0));
+                let result = records::filter(&file, &meta, None, work, out)?;
+                // Leave the shared offset where a reader up to the end would.
+                return Some(result.and_then(|n| file.seek(SeekFrom::End(0)).map(|_| n)));
+            }
             translate(args, io::stdin().lock(), out)
         }
         ("cat", ["-n", path]) => {
+            let file = regular(path)?;
+            if let Some(meta) = records::wide(&file) {
+                return records::numbered(&file, &meta, None, out);
+            }
             let mut prefix = records::LineNumber::new(1);
             let mut start = true;
             Some(
-                blocks(regular(path)?, |buf| {
+                blocks(file, |buf| {
                     for row in records::split(buf) {
                         if start {
                             out.write_all(prefix.next())?;
@@ -199,9 +224,9 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             line_totals(std::path::Path::new(""), names, out)
         }
         ("wc", [path]) if c && !path.starts_with('-') => {
-            Some(count(regular(path)?, "-lwc", Some(path), out))
+            word_count(regular(path)?, "-lwc", path, out)
         }
-        ("wc", ["-w", path]) if c => Some(count(regular(path)?, "-w", Some(path), out)),
+        ("wc", ["-w", path]) if c => word_count(regular(path)?, "-w", path, out),
         ("wc", [flag @ ("-l" | "-c" | "-lc" | "-cl"), path]) => {
             file_count(regular(path)?, flag, path, out)
         }
@@ -523,6 +548,26 @@ pub(crate) fn file_count(file: File, flag: &str, path: &str, out: &mut impl Writ
         return Some(writeln!(out, " {bytes:7} {path}").map(|_| 0));
     }
     Some(count(file, flag, Some(path), out))
+}
+
+fn word_count(file: File, flag: &str, path: &str, out: &mut impl Write) -> Outcome {
+    let Some(meta) = records::wide(&file) else {
+        return Some(count(file, flag, Some(path), out));
+    };
+    let work = |rows: &[u8], _, _: &mut Vec<u8>| {
+        // Every region starts a line, so no word runs into it.
+        let (words, lines) = word_counts::<false>(rows, &mut true);
+        [words, lines]
+    };
+    let totals = crate::regions::run(&file, &meta, None, false, work, &mut io::sink())?;
+    Some(totals.and_then(|[words, lines]| {
+        if flag == "-w" {
+            writeln!(out, " {words:7} {path}")?;
+        } else {
+            writeln!(out, " {lines:7} {words:7} {:7} {path}", meta.len())?;
+        }
+        Ok(0)
+    }))
 }
 
 pub(crate) fn count(

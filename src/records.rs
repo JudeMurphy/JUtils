@@ -1,4 +1,5 @@
 use crate::files::{Outcome, number, regular, scan_blocks};
+use crate::regions;
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem::Finder, memrchr};
 use std::{
     env,
@@ -13,10 +14,11 @@ pub fn run(
     snapshot: Option<&[u8]>,
     c: bool,
 ) -> Outcome {
-    run_retaining_grep(tool, args, out, snapshot, c, None)
+    run_retaining_grep(tool, args, out, snapshot, c, None, false)
 }
 
 // The caller can rewind the very same open file if text validation declines.
+// With discard, stdout is the null device and only the exit status is left.
 pub(crate) fn run_retaining_grep(
     tool: &str,
     args: &[&str],
@@ -24,8 +26,8 @@ pub(crate) fn run_retaining_grep(
     snapshot: Option<&[u8]>,
     c: bool,
     original: Option<&mut Option<File>>,
+    discard: bool,
 ) -> Outcome {
-    let can_delegate = original.is_some() && !crate::EMBEDDED;
     let mut local = None;
     let original = original.unwrap_or(&mut local);
     match (tool, args) {
@@ -35,7 +37,10 @@ pub(crate) fn run_retaining_grep(
                 _ if env::var_os("RIPGREP_CONFIG_PATH").is_some() => return None,
                 _ => flags,
             };
-            let mut search = Search::default();
+            let mut search = Search {
+                first: discard,
+                ..Search::default()
+            };
             let needle = if matches!(flags, [] | ["-n"]) && !literal(needle) {
                 search.spaced_prefix(needle)?
             } else {
@@ -48,15 +53,24 @@ pub(crate) fn run_retaining_grep(
                 ["-nF" | "-Fn"] | ["-n", "-F"] | ["-F", "-n"] => Mode::Number,
                 _ => return None,
             };
+            let mode = if discard { Mode::Count } else { mode };
             // Ignore rules, recursive discovery, binary and transcoded files stay with rg.
             if !needle.is_ascii() || needle.len() > 128 || needle.contains('\r') {
                 return None;
             }
-            search.collect(regular(path)?, pattern(needle)?, mode, tool, out)
+            search.collect(&regular(path)?, pattern(needle)?, mode, tool, out)
         }
         ("nl", [path] | ["-ba", path] | ["-b", "a", path]) => {
-            let data = text(regular(path)?)?;
-            if memchr::memmem::find(&data, b"\\:").is_some() {
+            let file = regular(path)?;
+            // BSD nl can restart its numbers at section delimiters.
+            let check = |rows: &[u8]| plain(rows) && memchr::memmem::find(rows, b"\\:").is_none();
+            if args.len() > 1
+                && let Some(meta) = wide(&file)
+            {
+                return numbered(&file, &meta, Some(&check), out);
+            }
+            let data = text(file)?;
+            if !check(&data) {
                 return None;
             }
             Some(number_lines(&data, 1, args.len() > 1, out))
@@ -70,8 +84,8 @@ pub(crate) fn run_retaining_grep(
                 "END {print NR}" | "END { print NR }" | "END{print NR}",
                 path,
             ],
-        ) if !path.contains('=') => record_count(tool, regular(path)?, Rows::All, out),
-        ("sed", ["-n", "$=", path]) => record_count(tool, regular(path)?, Rows::All, out),
+        ) if !path.contains('=') => record_count(tool, &regular(path)?, Rows::All, out),
+        ("sed", ["-n", "$=", path]) => record_count(tool, &regular(path)?, Rows::All, out),
         ("sed", ["-n", "$p", path]) => last_record(regular(path)?, false, out),
         (
             "awk",
@@ -100,7 +114,10 @@ pub(crate) fn run_retaining_grep(
             )
         }
         ("grep", [options @ .., needle, path]) => {
-            let mut search = Search::default();
+            let mut search = Search {
+                first: discard,
+                ..Search::default()
+            };
             let extended = match options {
                 [flag @ ("-E" | "-En" | "-nE")]
                     if snapshot.is_none() && (c || !crate::EMBEDDED) =>
@@ -113,7 +130,7 @@ pub(crate) fn run_retaining_grep(
                 extended.or_else(|| grep_flag(options).map(|f| (f, *needle)))
             else {
                 if snapshot.is_none() && (c || crate::EMBEDDED || utf8_locale()) {
-                    return crate::alternatives::run(args, out, c, original);
+                    return crate::alternatives::run(args, out, c, original, discard);
                 }
                 return None;
             };
@@ -134,10 +151,10 @@ pub(crate) fn run_retaining_grep(
                 return None;
             }
             let finder = pattern(needle)?;
-            let mode = if flag.contains('n') {
-                Mode::Number
-            } else if flag.contains('c') {
+            let mode = if discard || flag.contains('c') {
                 Mode::Count
+            } else if flag.contains('n') {
+                Mode::Number
             } else {
                 Mode::Print
             };
@@ -156,21 +173,14 @@ pub(crate) fn run_retaining_grep(
             let (file, meta) = crate::files::regular_info(path)?;
             let f = original.insert(file);
             if c && flag.contains('a') {
-                return Some(grep(f, finder, mode, out));
+                return Some(grep(f, finder, mode, discard, out));
+            }
+            if wide(f).is_some() {
+                return search.collect(f, finder, mode, tool, out);
             }
             // Stream sparse matches without changing the bounded-output contract.
             // Each numbered match needs at most eight digits and a colon.
             let size = meta.len();
-            if can_delegate
-                && size >= 4 << 20
-                && (matches!(mode, Mode::Count) || (!search.invert && matches!(mode, Mode::Number)))
-                && let Some(split) = middle_record(f, size)
-                && let Some(result) = search.parallel_grep(f, &meta, split, &finder, mode, out)
-            {
-                return Some(result);
-            }
-            // A rejected split used positional reads and wrote nothing. Retry
-            // from byte zero on the same file with the full serial budget.
             let fits = (128 << 10..MAX_TEXT).contains(&size) && {
                 let rows = size / (needle.len() as u64 + 1) + 1;
                 let prefixes = if matches!(mode, Mode::Number) {
@@ -185,7 +195,15 @@ pub(crate) fn run_retaining_grep(
             }
             search.in_memory(&read_text(f)?, &finder, mode, out)
         }
-        ("cut", [options @ .., path]) => cut_input(options, regular(path)?, out),
+        ("cut", [options @ .., path]) => {
+            let file = regular(path)?;
+            if let Some(meta) = wide(&file) {
+                cut_input(options, io::empty(), &mut io::sink())?.ok()?;
+                let work = |rows: &[u8], out: &mut _| cut_input(options, rows, out).unwrap();
+                return filter(&file, &meta, None, work, out);
+            }
+            cut_input(options, file, out)
+        }
         ("sed", ["-n", script, path]) => {
             let (needle, cmd) = script.strip_prefix('/')?.split_once('/')?;
             let mode = match cmd {
@@ -201,11 +219,16 @@ pub(crate) fn run_retaining_grep(
             if needle.len() > 128 {
                 return None;
             }
-            search.collect(regular(path)?, Finder::new(needle), mode, tool, out)
+            search.collect(&regular(path)?, Finder::new(needle), mode, tool, out)
         }
         ("sed", [script, path]) => {
             let (from, to) = substitution(script)?;
-            let data = text(regular(path)?)?;
+            let file = regular(path)?;
+            if let Some(meta) = wide(&file) {
+                let work = |rows: &[u8], out: &mut _| substitute(rows, from, to, out);
+                return filter(&file, &meta, Some(&plain), work, out);
+            }
+            let data = text(file)?;
             Some(substitute(&data, from, to, out))
         }
         (
@@ -299,10 +322,15 @@ pub(crate) fn run_retaining_grep(
                 if !c && matches!(mode, Mode::Project(..)) {
                     return None;
                 }
-                return search.collect(regular(path)?, Finder::new(needle), mode, tool, out);
+                return search.collect(&regular(path)?, Finder::new(needle), mode, tool, out);
             }
             let field = awk_field(program)?;
-            let data = text(regular(path)?)?;
+            let file = regular(path)?;
+            if let Some(meta) = wide(&file) {
+                let work = |rows: &[u8], out: &mut _| awk(rows, sep, field, out);
+                return filter(&file, &meta, Some(text_check(c)), work, out);
+            }
+            let data = text(file)?;
             Some(awk(&data, sep, field, out))
         }
         ("sort", [path]) | ("sort", ["-r" | "-u", path]) => {
@@ -465,11 +493,47 @@ fn newline_pairs(buf: &[u8], mut prev: bool) -> (usize, usize) {
     (lines, empty)
 }
 
-fn record_count(tool: &str, f: impl Read, rows: Rows, out: &mut impl Write) -> Outcome {
+// Prefix every line with its number, like cat -n and nl -ba.
+pub(crate) fn numbered(
+    file: &File,
+    meta: &std::fs::Metadata,
+    check: Option<regions::Check>,
+    out: &mut impl Write,
+) -> Outcome {
+    let work = |rows: &[u8], before, out: &mut Vec<u8>| {
+        let _ = number_lines(rows, before + 1, true, out);
+        [0; 2]
+    };
+    Some(regions::run(file, meta, check, true, work, out)?.map(|_| 0))
+}
+
+fn record_count(tool: &str, f: &File, rows: Rows, out: &mut impl Write) -> Outcome {
     count_rows(tool, f, rows, false, out)
 }
 
-fn count_rows(tool: &str, f: impl Read, rows: Rows, utf8: bool, out: &mut impl Write) -> Outcome {
+fn count_rows(tool: &str, f: &File, rows: Rows, utf8: bool, out: &mut impl Write) -> Outcome {
+    if let Some(meta) = wide(f) {
+        let work = |data: &[u8], _, _: &mut Vec<u8>| {
+            let (lines, empty) = match rows {
+                Rows::All => (records_in_chunk(data), 0),
+                _ => {
+                    let (lines, empty) = newline_pairs(data, true);
+                    let partial = !data.is_empty() && !data.ends_with(b"\n");
+                    (lines as u64 + u64::from(partial), empty as u64)
+                }
+            };
+            [lines, empty]
+        };
+        let check = text_check(!utf8);
+        return match regions::run(f, &meta, Some(check), false, work, &mut io::sink())? {
+            Ok([total, empty]) => print_rows(tool, total as usize, empty as usize, rows, out),
+            Err(e) => Some(Err(e)),
+        };
+    }
+    stream_rows(tool, f, rows, utf8, out)
+}
+
+fn stream_rows(tool: &str, f: impl Read, rows: Rows, utf8: bool, out: &mut impl Write) -> Outcome {
     let (mut lines, mut empty, mut partial) = (0, 0, false);
     let visit = |buf: &[u8]| {
         if utf8 && std::str::from_utf8(buf).is_err() {
@@ -497,7 +561,10 @@ fn count_rows(tool: &str, f: impl Read, rows: Rows, utf8: bool, out: &mut impl W
         Err(_) if utf8 => return None,
         Err(e) => return Some(Err(e)),
     }
-    let total = lines + usize::from(partial);
+    print_rows(tool, lines + usize::from(partial), empty, rows, out)
+}
+
+fn print_rows(tool: &str, total: usize, empty: usize, rows: Rows, out: &mut impl Write) -> Outcome {
     if total > i32::MAX as usize {
         return None;
     }
@@ -527,8 +594,46 @@ pub(crate) fn read_text(f: &mut File) -> Option<Vec<u8>> {
     (data.len() <= MAX_TEXT as usize && memchr(0, &data).is_none()).then_some(data)
 }
 
+// Only the standalone command may start threads and write as much as it reads.
+pub(crate) fn wide(file: &File) -> Option<std::fs::Metadata> {
+    if crate::SESSION || crate::EMBEDDED {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    (meta.len() >= regions::MIN).then_some(meta)
+}
+
+fn plain(rows: &[u8]) -> bool {
+    memchr(0, rows).is_none()
+}
+
+fn valid_utf8(rows: &[u8]) -> bool {
+    plain(rows) && std::str::from_utf8(rows).is_ok()
+}
+
+// The host tools reject or reinterpret NUL and malformed text.
+pub(crate) fn text_check(c: bool) -> regions::Check<'static> {
+    if c { &plain } else { &valid_utf8 }
+}
+
+// Filters whose output for one line depends on nothing but that line.
+pub(crate) fn filter(
+    file: &File,
+    meta: &std::fs::Metadata,
+    check: Option<regions::Check>,
+    work: impl Fn(&[u8], &mut Vec<u8>) -> io::Result<u8> + Sync,
+    out: &mut impl Write,
+) -> Outcome {
+    let work = |rows: &[u8], _, out: &mut Vec<u8>| {
+        // Writing to memory cannot fail.
+        let _ = work(rows, out);
+        [0; 2]
+    };
+    Some(regions::run(file, meta, check, false, work, out)?.map(|_| 0))
+}
+
 // scan_chunks can deliver one last record without a newline.
-fn records_in_chunk(buf: &[u8]) -> u64 {
+pub(crate) fn records_in_chunk(buf: &[u8]) -> u64 {
     memchr_iter(b'\n', buf).count() as u64 + u64::from(!buf.is_empty() && !buf.ends_with(b"\n"))
 }
 
@@ -751,13 +856,13 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         && let Some(mut file) = regular(path)
     {
         if c {
-            return Some(grep(file, finder, mode, out));
+            return Some(grep(file, finder, mode, false, out));
         }
         if utf8_locale()
             && let Some(data) = read_text(&mut file)
             && std::str::from_utf8(&data).is_ok()
         {
-            return Some(grep(&data[..], finder, mode, out));
+            return Some(grep(&data[..], finder, mode, false, out));
         }
         return Some(file.rewind().and_then(|()| {
             native_pipeline(false, path, needle, matches!(mode, Mode::Wc), Some(file))
@@ -888,9 +993,21 @@ impl Mode {
     }
 }
 
-fn grep(input: impl Read, finder: Finder<'_>, mode: Mode, out: &mut impl Write) -> io::Result<u8> {
-    let mut search = Search::default();
-    chunks(input, |buf| search.scan(buf, &finder, mode, out))?;
+fn grep(
+    input: impl Read,
+    finder: Finder<'_>,
+    mode: Mode,
+    first: bool,
+    out: &mut impl Write,
+) -> io::Result<u8> {
+    let mut search = Search {
+        first,
+        ..Search::default()
+    };
+    scan_chunks(input, false, |buf| {
+        search.scan(buf, &finder, mode, out)?;
+        Ok(!search.settled())
+    })?;
     search.finish(mode, out)
 }
 
@@ -940,102 +1057,71 @@ struct Search {
     ignore_case: bool,
     invert: bool,
     validate_utf8: bool,
+    first: bool,
     matches: u64,
     index: u64,
 }
 
-// Positional reads let both halves use the same open descriptor without
-// moving its cursor. Only split on a complete record, including for UTF-8.
-fn middle_record(file: &File, size: u64) -> Option<u64> {
-    use std::os::unix::fs::FileExt;
-    let mut probe = [0; 8192];
-    let start = size / 2;
-    let n = file.read_at(&mut probe, start).ok()?;
-    Some(start + memchr(b'\n', &probe[..n])? as u64 + 1)
-}
-
-struct Region<'a> {
-    file: &'a File,
-    at: u64,
-    end: u64,
-    last: Option<u8>,
-}
-
-impl Read for Region<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt;
-        let len = buf.len().min((self.end - self.at) as usize);
-        if len == 0 {
-            return Ok(0);
-        }
-        let n = self.file.read_at(&mut buf[..len], self.at)?;
-        self.at += n as u64;
-        self.last = buf[..n].last().copied();
-        Ok(n)
-    }
-}
-
 impl Search {
-    fn parallel_grep(
-        &self,
+    fn settled(&self) -> bool {
+        self.first && self.matches > 0
+    }
+
+    fn regions(
+        mut self,
         file: &File,
         meta: &std::fs::Metadata,
-        boundary: u64,
         finder: &Finder<'_>,
         mode: Mode,
+        tool: &str,
         out: &mut impl Write,
     ) -> Outcome {
-        let scan = |at, end| {
-            let mut selected = Vec::new();
-            let mut part = Region {
-                file,
-                at,
-                end,
-                last: None,
-            };
-            let mut search = self.clone();
-            let valid = scan_chunks(&mut part, true, |buf| {
-                if !search.valid_text(buf, finder) {
-                    return Ok(false);
-                }
-                search.scan(buf, finder, mode, &mut selected)?;
-                Ok(search.matches <= i32::MAX as u64
-                    && search.index <= i32::MAX as u64
-                    && selected.len() <= MAX_TEXT as usize / 2)
-            })
-            .ok()?;
-            (valid && part.at == end && (at != 0 || part.last == Some(b'\n')))
-                .then_some((search, selected))
+        let bom = |head: &[u8]| {
+            [&b"\xef\xbb\xbf"[..], b"\xff\xfe", b"\xfe\xff"]
+                .iter()
+                .any(|mark| head.starts_with(mark))
         };
-        let ((mut left, mut result), (right, tail)) = std::thread::scope(|scope| {
-            let first = std::thread::Builder::new()
-                .spawn_scoped(scope, || scan(0, boundary))
-                .ok()?;
-            let second = scan(boundary, meta.len())?;
-            Some((first.join().unwrap()?, second))
-        })?;
-        left.matches += right.matches;
-        if left.matches > i32::MAX as u64
-            || left.index + right.index > i32::MAX as u64
-            || !crate::diff::unchanged(file, meta)
-        {
-            return None;
-        }
-        // Only numbered matches have output. Their right-hand line numbers
-        // are relative until the left scan finishes. Preserve arbitrary bytes.
-        for row in split(&tail) {
-            let colon = memchr(b':', row)?;
-            let number = std::str::from_utf8(&row[..colon])
-                .ok()?
-                .parse::<u64>()
-                .ok()?;
-            write_number(&mut result, left.index + number, 0, b':').ok()?;
-            result.extend_from_slice(&row[colon + 1..]);
-            if result.len() > MAX_TEXT as usize {
+        if tool == "rg" {
+            use std::os::unix::fs::FileExt;
+            let mut start = [0; 3];
+            file.read_exact_at(&mut start, 0).ok()?;
+            if bom(&start) {
                 return None;
             }
         }
-        Some(out.write_all(&result).and_then(|()| left.finish(mode, out)))
+        if self.first {
+            // Most discarded searches end within the first lines.
+            let rows = regions::head(file)?;
+            if plain(&rows) && self.valid_text(&rows, finder) {
+                let mut probe = self.clone();
+                probe.scan(&rows, finder, mode, &mut io::sink()).ok()?;
+                if probe.settled() {
+                    return Some(Ok(0));
+                }
+            }
+        }
+        // The host tools count matches and lines in 32 bits.
+        if meta.len() > i32::MAX as u64 && !matches!(mode, Mode::Print | Mode::Verbatim) {
+            return None;
+        }
+        let numbered = matches!(mode, Mode::Number | Mode::Index);
+        let work = |rows: &[u8], index, out: &mut Vec<u8>| {
+            let mut part = self.clone();
+            part.index = index;
+            let _ = part.scan(rows, finder, mode, out);
+            [part.matches, 0]
+        };
+        let check = |rows: &[u8]| plain(rows) && self.valid_text(rows, finder);
+        let done = regions::run(file, meta, Some(&check), numbered, work, out)?;
+        Some(done.and_then(|[matches, _]| {
+            self.matches = matches;
+            let status = self.finish(mode, out)?;
+            Ok(if matches!(tool, "grep" | "rg") {
+                status
+            } else {
+                0
+            })
+        }))
     }
 
     fn in_memory(
@@ -1122,12 +1208,15 @@ impl Search {
     // Hold only the requested output until the final block passes validation.
     fn collect(
         mut self,
-        f: impl Read,
+        f: &File,
         finder: Finder<'_>,
         mode: Mode,
         tool: &str,
         out: &mut impl Write,
     ) -> Outcome {
+        if let Some(meta) = wide(f) {
+            return self.regions(f, &meta, &finder, mode, tool, out);
+        }
         let mut selected = Vec::new();
         let mut check_bom = tool == "rg";
         match scan_chunks(f, true, |buf| {
@@ -1145,13 +1234,14 @@ impl Search {
                 check_bom = false;
             }
             self.scan(buf, &finder, mode, &mut selected)?;
-            Ok(selected.len() <= MAX_TEXT as usize
+            Ok(!self.settled()
+                && selected.len() <= MAX_TEXT as usize
                 && self.matches <= i32::MAX as u64
                 && self.index <= i32::MAX as u64)
         }) {
-            Ok(false) => None,
+            Ok(false) if !self.settled() => None,
             Err(e) => Some(Err(e)),
-            Ok(true) => Some(
+            Ok(_) => Some(
                 out.write_all(&selected)
                     .and_then(|()| self.finish(mode, out))
                     .map(|status| {
@@ -1234,6 +1324,9 @@ impl Search {
                 continue;
             }
             self.matches += 1;
+            if self.first {
+                break;
+            }
             mode.emit(row, self.index, out)?;
             buf = &buf[end..];
         }
@@ -1284,7 +1377,12 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
             if !verified_utf8_locale() {
                 return None;
             }
-            let data = text(regular(path)?)?;
+            let file = regular(path)?;
+            if let Some(meta) = wide(&file) {
+                let work = |rows: &[u8], out: &mut _| cut(rows, sep, field, out);
+                return filter(&file, &meta, Some(&valid_utf8), work, out);
+            }
+            let data = text(file)?;
             std::str::from_utf8(&data).ok()?;
             return Some(cut(&data[..], sep, field, out));
         }
@@ -1296,6 +1394,10 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
     }
     let file = regular(path)?;
     if let Some((from, to)) = replacement {
+        if let Some(meta) = wide(&file) {
+            let work = |rows: &[u8], out: &mut _| substitute(rows, from, to, out);
+            return filter(&file, &meta, Some(&valid_utf8), work, out);
+        }
         let data = text(file)?;
         std::str::from_utf8(&data).ok()?;
         return Some(substitute(&data, from, to, out));
@@ -1305,7 +1407,7 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
     } else {
         Rows::All
     };
-    count_rows(tool, file, rows, true, out)
+    count_rows(tool, &file, rows, true, out)
 }
 
 #[cfg(target_os = "macos")]
@@ -1587,6 +1689,11 @@ fn write_number(out: &mut impl Write, n: u64, width: usize, suffix: u8) -> io::R
     out.write_all(&bytes[start..])
 }
 
+pub(crate) fn push_number(out: &mut Vec<u8>, n: u64) {
+    let (bytes, start) = decimal(n, 0, b':');
+    out.extend_from_slice(&bytes[start..]);
+}
+
 // Consecutive line numbers usually differ by just the units digit.
 pub struct LineNumber {
     bytes: [u8; 21],
@@ -1782,8 +1889,14 @@ mod tests {
                     }
                 }
                 let mut actual = Vec::new();
-                let status =
-                    grep(&bytes[..], Finder::new("ab"), Mode::Number, &mut actual).unwrap();
+                let status = grep(
+                    &bytes[..],
+                    Finder::new("ab"),
+                    Mode::Number,
+                    false,
+                    &mut actual,
+                )
+                .unwrap();
                 assert_eq!(status, u8::from(expected.is_empty()));
                 assert_eq!(actual, expected);
             }
@@ -1871,7 +1984,7 @@ mod tests {
                 .filter(|s| *s == b"\n")
                 .count();
             assert_eq!(
-                record_count("grep", input, Rows::Empty, &mut out)
+                stream_rows("grep", input, Rows::Empty, false, &mut out)
                     .unwrap()
                     .unwrap(),
                 0
@@ -1910,7 +2023,7 @@ mod tests {
         }
         let mut output = vec![];
         let input = (&b"first\n"[..]).chain(Broken);
-        assert!(grep(input, Finder::new("first"), Mode::Wc, &mut output).is_err());
+        assert!(grep(input, Finder::new("first"), Mode::Wc, false, &mut output).is_err());
         assert!(output.is_empty());
         for fields in [true, false] {
             let input = (&b"one two\n"[..]).chain(Broken);
@@ -1924,7 +2037,7 @@ mod tests {
         }
         let input = (&b"\n\n"[..]).chain(Broken);
         assert!(
-            record_count("grep", input, Rows::Empty, &mut output)
+            stream_rows("grep", input, Rows::Empty, false, &mut output)
                 .unwrap()
                 .is_err()
         );
@@ -1934,6 +2047,15 @@ mod tests {
     #[test]
     fn write_error_propagates() {
         let mut out = &mut [0; 1][..];
-        assert!(grep(&b"abc\n"[..], Finder::new("a"), Mode::Print, &mut out).is_err());
+        assert!(
+            grep(
+                &b"abc\n"[..],
+                Finder::new("a"),
+                Mode::Print,
+                false,
+                &mut out
+            )
+            .is_err()
+        );
     }
 }

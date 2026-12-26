@@ -9,6 +9,8 @@ mod paths;
 mod ps;
 #[allow(dead_code)] // The standalone pipeline dispatcher is not exported.
 mod records;
+#[allow(dead_code)] // The embedded reader stays on the caller's thread.
+mod regions;
 #[cfg(target_os = "macos")]
 mod sha256;
 pub mod stdio;
@@ -141,7 +143,7 @@ fn one(
     let mut words = flags.to_vec();
     words.push(absolute);
     if tool == "grep" {
-        return records::run_retaining_grep(tool, &words, out, None, c, Some(original))?.ok();
+        return records::run_retaining_grep(tool, &words, out, None, c, Some(original), false)?.ok();
     }
     files::run(tool, &words, c, out)?.ok()
 }

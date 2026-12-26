@@ -16,6 +16,7 @@ mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
 mod records;
+mod regions;
 #[cfg(target_os = "macos")]
 mod replace;
 #[cfg(target_os = "macos")]
@@ -552,6 +553,7 @@ mod recursive {
 fn grep_or_native(
     args: &[&str],
     c: bool,
+    discard: bool,
     out: &mut impl Write,
 ) -> Result<io::Result<u8>, Box<Command>> {
     #[cfg(target_os = "macos")]
@@ -568,7 +570,7 @@ fn grep_or_native(
     }
     let mut original = None;
     if let Some(result) =
-        records::run_retaining_grep("grep", args, out, None, c, Some(&mut original))
+        records::run_retaining_grep("grep", args, out, None, c, Some(&mut original), discard)
     {
         return Ok(result);
     }
@@ -598,7 +600,7 @@ fn grep_fallback_keeps_the_file_open_across_replacement() {
         std::fs::write(&path, data).unwrap();
         let expected = Command::new("/usr/bin/grep").args(args).output().unwrap();
         let mut out = Vec::new();
-        let mut fallback = grep_or_native(&args, true, &mut out).unwrap_err();
+        let mut fallback = grep_or_native(&args, true, false, &mut out).unwrap_err();
         assert!(out.is_empty());
         // Interpose exactly between the failed scan and the native launch.
         std::fs::write(&other, "hit replacement\n").unwrap();
@@ -629,7 +631,9 @@ fn parallel_retry_over_half_budget_keeps_grep_write_error() {
     text[half] = b'\n';
     std::fs::write(file.path(), text).unwrap();
     let args = ["-nF", "hit", file.path().to_str().unwrap()];
-    let error = grep_or_native(&args, true, &mut Full).unwrap().unwrap_err();
+    let error = grep_or_native(&args, true, false, &mut Full)
+        .unwrap()
+        .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
 }
 
@@ -649,15 +653,54 @@ fn parallel_grep_numbers_across_the_split_and_defers_binary_output() {
     ] {
         let mut out = Vec::new();
         let args = [flag, "hit", path.to_str().unwrap()];
-        assert_eq!(grep_or_native(&args, true, &mut out).unwrap().unwrap(), 0);
+        assert_eq!(
+            grep_or_native(&args, true, false, &mut out)
+                .unwrap()
+                .unwrap(),
+            0
+        );
         assert_eq!(out, expected);
     }
     text.push(0);
     std::fs::write(&path, text).unwrap();
     let mut out = Vec::new();
     let args = ["-nF", "hit", path.to_str().unwrap()];
-    assert!(grep_or_native(&args, true, &mut out).is_err());
+    assert!(grep_or_native(&args, true, false, &mut out).is_err());
     assert!(out.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discarded_grep_stops_at_the_first_match_but_still_checks_what_precedes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    let path = path.to_str().unwrap();
+    let filler = "other line\n".repeat(500_000);
+    let run = |args: &[&str], discard| {
+        let args = [args, &[path]].concat();
+        grep_or_native(&args, true, discard, &mut Vec::new())
+            .ok()
+            .map(Result::unwrap)
+    };
+    // The NUL far behind the match sends the complete search to BSD grep.
+    std::fs::write(path, format!("hit \n{filler}\0\n")).unwrap();
+    for args in [
+        &["-nF", "hit"][..],
+        &["-F", "hit"],
+        &["-cF", "hit"],
+        &["-vF", "other"],
+        &["-n", "^hit"],
+        &["-nE", "^hit[[:space:]]+"],
+    ] {
+        assert_eq!(run(args, true), Some(0), "{args:?}");
+        assert_eq!(run(args, false), None, "{args:?}");
+    }
+    // The same byte in front of the match, or without one, still decides.
+    std::fs::write(path, format!("\0\n{filler}hit\n")).unwrap();
+    assert_eq!(run(&["-nF", "hit"], true), None);
+    std::fs::write(path, format!("{filler}hit\n")).unwrap();
+    assert_eq!(run(&["-nF", "hit"], true), Some(0));
+    assert_eq!(run(&["-nF", "absent"], true), Some(1));
 }
 
 fn is_dev_null(dst: &std::fs::Metadata) -> bool {
@@ -842,8 +885,15 @@ fn main() -> ExitCode {
             };
         }
     }
+    // The first match settles the exit status when nobody can see the lines.
+    let discard = matches!(tool, "grep" | "rg")
+        && fast
+        && std::fs::metadata("/dev/fd/1").is_ok_and(|dst| is_dev_null(&dst));
     let result = match (tool, parsed.as_deref()) {
-        ("grep", Some(a)) if fast => match grep_or_native(a, c, &mut out) {
+        ("rg", Some(a)) if discard => {
+            records::run_retaining_grep(tool, a, &mut out, None, c, None, true)
+        }
+        ("grep", Some(a)) if fast => match grep_or_native(a, c, discard, &mut out) {
             Ok(result) => Some(result),
             Err(mut cmd) => return execute(&mut cmd),
         },
@@ -1082,7 +1132,9 @@ fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
             .output()
             .unwrap();
         let mut out = Vec::new();
-        let status = grep_or_native(&args, true, &mut out).unwrap().unwrap();
+        let status = grep_or_native(&args, true, false, &mut out)
+            .unwrap()
+            .unwrap();
         assert_eq!(Some(i32::from(status)), expected.status.code());
         assert!(expected.stderr.is_empty());
         assert_eq!(out, expected.stdout);
@@ -1120,11 +1172,11 @@ fn recursive_contention_delegates_without_waiting() {
     let args = ["-rnF", "hit", dir.path().to_str().unwrap()];
     let lock = std::fs::File::open(env::current_exe().unwrap()).unwrap();
     lock.try_lock().unwrap();
-    assert!(grep_or_native(&args, true, &mut Vec::new()).is_err());
+    assert!(grep_or_native(&args, true, false, &mut Vec::new()).is_err());
     // Closing is not enough while another test forks with a copy of the descriptor.
     lock.unlock().unwrap();
     assert_eq!(
-        grep_or_native(&args, true, &mut Vec::new())
+        grep_or_native(&args, true, false, &mut Vec::new())
             .unwrap()
             .unwrap(),
         1
@@ -1164,7 +1216,12 @@ fn recursive_output_precedes_the_end_of_the_read_window() {
         bytes: Vec::new(),
     };
     let args = ["-rnF", "hit", root.to_str().unwrap()];
-    assert_eq!(grep_or_native(&args, true, &mut out).unwrap().unwrap(), 0);
+    assert_eq!(
+        grep_or_native(&args, true, false, &mut out)
+            .unwrap()
+            .unwrap(),
+        0
+    );
     assert_eq!(
         out.bytes,
         format!(
@@ -1229,12 +1286,15 @@ fn recursive_search_keeps_large_results_and_binary_neighbors_fast() {
         .unwrap();
     for c in [true, false] {
         let mut out = Vec::new();
-        assert_eq!(grep_or_native(&args, c, &mut out).unwrap().unwrap(), 0);
+        assert_eq!(
+            grep_or_native(&args, c, false, &mut out).unwrap().unwrap(),
+            0
+        );
         assert!(out == want.stdout, "C locale: {c}");
     }
     std::fs::write(root.join("huge"), "hit\n".repeat(200_000)).unwrap();
     let mut out = Vec::new();
-    assert!(grep_or_native(&args, false, &mut out).is_err());
+    assert!(grep_or_native(&args, false, false, &mut out).is_err());
     assert!(out.is_empty());
 }
 
@@ -1248,7 +1308,12 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
     let mut out = Vec::new();
     std::fs::write(&path, "文\nhit café").unwrap();
     let args = ["-rnF", "hit", file];
-    assert_eq!(grep_or_native(&args, false, &mut out).unwrap().unwrap(), 0);
+    assert_eq!(
+        grep_or_native(&args, false, false, &mut out)
+            .unwrap()
+            .unwrap(),
+        0
+    );
     assert_eq!(out, format!("{file}:2:hit café\n").as_bytes());
     for tail in [b'\0', 0xff] {
         std::fs::write(&path, [b'h', b'i', b't', b'\n', tail]).unwrap();
@@ -1257,7 +1322,7 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
             .args(args)
             .output()
             .unwrap();
-        let code = grep_or_native(&args, false, &mut out).unwrap().unwrap();
+        let code = grep_or_native(&args, false, false, &mut out).unwrap().unwrap();
         assert_eq!(
             (Some(i32::from(code)), &out),
             (want.status.code(), &want.stdout)
