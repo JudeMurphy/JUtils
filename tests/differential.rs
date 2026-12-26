@@ -1621,7 +1621,8 @@ fn counts_stream_across_files_larger_than_the_text_limit() {
         c.fast_on_file(cmd);
     }
     expect(
-        run(c.command(&c.bin)
+        run(c
+            .command(&c.bin)
             .env("LC_ALL", "en_US.UTF-8")
             .args(["batch", "grep", "-c", ".", "in"])),
         0,

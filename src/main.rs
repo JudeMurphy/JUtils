@@ -78,6 +78,22 @@ mod recursive {
     use std::sync::{Condvar, Mutex};
     const FILE_LIMIT: usize = 2 << 20;
 
+    fn readers(count: usize) -> usize {
+        if count <= 64 {
+            1
+        } else {
+            count.div_ceil(128).clamp(2, 4)
+        }
+    }
+
+    #[test]
+    fn reader_budget_bounds_contention_and_read_ahead() {
+        assert_eq!(readers(1), 1);
+        assert_eq!(readers(200), 2);
+        assert_eq!(readers(3000), 4);
+        assert_eq!(readers(100_000), 4);
+    }
+
     pub(super) fn sigpipe_blocked() -> bool {
         let mut mask = 0;
         // SAFETY: a null input set only queries the calling thread's mask.
@@ -89,6 +105,7 @@ mod recursive {
 
     struct Search<'a> {
         needle: Finder<'a>,
+        utf8: bool,
         list: bool,
         numbered: bool,
         destination: Option<&'a fs::Metadata>,
@@ -144,6 +161,10 @@ mod recursive {
                 return None;
             }
             let n = meta.len() as usize;
+            // In a UTF-8 locale validate the entire file before even a list hit.
+            if self.utf8 && n > FILE_LIMIT {
+                return None;
+            }
             let size = n.min(FILE_LIMIT);
             if buf.len() < size {
                 buf.resize(size.next_power_of_two(), 0);
@@ -160,6 +181,11 @@ mod recursive {
                 let take = remaining.min(size - carry);
                 f.read_exact(&mut data[carry..carry + take]).ok()?;
                 if remaining == n {
+                    if self.utf8
+                        && (memchr(0, data).is_some() || std::str::from_utf8(data).is_err())
+                    {
+                        return None;
+                    }
                     // BSD grep classifies only the first 32 KiB.
                     binary = memchr(0, &data[..size.min(32768)]).is_some();
                 }
@@ -235,6 +261,7 @@ mod recursive {
 
     pub(super) fn redirected(
         args: &[&str],
+        utf8: bool,
         fd: std::os::fd::BorrowedFd<'_>,
         out: &mut impl Write,
     ) -> crate::files::Outcome {
@@ -254,7 +281,7 @@ mod recursive {
         }
         // Keep stdout untouched until every input has been checked for aliases.
         let mut bytes = Vec::new();
-        let status = run(args, &mut bytes, Some(&dst))?.ok()?;
+        let status = run(args, &mut bytes, Some(&dst), utf8)?.ok()?;
         if !bytes.is_empty() {
             let mut stats = std::mem::MaybeUninit::uninit();
             // SAFETY: fstatfs initializes stats on success without moving the shared offset.
@@ -278,6 +305,7 @@ mod recursive {
         args: &[&str],
         out: &mut impl Write,
         destination: Option<&fs::Metadata>,
+        utf8: bool,
     ) -> crate::files::Outcome {
         let (flags, suffix, pattern, root) = match args {
             [flags, pattern, root] => (*flags, "", *pattern, *root),
@@ -294,6 +322,7 @@ mod recursive {
             _ => return None,
         };
         if !matches!(flags, "-rnF" | "-rn" | "-rlF" | "-rl" | "-r" | "-rF")
+            || (utf8 && !flags.ends_with('F'))
             || pattern.is_empty()
             || pattern.len() > 256
             || !pattern.is_ascii()
@@ -324,15 +353,12 @@ mod recursive {
         }
         let search = Search {
             needle: Finder::new(pattern),
+            utf8,
             list: flags.contains('l'),
             numbered: flags.contains('n'),
             destination,
         };
-        // Limit contention on small trees. Large scans can amortize two more readers.
-        let jobs = paths
-            .len()
-            .div_ceil(64)
-            .clamp(1, if paths.len() >= 1024 { 6 } else { 4 });
+        let jobs = readers(paths.len());
         let mut status = 1;
         let mut staged = 0;
         let mut emit = |i: usize, result: Option<Vec<u8>>| -> crate::files::Outcome {
@@ -399,13 +425,14 @@ mod recursive {
             head: usize,
             bytes: usize,
             stopped: bool,
-            slots: Vec<Option<Option<Vec<u8>>>>,
+            slots: Vec<Option<(usize, Option<Vec<u8>>)>>,
         }
         impl Queue {
             fn full(&self) -> bool {
                 self.next - self.head >= WINDOW || self.bytes >= FILE_LIMIT
             }
         }
+        const BLOCK: usize = 16;
         let queue = Mutex::new(Queue {
             slots: vec![None; WINDOW],
             ..Queue::default()
@@ -422,15 +449,40 @@ mod recursive {
                 if q.stopped || q.next >= paths.len() {
                     return;
                 }
-                let i = q.next;
-                q.next += 1;
-                drop(q);
-                let result = search.file(&paths[i], &mut buf);
-                q = queue.lock().unwrap();
-                q.bytes += result.as_ref().map_or(0, Vec::capacity);
-                q.slots[i % WINDOW] = Some(result);
-                if q.head == i {
-                    ready.notify_one();
+                // Reserve adjacent paths together. Publish only hits, fallbacks and
+                // the last miss in a run, retaining the original read-ahead limit.
+                let mut start = q.next;
+                let end = (start + BLOCK).min(paths.len()).min(q.head + WINDOW);
+                q.next = end;
+                loop {
+                    drop(q);
+                    let mut i = start;
+                    let result = loop {
+                        let result = search.file(&paths[i], &mut buf);
+                        if i + 1 == end || result.as_ref().is_none_or(|v| !v.is_empty()) {
+                            break result;
+                        }
+                        i += 1;
+                    };
+                    q = queue.lock().unwrap();
+                    if q.stopped {
+                        return;
+                    }
+                    q.bytes += result.as_ref().map_or(0, Vec::capacity);
+                    q.slots[start % WINDOW] = Some((i, result));
+                    if q.head == start {
+                        ready.notify_one();
+                    }
+                    if i + 1 == end {
+                        break;
+                    }
+                    start = i + 1;
+                    q = space
+                        .wait_while(q, |q| !q.stopped && q.bytes >= FILE_LIMIT && q.head < start)
+                        .unwrap();
+                    if q.stopped {
+                        return;
+                    }
                 }
             }
         };
@@ -440,15 +492,17 @@ mod recursive {
                     std::thread::Builder::new().spawn_scoped(scope, read).ok()?;
                 }
                 let mut code = 1;
-                for i in 0..paths.len() {
+                let mut i = 0;
+                while i < paths.len() {
                     let result = {
                         let mut q = ready
                             .wait_while(queue.lock().unwrap(), |q| q.slots[i % WINDOW].is_none())
                             .unwrap();
-                        let result = q.slots[i % WINDOW].take().unwrap();
+                        let (last, result) = q.slots[i % WINDOW].take().unwrap();
+                        i = last;
                         let full = q.full();
                         q.bytes -= result.as_ref().map_or(0, Vec::capacity);
-                        q.head += 1;
+                        q.head = i + 1;
                         if full {
                             space.notify_all();
                         }
@@ -458,6 +512,7 @@ mod recursive {
                         Ok(c) => code = c,
                         Err(e) => return Some(Err(e)),
                     }
+                    i += 1;
                 }
                 Some(Ok(code))
             };
@@ -475,7 +530,7 @@ fn grep_or_native(
     out: &mut impl Write,
 ) -> Result<io::Result<u8>, Box<Command>> {
     #[cfg(target_os = "macos")]
-    if c && let Some(result) = recursive::run(args, out, None) {
+    if let Some(result) = recursive::run(args, out, None, !c) {
         return Ok(result);
     }
     let mut original = None;
@@ -690,14 +745,17 @@ fn main() -> ExitCode {
     {
         use std::os::fd::AsFd;
         // Restoring SIGPIPE's disposition does not unblock an inherited mask.
-        if !fast || !c || recursive::sigpipe_blocked() {
+        if !fast
+            || recursive::sigpipe_blocked()
+            || (!c && (!flags.ends_with('F') || !records::verified_utf8_locale()))
+        {
             return native();
         }
         let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
             return native();
         };
         if dst.is_file() {
-            return match recursive::redirected(a, io::stdout().as_fd(), &mut out) {
+            return match recursive::redirected(a, !c, io::stdout().as_fd(), &mut out) {
                 Some(result) => finish(tool, result, &mut out),
                 None => native(),
             };
@@ -1001,7 +1059,7 @@ fn recursive_redirect_checks_the_open_file_before_emitting_a_prefix() {
     let file = fs::File::create(&dst).unwrap();
     let args = ["-rnF", "hit", tree.to_str().unwrap()];
     let mut bytes = Vec::new();
-    let run = |out: &mut Vec<u8>| recursive::redirected(&args, file.as_fd(), out);
+    let run = |out: &mut Vec<u8>| recursive::redirected(&args, false, file.as_fd(), out);
     assert_eq!(run(&mut bytes).unwrap().unwrap(), 0);
     assert_eq!(bytes, format!("{}:1:hit\n", first.display()).as_bytes());
     bytes.clear();
@@ -1012,4 +1070,23 @@ fn recursive_redirect_checks_the_open_file_before_emitting_a_prefix() {
     fs::rename(&dst, tree.join("destination")).unwrap();
     assert!(run(&mut bytes).is_none());
     assert!(bytes.is_empty());
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_fixed_text_validates_before_reporting_a_hit() {
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("text");
+    let file = path.to_str().unwrap();
+    let mut out = Vec::new();
+    std::fs::write(&path, "文\nhit café").unwrap();
+    let args = ["-rnF", "hit", file];
+    assert_eq!(grep_or_native(&args, false, &mut out).unwrap().unwrap(), 0);
+    assert_eq!(out, format!("{file}:2:hit café\n").as_bytes());
+    for tail in [b'\0', 0xff] {
+        std::fs::write(&path, [b'h', b'i', b't', b'\n', tail]).unwrap();
+        out.clear();
+        assert!(grep_or_native(&["-rlF", "hit", file], false, &mut out).is_err());
+        assert!(out.is_empty());
+    }
 }

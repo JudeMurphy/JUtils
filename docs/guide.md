@@ -167,6 +167,8 @@ The Rust paths below normally expect one regular file or directory, non-terminal
 
 On macOS, regular-file batches also accept `grep -c '^'`, `grep -c '.'`, `awk 'END {print NR}'` and literal substitutions such as `sed 's/hit/found/g'` in validated UTF-8 locales. Counts validate complete records as they stream. Substitution validates the entire input up to 32 MiB. Unsupported text or locales keep the usual batch refusal.
 
+Recursive `grep -rF`, `-rnF` and `-rlF` with an ASCII literal can use up to four readers. They preserve directory order and validate UTF-8 files before returning matches, including filename-only results. In UTF-8 locales a file over 2 MiB, malformed text or a NUL requires BSD grep. After visible output, only the affected file is delegated. Earlier results are never replayed.
+
 When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
 
 | Command form | What runs in Rust |

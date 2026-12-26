@@ -1224,17 +1224,8 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         ("sed", [script]) => Some(substitution(script)?),
         _ => return None,
     };
-    if !utf8_locale() {
+    if !verified_utf8_locale() {
         return None;
-    }
-    // SAFETY: the empty name resolves the environment in a private locale.
-    // Never change the process locale or accept an unrecognized UTF-8 suffix.
-    unsafe {
-        let locale = libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut());
-        if locale.is_null() {
-            return None;
-        }
-        libc::freelocale(locale);
     }
     let file = regular(path)?;
     if let Some((from, to)) = replacement {
@@ -1248,6 +1239,23 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         Rows::All
     };
     count_rows(tool, file, rows, true, out)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn verified_utf8_locale() -> bool {
+    if !utf8_locale() {
+        return false;
+    }
+    // SAFETY: the empty name resolves the environment in a private locale.
+    // Never change the process locale or accept an unrecognized UTF-8 suffix.
+    unsafe {
+        let locale = libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut());
+        if locale.is_null() {
+            return false;
+        }
+        libc::freelocale(locale);
+    }
+    true
 }
 
 fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Result<u8> {
