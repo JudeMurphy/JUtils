@@ -94,3 +94,9 @@ In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porce
 On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rescans text on changes, including rewrites and rotation. CLI only.
 
 Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.
+
+## Save a second call
+
+- `jutils replace FILE --show < edits.json` prints the changed lines with two lines around them, 400 at most. The grouped form always does. `--files OLD_FILE NEW_FILE` takes names of files that hold the text, not the text itself.
+- `jutils wait --timeout 600000 --tail 20 text run.log 'RC '` waits for the text and prints the end of the log, also when the time is up (exit 124). A job that crashes without its last line runs into the time limit.
+- `jutils grep -nF --block TEXT FILE ...` prints each hit with its function (Rust, Python, JavaScript, TypeScript, up to 120 lines), else 15 lines each way. Hits have `:`, other lines `-`. It stops after 400 lines and lists the remaining hits. Use it for a few hits, and `understand` for a named symbol.

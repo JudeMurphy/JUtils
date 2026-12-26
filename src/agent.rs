@@ -2,6 +2,7 @@
 const SESSION: bool = true;
 const EMBEDDED: bool = false;
 mod alternatives;
+pub mod block;
 mod bridge;
 pub mod changes;
 pub mod context;

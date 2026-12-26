@@ -26,6 +26,16 @@ pub struct Symbols {
 }
 
 impl Symbols {
+    /// First and last line of the innermost function that contains this line.
+    pub(crate) fn function_around(&self, line: usize) -> Option<(usize, usize)> {
+        self.definitions
+            .iter()
+            .filter(|d| d.kind == "function")
+            .map(|d| (d.body.line as usize, d.end_line as usize))
+            .filter(|(a, b)| (*a..=*b).contains(&line))
+            .min_by_key(|(a, b)| b - a)
+    }
+
     pub fn weight(&self) -> usize {
         self.definitions.capacity() * size_of::<Definition>()
             + self.references.capacity() * size_of::<Reference>()

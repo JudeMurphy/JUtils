@@ -213,7 +213,18 @@ fn batch_with_a_miss_goes_to_the_cli_before_output() {
     };
     let hit = run("jutils batch grep -nF two a ::: head -n 1 a");
     let miss = run("jutils batch grep -nF zzz a ::: head -n 1 a");
+    let filtered = [
+        "jutils batch basename -a a :: rev",
+        "jutils batch cat a :: head -n 1",
+        "jutils batch git status :: wc -l",
+        "jutils grep -nF --block two a",
+        "jutils wait --tail 1 file a",
+    ]
+    .map(|line| (line, run(line)));
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(hit, Some((0, b"2:two\none\n".to_vec())));
     assert_eq!(miss, None);
+    for (line, result) in filtered {
+        assert_eq!(result, None, "{line}");
+    }
 }

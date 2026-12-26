@@ -536,3 +536,162 @@ fn unix2003_command_mode_is_the_default_mode() {
         assert_eq!(r.status.success(), ok, "{mode}: {:?}", r.stderr);
     }
 }
+#[test]
+fn replace_show_prints_the_changed_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let text: String = (1..=20).map(|i| format!("row {i}.\n")).collect();
+    fs::write(p.join("old"), "row 9.").unwrap();
+    fs::write(p.join("new"), "nine\nand more").unwrap();
+    let run = |args: &[&str]| {
+        fs::write(p.join("a"), &text).unwrap();
+        cli(p).args(["replace", "a"]).args(args).output().unwrap()
+    };
+    let r = run(&["--show", "--files", "old", "new"]);
+    assert_eq!(
+        String::from_utf8(r.stdout).unwrap(),
+        "a:7:row 7.\na:8:row 8.\na:9:nine\na:10:and more\na:11:row 10.\na:12:row 11.\n"
+    );
+    assert!(r.status.success());
+    assert!(
+        fs::read_to_string(p.join("a"))
+            .unwrap()
+            .contains("nine\nand more\n")
+    );
+    // Quiet without the option, and nothing is shown or written on an error.
+    assert!(run(&["--files", "old", "new"]).stdout.is_empty());
+    fs::write(p.join("old"), "row").unwrap();
+    let r = run(&["--show", "--files", "old", "new"]);
+    assert!(!r.status.success() && r.stdout.is_empty());
+    assert_eq!(fs::read_to_string(p.join("a")).unwrap(), text);
+    // Text where a file name belongs.
+    let err = String::from_utf8(run(&["--files", "row 3.", "three"]).stderr).unwrap();
+    assert!(
+        err.contains("--files takes file names, \"row 3.\""),
+        "{err}"
+    );
+    // A long change is cut with a notice.
+    fs::write(p.join("old"), "row 9.").unwrap();
+    fs::write(p.join("new"), "x\n".repeat(900)).unwrap();
+    let out = String::from_utf8(run(&["--show", "--files", "old", "new"]).stdout).unwrap();
+    assert_eq!(out.lines().count(), 401);
+    assert!(
+        out.ends_with("a: … changes continue at line 407\n"),
+        "{out}"
+    );
+}
+#[test]
+fn wait_tail_prints_the_end_when_ready_and_on_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("log"), "one\ntwo\nRC 0\n").unwrap();
+    let run = |args: &str| {
+        let r = cli(p).arg("wait").args(args.split(' ')).output().unwrap();
+        (r.status.code(), String::from_utf8(r.stdout).unwrap())
+    };
+    for (args, code, out) in [
+        ("--tail 2 text log RC", 0, "two\nRC 0\n"),
+        ("--timeout 20 --tail 1 text log never", 124, "RC 0\n"),
+        ("--tail 9 --timeout 20 file log", 0, "one\ntwo\nRC 0\n"),
+        ("--timeout 20 --tail 3 file gone", 124, ""),
+        ("--tail 0 file log", 2, ""),
+        ("--tail 5 pid 1", 2, ""),
+        ("text log RC", 0, ""),
+    ] {
+        assert_eq!(run(args), (Some(code), out.to_owned()), "{args}");
+    }
+    // The text arrives later.
+    let child = cli(p)
+        .args([
+            "wait",
+            "--timeout",
+            "10000",
+            "--tail",
+            "1",
+            "text",
+            "log",
+            "DONE",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    let mut log = fs::File::options()
+        .append(true)
+        .open(p.join("log"))
+        .unwrap();
+    log.write_all(b"DONE 5\n").unwrap();
+    let r = child.wait_with_output().unwrap();
+    assert_eq!(
+        (r.status.code(), &r.stdout[..]),
+        (Some(0), &b"DONE 5\n"[..])
+    );
+}
+#[test]
+fn grep_block_shows_functions_once_and_caps_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(
+        p.join("a.py"),
+        "import x\n\ndef one():\n    a = 1\n    hit(a)\n    hit(2)\n\n\ndef two():\n    pass\n",
+    )
+    .unwrap();
+    let plain: String = (1..=100).map(|i| format!("l{i}.\n")).collect();
+    fs::write(p.join("b.txt"), &plain).unwrap();
+    let run = |args: &str| {
+        let r = cli(p).arg("grep").args(args.split(' ')).output().unwrap();
+        (
+            r.status.code(),
+            String::from_utf8(r.stdout).unwrap(),
+            String::from_utf8(r.stderr).unwrap(),
+        )
+    };
+    let body = "a.py-3-def one():\na.py-4-    a = 1\na.py:5:    hit(a)\na.py:6:    hit(2)\n";
+    assert_eq!(
+        run("-nF --block hit( a.py"),
+        (Some(0), body.into(), "".into())
+    );
+    assert_eq!(run("--block -n hit( a.py a.py").1, body);
+    let (code, out, _) = run("-nF --block l50. b.txt");
+    let rows: Vec<_> = out.lines().collect();
+    assert_eq!((code, rows.len()), (Some(0), 31));
+    assert_eq!(
+        (rows[0], rows[15], rows[30]),
+        ("b.txt-35-l35.", "b.txt:50:l50.", "b.txt-65-l65.")
+    );
+    assert_eq!(run("-nF --block zzz a.py"), (Some(1), "".into(), "".into()));
+    let (code, out, err) = run("-F --block hit(2 gone a.py");
+    assert_eq!((code, out.lines().count()), (Some(2), 4));
+    assert!(err.contains("gone: No such file"), "{err}");
+    for bad in [
+        "--block x",
+        "--block",
+        "-r --block x .",
+        "-c --block x a.py",
+    ] {
+        assert_eq!(run(bad).0, Some(2), "{bad}");
+    }
+    assert!(
+        run("--block l b.txt .")
+            .2
+            .contains(".: expected a regular file")
+    );
+    // 60 far apart hits need more than the limit. Every hit is still listed once.
+    let far: String = (1..=6000)
+        .map(|i| if i % 50 == 0 { "hit\n" } else { "-\n" })
+        .collect();
+    fs::write(p.join("far.txt"), far).unwrap();
+    let (code, out, _) = run("-nF --block hit far.txt");
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("far.txt")).count(),
+        400 + 100
+    );
+    assert!(
+        out.contains("… 400 line limit reached, 107 hits without their block:\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("… 7 more hits\n"));
+    // Same lines as grep itself, also where --block is only the text.
+    assert_eq!(run("-c -- --block b.txt").1, "0\n");
+}
