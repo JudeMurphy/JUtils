@@ -1,0 +1,24 @@
+[0m[7m[1m[31m FAIL [39m[22m[27m[0m [2m./[22m[1mstop1.test.js[22m
+[1m[31m  [1m● [22m[1ma[39m[22m
+
+    [2mexpect([22m[31mreceived[39m[2m).[22mtoBe[2m([22m[32mexpected[39m[2m) // Object.is equality[22m
+
+    Expected: [32m2[39m
+    Received: [31m1[39m
+
+[2m    > 1 | test("a",()=>{expect(1).toBe(2)})[22m
+[2m        |                         ^[22m
+[2m      2 |[22m
+
+[2m      [2mat Object.<anonymous> ([22m[2m[0m[36mstop1.test.js[39m[0m[2m:1:25)[22m[2m[22m
+
+[1mTest Suites: [22m[1m[31m1 failed[39m[22m, [1m[32m1 passed[39m[22m, 2 total
+[1mTests:       [22m[1m[31m1 failed[39m[22m, [1m[32m1 passed[39m[22m, 2 total
+[1mSnapshots:   [22m0 total
+[1mTime:[22m        0.157 s
+[2mRan all test suites[22m[2m matching [22mstop[2m.[22m
+[1mTest Suites: [22m[1m[31m1 failed[39m[22m, [1m[32m1 passed[39m[22m, 2 total
+[1mTests:       [22m[1m[31m1 failed[39m[22m, [1m[32m1 passed[39m[22m, 2 total
+[1mSnapshots:   [22m0 total
+[1mTime:[22m        0.16 s
+[2mRan all test suites[22m[2m matching [22mstop[2m.[22m

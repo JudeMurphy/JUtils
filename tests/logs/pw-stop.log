@@ -1,0 +1,25 @@
+
+Running 3 tests using 1 worker
+
+  ✘  1 stop.pw.js:1:49 › a (3ms)
+Testing stopped early after 1 maximum allowed failures.
+
+
+  1) stop.pw.js:1:49 › a ───────────────────────────────────────────────────────────────────────────
+
+    Error: expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 1
+
+    > 1 | const{test,expect}=require("@playwright/test"); test('a',()=>{expect(1).toBe(2)});test('b',()=>{});test('c',()=>{})
+        |                                                                         ^
+      2 |
+        at /work/p/stop.pw.js:1:73
+
+    Error Context: out/stop.pw.js-a/error-context.md
+
+  1 failed
+    stop.pw.js:1:49 › a ────────────────────────────────────────────────────────────────────────────
+  2 did not run
+  1 error was not a part of any test, see above for details

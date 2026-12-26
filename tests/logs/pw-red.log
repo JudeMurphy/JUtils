@@ -1,0 +1,24 @@
+
+Running 2 tests using 1 worker
+
+  ✘  1 red.pw.js:1:49 › adds (5ms)
+  ✓  2 red.pw.js:1:88 › fine (1ms)
+
+
+  1) red.pw.js:1:49 › adds ─────────────────────────────────────────────────────────────────────────
+
+    Error: expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 2
+
+    > 1 | const{test,expect}=require("@playwright/test"); test('adds',()=>{expect(1+1).toBe(3)});test('fine',()=>{})
+        |                                                                              ^
+      2 |
+        at /work/p/red.pw.js:1:78
+
+    Error Context: out/red.pw.js-adds/error-context.md
+
+  1 failed
+    red.pw.js:1:49 › adds ──────────────────────────────────────────────────────────────────────────
+  1 passed (1.0s)

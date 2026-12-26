@@ -1,0 +1,10 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.13.18, pytest-9.2.0, pluggy-1.7.0
+rootdir: /work/y
+configfile: pytest.ini
+collected 2 items
+
+test_crash.py .Fatal Python error: Aborted
+
+Current thread 0x00000001fc66bf80 (most recent call first):
+  File "/work/y/test_crash.py", line 3 in test_dies

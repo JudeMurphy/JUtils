@@ -38,26 +38,58 @@ fn playwright_case(s: &str) -> bool {
                 || case.contains(".test."))
     })
 }
-/// A shell names a dead program as `x.sh: line 1: 123 Killed: 9  cmd` or
-/// `zsh: segmentation fault  cmd`.
-fn died(s: &str) -> bool {
-    let named = |s: &str| {
-        let s = s.to_ascii_lowercase();
-        ["killed", "segmentation fault", "abort trap", "bus error"]
+/// What a shell says about a dead program, without its signal number.
+const DEATHS: [&str; 11] = [
+    "killed",
+    "terminated",
+    "aborted",
+    "abort trap",
+    "abort",
+    "segmentation fault",
+    "bus error",
+    "illegal instruction",
+    "illegal hardware instruction",
+    "trace/bpt trap",
+    "trace trap",
+];
+/// `x.sh: line 1: 123 Killed: 9  cmd`, `zsh: killed  cmd` or a bare `Killed: 9`.
+fn died(line: &str) -> bool {
+    // The text after the word, which must end there.
+    let death = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        DEATHS
             .iter()
-            .any(|w| s.starts_with(w))
+            .filter_map(|w| low.strip_prefix(w))
+            .find(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            .map(str::to_owned)
     };
-    if let Some(rest) = s.strip_prefix("zsh: ") {
-        return named(rest);
+    if let Some(rest) = line.strip_prefix("zsh: ") {
+        return death(rest).is_some();
     }
-    if let Some((_, rest)) = s.split_once(": line ") {
-        let number = |s: &str| s.parse::<u32>().is_ok();
-        return rest.split_once(": ").is_some_and(|(line, rest)| {
-            rest.split_once(' ')
-                .is_some_and(|(pid, end)| number(line) && number(pid) && named(end.trim_start()))
+    let number = |s: &str| s.parse::<u32>().is_ok();
+    if let Some((_, rest)) = line.split_once(": line ") {
+        return rest.split_once(": ").is_some_and(|(at, rest)| {
+            rest.trim_start().split_once(' ').is_some_and(|(pid, end)| {
+                number(at) && number(pid) && death(end.trim_start()).is_some()
+            })
         });
     }
-    s == "Killed" || s.starts_with("Killed: 9") || s.starts_with("segmentation fault")
+    death(line).is_some_and(|rest| {
+        let rest = rest.trim_end_matches(" (core dumped)");
+        rest.is_empty() || rest.strip_prefix(": ").is_some_and(number)
+    })
+}
+/// Python writes this at the start of a line, behind a progress sign, or behind
+/// the file name when the first test of a file dies.
+fn python_died(line: &str) -> bool {
+    line.split_once("Fatal Python error: ")
+        .is_some_and(|(before, _)| {
+            before.is_empty()
+                || before.ends_with(['.', 's', 'x', 'X', 'F', 'E'])
+                || before
+                    .strip_suffix(' ')
+                    .is_some_and(|name| name.contains(".py") && !name.contains(' '))
+        })
 }
 #[derive(Default)]
 struct Report {
@@ -128,12 +160,13 @@ impl Report {
         if s.starts_with("===") {
             self.output = None;
         }
-        // Pytest writes these itself while its tests can still be writing. A
-        // crash can stand behind the progress dots of its line.
+        let python_died = python_died(line);
+        // Pytest writes these itself while its tests can still be writing.
         let certain = s.starts_with("INTERNALERROR>")
             || s.starts_with("ERROR: Coverage failure")
-            || s.starts_with("!!!") && s.contains(" _pytest.outcomes.Exit: ")
-            || s.contains("Fatal Python error: ") && self.output != Some(("pytest", 1));
+            || s.starts_with("FAIL Required test coverage")
+            || s.starts_with("!!!") && s.ends_with("!!!")
+            || python_died && self.output != Some(("pytest", 1));
         // npm repeats a failure that the runner already reported.
         let npm = (s.starts_with("npm ERR!") || s.starts_with("npm error "))
             && (self.details.is_empty() || self.block == Some("runner"));
@@ -141,9 +174,11 @@ impl Report {
         let runner = certain
             || npm
             || s.starts_with("FATAL ERROR:")
-            || s.starts_with("Fatal Python error:")
+            || python_died
             || s.starts_with("Segmentation fault")
-            || died(s)
+            || died(line)
+            || counted(s, "error was not a part of any test")
+            || counted(s, "errors were not a part of any test")
             || s.starts_with("fatal runtime error:")
             || s.starts_with("thread '") && s.ends_with(" has overflowed its stack")
             || s.starts_with("ERROR:")
