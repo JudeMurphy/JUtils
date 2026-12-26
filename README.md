@@ -1,9 +1,14 @@
-# JUtils
+<h1 align="center">
+  <img src="docs/images/jutils.webp" width="100%" alt="JUtils, fast file tools for macOS by Jude Murphy">
+</h1>
 
-JUtils searches, counts and filters files on macOS using familiar Unix commands.
-It numbers only the lines you ask for, so [a 21-line excerpt from a 32 MiB log took **8.32 ms** versus **1,089.22 ms** for macOS `cat -n | sed -n` (**131×**)](bench/utility-results.json#L44).
+**The file commands you already know, rebuilt in Rust for speed on macOS.** Same input, same output, checked byte for byte.
 
-## Same input, same output
+Biggest measured lead over each competitor: **131× macOS · 9.80× GNU · 3.61× uutils · 2.46× fd · 1.46× ripgrep**
+
+The 131× is a real job: [21 numbered lines from a 32 MiB log](bench/utility-results.json#L44) take **8 ms** instead of **1.1 seconds**, because JUtils numbers only the lines you ask for.
+
+## How it compares
 
 Median milliseconds including startup. Ratios show competitor time divided by JUtils time. Below 1× the competitor won. A dash means no comparison.
 
@@ -43,6 +48,8 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 ```
 
 ## For AI agents
+
+Agents read files all day, and JUtils does many reads in one process. [Seven file reads across 30 parallel jobs](docs/benchmarks.md) ran at **19.86×** the throughput of separate macOS tools (earlier test on an M4 MacBook Air).
 
 Use the [JUtils skill](.agents/skills/jutils/SKILL.md) in Codex or Claude Code. The [read-only MCP server](docs/worker.md#codex-and-claude-code) groups file reads with `jutils_read` and traces symbols with `jutils_understand`. Run it only in approved projects.
 
