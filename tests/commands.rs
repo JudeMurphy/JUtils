@@ -295,3 +295,32 @@ fn a1_runner_errors_survive_passing_or_missing_summaries() {
         );
     }
 }
+
+#[test]
+fn a2_immutable_last_file_prevents_all_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for name in ["a", "b"] {
+        fs::write(p.join(name), "old").unwrap();
+    }
+    let b = p.join("b");
+    fs::write(p.join("edits"),r#"[{"path":"a","edits":[{"old":"old","new":"new"}]},{"path":"b","edits":[{"old":"old","new":"new"}]}]"#).unwrap();
+    let flags = |flag| {
+        Command::new("/usr/bin/chflags")
+            .arg(flag)
+            .arg(&b)
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(flags("uchg"));
+    let result = cli(p)
+        .arg("replace")
+        .stdin(fs::File::open(p.join("edits")).unwrap())
+        .output();
+    assert!(flags("nouchg"));
+    assert!(!result.unwrap().status.success());
+    for name in ["a", "b"] {
+        assert_eq!(fs::read(p.join(name)).unwrap(), b"old");
+    }
+}

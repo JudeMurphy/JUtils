@@ -106,7 +106,18 @@ fn apply(
 fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
     let mut file = open(path)?;
     file.try_lock()?;
+    use std::os::macos::fs::MetadataExt as _;
     let original = file.metadata()?;
+    // Do not copy a flag that would keep us from exchanging or removing the temporary file.
+    if original.st_flags()
+        & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
+        != 0
+    {
+        return Err(io::Error::other(
+            "refusing an immutable or append-only file",
+        ));
+    }
+
     if original.nlink() != 1 {
         return Err(io::Error::other("refusing a file with multiple hard links"));
     }
@@ -275,9 +286,18 @@ fn multi() -> io::Result<()> {
     for plan in &plans {
         plan.check()?
     }
-    for plan in &plans {
-        plan.commit(|| Ok(()))
-            .map_err(|e| io::Error::other(format!("{}: {e}", plan.path.display())))?;
+    for (i, plan) in plans.iter().enumerate() {
+        plan.commit(|| Ok(())).map_err(|e| {
+            let finished = plans[..i]
+                .iter()
+                .filter(|p| p.text != p.changed)
+                .map(|p| p.path.display().to_string())
+                .collect::<Vec<_>>();
+            io::Error::other(format!(
+                "{}: {e}, already replaced: {finished:?}",
+                plan.path.display()
+            ))
+        })?;
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     for plan in &plans {
@@ -395,17 +415,7 @@ fn publish(
     mut tmp: tempfile::NamedTempFile,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::os::macos::fs::MetadataExt as _;
     use std::os::unix::fs::FileExt;
-    // Do not copy a flag that would keep us from exchanging or removing the temporary file.
-    if original.st_flags()
-        & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
-        != 0
-    {
-        return Err(io::Error::other(
-            "refusing an immutable or append-only file",
-        ));
-    }
     let ready = tmp.as_file();
     ready.try_lock()?;
     let written = ready.metadata()?.modified()?;
