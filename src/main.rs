@@ -364,11 +364,14 @@ mod recursive {
         } else {
             return None;
         }
+        // The whole UTF-8 file is validated before the first hit. On the
+        // verified null device only the per-file status needs to be retained.
+        let discard = utf8 && destination.is_some_and(super::is_dev_null);
         let search = Search {
             needle: Finder::new(text),
             prefix,
             utf8,
-            list: flags.contains('l'),
+            list: discard || flags.contains('l'),
             numbered: flags.contains('n'),
             destination,
         };
@@ -380,6 +383,7 @@ mod recursive {
         let mut emit = |i: usize, result: Option<Vec<u8>>| -> crate::files::Outcome {
             match result {
                 Some(bytes) if bytes.is_empty() => {}
+                Some(_) if discard => status = 0,
                 Some(bytes) => {
                     // UTF-8 results stay private until every path is safe.
                     if utf8 || destination.is_some() {
@@ -395,7 +399,7 @@ mod recursive {
                         return Some(Err(e));
                     }
                 }
-                None if utf8 && destination.is_none() => {
+                None if utf8 && (destination.is_none() || discard) => {
                     // One image or large file must not send the whole tree to native grep.
                     let child = std::process::Command::new("/usr/bin/grep")
                         .args([&single, pattern])
@@ -643,6 +647,12 @@ fn parallel_grep_numbers_across_the_split_and_defers_binary_output() {
     assert!(out.is_empty());
 }
 
+fn is_dev_null(dst: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    dst.file_type().is_char_device()
+        && std::fs::metadata("/dev/null").is_ok_and(|null| null.rdev() == dst.rdev())
+}
+
 fn main() -> ExitCode {
     let mut argv = env::args_os().skip(1);
     let first = argv.next();
@@ -723,15 +733,11 @@ fn main() -> ExitCode {
 
     let native = || exec(format!("{prefix}{tool}").as_ref(), &args);
     if tool == "rg" {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        use std::os::unix::fs::FileTypeExt;
         let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
             return native();
         };
-        if !dst.is_file()
-            && !dst.file_type().is_fifo()
-            && !(dst.file_type().is_char_device()
-                && std::fs::metadata("/dev/null").is_ok_and(|null| null.rdev() == dst.rdev()))
-        {
+        if !dst.is_file() && !dst.file_type().is_fifo() && !is_dev_null(&dst) {
             return native();
         }
         // Keep Rust's ignored SIGPIPE. Like rg, a closed reader after a match is success.
@@ -776,7 +782,7 @@ fn main() -> ExitCode {
         let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
             return native();
         };
-        if dst.is_file() {
+        if dst.is_file() || (!c && is_dev_null(&dst)) {
             return match recursive::redirected(a, !c, io::stdout().as_fd(), &mut out) {
                 Some(result) => finish(tool, result, &mut out),
                 None => native(),
@@ -1110,6 +1116,10 @@ fn recursive_redirect_checks_the_open_file_before_emitting_a_prefix() {
     assert_eq!(run(&mut bytes).unwrap().unwrap(), 0);
     assert_eq!(bytes, format!("{}:1:hit\n", first.display()).as_bytes());
     bytes.clear();
+    let null = fs::File::options().write(true).open("/dev/null").unwrap();
+    let status = recursive::redirected(&args, true, null.as_fd(), &mut bytes);
+    assert_eq!(status.unwrap().unwrap(), 0);
+    assert!(bytes.is_empty());
     fs::hard_link(&dst, tree.join("alias")).unwrap();
     assert!(run(&mut bytes).is_none());
     assert!(bytes.is_empty());
