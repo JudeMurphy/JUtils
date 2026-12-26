@@ -31,7 +31,7 @@ JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat REA
 | Check a test log | `jutils failures tests.log` | Unrecognized input returns 2. Keep logs private. |
 | Wait for output | `jutils wait --timeout 3000 text tests.log finished` | Timeout returns 124. |
 | Suggest checks after edits | `jutils impact --git /usr/bin/git --root src` | Requires a trusted checkout and approved Git. Verify the full suite before shipping. |
-| Search a known file | `jutils batch rg -nF 'fn run' src/files.rs` | This uses one explicit stage with the batch exit and pipe rules. Use ripgrep directly for regexes, configuration, binary detection, multiple files or a consumer that can close the pipe. |
+| Search a known file | `jutils batch rg -nF 'fn run' src/files.rs` | This uses one explicit stage with the batch exit and pipe rules. Patterns, several files and context lines work too. Use ripgrep directly for folders, configuration, binary detection or a consumer that can close the pipe. |
 | Compare files | `jutils diff -q old.rs new.rs` or `jutils diff -u old.rs new.rs` | Status 1 means different. Use a separate call if the next read must still run. Keep repository diffs with Git. |
 | Check a process before a read | `jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs` | Use one live process owned by the caller. Prefer native `ps` for a single check or other formats. |
 | Inspect a match with context | `jutils grep -Fn 'fn run' src/files.rs` then `jutils pipe nl -ba src/files.rs :: sed -n 40,75p` | The excerpt keeps original line numbers. Use `cat -n` in place of `nl -ba` for BSD cat numbering. |

@@ -217,12 +217,35 @@ fn filter(tool: &str, args: &[&str]) -> Option<Command> {
     Some(cmd)
 }
 
+/// With more work than cores, ripgrep's usual twelve threads cost three times the
+/// processor time of four and finish no sooner. A thread option in the call comes later and wins.
+pub(crate) fn rg_threads() -> Option<&'static str> {
+    let mut load = [0.0];
+    // SAFETY: the buffer holds the one value that is asked for.
+    let known = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1;
+    let cores = std::thread::available_parallelism().ok()?.get();
+    let own = std::env::var_os("RIPGREP_CONFIG_PATH").is_some();
+    (known && !own).then(|| few_threads(load[0], cores))?
+}
+
+fn few_threads(load: f64, cores: usize) -> Option<&'static str> {
+    (cores > 4 && load > cores as f64).then_some("-j4")
+}
+
+#[test]
+fn ripgrep_gets_few_threads_only_on_a_busy_mac() {
+    assert_eq!(few_threads(100.0, 32), Some("-j4"));
+    assert_eq!(few_threads(20.0, 32), None);
+    assert_eq!(few_threads(100.0, 4), None);
+}
+
 fn ripgrep(args: &[&str]) -> Option<Command> {
     // A user config can name a preprocessor.
     if std::env::var_os("RIPGREP_CONFIG_PATH").is_some() {
         return None;
     }
     let mut cmd = Command::new("rg");
+    cmd.args(rg_threads());
     cmd.arg("--no-config").args(args);
     Some(cmd)
 }

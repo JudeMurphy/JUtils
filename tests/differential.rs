@@ -447,12 +447,14 @@ fn ripgrep_reads_only_explicit_files() {
     c.put(b"a\n");
     for args in [
         &["--files"][..],
-        &["-n", "a.*", "in"],
+        &["-no", "a", "in"],
         &["-F", "a", "."],
-        &["a", "in", "in"],
+        &["a", "in", "."],
     ] {
         expect(c.j(&[&["batch", "rg"], args].concat()), 2, b"");
     }
+    expect(c.j(&["batch", "rg", "-n", "a.*", "in"]), 0, b"1:a\n");
+    expect(c.j(&["batch", "rg", "a", "in", "in"]), 0, b"in:a\nin:a\n");
     expect(
         run(c
             .command(&c.bin)

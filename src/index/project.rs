@@ -230,8 +230,10 @@ mod tests {
             let mut folders = vec![dir.path().to_path_buf()];
             for _ in 0..pick(9) {
                 let folder = folders[pick(folders.len())].join(NAMES[pick(NAMES.len())]);
-                let _ = std::fs::create_dir(&folder);
-                folders.push(folder);
+                // A second name in another case would not be the real one.
+                if std::fs::create_dir(&folder).is_ok() {
+                    folders.push(folder);
+                }
             }
             folders.retain(|folder| folder.is_dir());
             for _ in 0..20 {

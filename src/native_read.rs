@@ -158,6 +158,9 @@ fn operands<'a>(tool: &str, args: &[&'a str]) -> Option<Parsed<'a>> {
         }
         head.push(paths.remove(0));
     }
+    if recursive && paths.is_empty() {
+        paths.push(".");
+    }
     if tool == "sed" && !pattern {
         return None;
     }
