@@ -193,8 +193,43 @@ fn program(tool: &str) -> Option<&'static str> {
     })
 }
 
+/// Only folders and tests that read. `-exec`, `-delete` and `-fprint` are no such tests.
+fn find(args: &[&str]) -> Option<Command> {
+    let mut rest = args;
+    while let ["-H" | "-L" | "-P" | "-E" | "-s" | "-x", tail @ ..] = rest {
+        rest = tail;
+    }
+    let count = rest
+        .iter()
+        .take_while(|word| !word.starts_with('-') && !matches!(**word, "(" | "!"))
+        .count();
+    let (paths, mut tests) = rest.split_at(count);
+    if paths.is_empty()
+        || paths
+            .iter()
+            .any(|p| std::fs::metadata(p).is_ok_and(|m| files::on_devfs(&m) != Some(false)))
+    {
+        return None;
+    }
+    while let [word, tail @ ..] = tests {
+        tests = match *word {
+            "(" | ")" | "!" | "-not" | "-a" | "-and" | "-o" | "-or" | "-print" | "-print0"
+            | "-prune" | "-empty" | "-depth" | "-ls" => tail,
+            "-name" | "-iname" | "-path" | "-ipath" | "-type" | "-maxdepth" | "-mindepth"
+            | "-size" | "-mtime" | "-mmin" | "-newer" => tail.get(1..)?,
+            _ => return None,
+        };
+    }
+    let mut cmd = Command::new("/usr/bin/find");
+    cmd.args(args).stdin(Stdio::null());
+    Some(cmd)
+}
+
 /// The native command for an approved read. A missing name stays in, the tool reports it.
 pub(crate) fn command(tool: &str, args: &[&str]) -> Option<Command> {
+    if tool == "find" {
+        return find(args);
+    }
     let read = operands(tool, args)?;
     if read.paths.iter().any(|p| {
         std::fs::metadata(p).is_ok_and(|m| {
