@@ -1153,3 +1153,94 @@ fn k5_a_run_that_stopped_or_failed_outside_a_test_is_named() {
         &format!("{line}{end}  1 passed (3s)\n"),
     )]);
 }
+
+#[test]
+fn a_repository_below_the_current_folder_is_searched() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let r = Command::new("/usr/bin/git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{args:?} {r:?}");
+    };
+    let fill = |at: &std::path::Path| {
+        fs::create_dir_all(at.join("src/gen")).unwrap();
+        fs::create_dir_all(at.join("empty")).unwrap();
+        fs::write(at.join(".gitignore"), "/src/gen/\n").unwrap();
+        fs::write(at.join("src/a.rs"), "fn needle() {}\n").unwrap();
+        fs::write(at.join("src/gen/b.rs"), "fn needle() {}\n").unwrap();
+    };
+    for name in ["one", "two"] {
+        fill(&p.join(name));
+        git(&p.join(name), &["init", "-q"]);
+        git(&p.join(name), &["add", "."]);
+        git(&p.join(name), &["commit", "-qm", "x"]);
+    }
+    git(&p.join("one"), &["worktree", "add", "-q", "../tree"]);
+    fill(&p.join("tree"));
+    let run = |args: &[&str]| {
+        let r = cli(p).args(args).output().unwrap();
+        let text = |b| String::from_utf8(b).unwrap();
+        (r.status.code(), text(r.stdout), text(r.stderr))
+    };
+    let check = |names: &[&str]| {
+        for name in names {
+            let hit = format!("{name}/src/a.rs:1:fn needle() {{}}\n");
+            for root in [format!("{name}/src"), (*name).to_owned()] {
+                let r = run(&["search-many", "--root", &root, "--", "needle"]);
+                assert_eq!(r, (Some(0), hit.clone(), String::new()), "{root}");
+                let r = run(&["understand", "--root", &root, "needle"]);
+                let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
+                let lines = &v["literal_lines"];
+                assert_eq!(lines, &serde_json::json!({format!("{name}/src/a.rs"): [1]}));
+            }
+            // Ignored, empty: nothing was read, which must not look like no match.
+            for root in [format!("{name}/src/gen"), format!("{name}/empty")] {
+                for args in [
+                    ["search-many", "--root", &root, "needle"],
+                    ["understand", "--root", &root, "needle"],
+                ] {
+                    let r = run(&args);
+                    assert_eq!((r.0, r.1.as_str()), (Some(2), ""), "{args:?}");
+                    assert!(r.2.contains("no ") && r.2.contains(&root), "{r:?}");
+                }
+            }
+        }
+    };
+    check(&["one", "two", "tree"]);
+    // The folder around them holds nothing of its own.
+    let r = run(&["search-many", "needle"]);
+    assert_eq!((r.0, r.1.as_str()), (Some(2), ""));
+    assert!(r.2.contains("one/") && r.2.contains("two/"), "{r:?}");
+    // It can be a repository too, with rules that leave the others out.
+    git(p, &["init", "-q"]);
+    fs::write(p.join(".gitignore"), "two/\ntree/\n").unwrap();
+    git(p, &["submodule", "add", "-q", "./one", "deep/sub"]);
+    fill(&p.join("deep/sub"));
+    fs::write(p.join("top.rs"), "fn needle() {}\n").unwrap();
+    check(&["one", "two", "tree", "deep/sub"]);
+    let r = run(&["search-many", "needle"]);
+    let want = "top.rs:1:fn needle() {}\n.:0:skipped (2 inner repository)\n";
+    assert_eq!(r, (Some(0), want.to_owned(), String::new()));
+    let r = run(&["understand", "needle"]);
+    let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
+    assert_eq!(
+        v["index"]["skipped"],
+        serde_json::json!(["deep/sub/", "one/"])
+    );
+    // Changes come from the repository that holds the root.
+    for name in ["two", "tree", "deep/sub"] {
+        let file = format!("{name}/src/a.rs");
+        fs::write(p.join(&file), "fn needle() {}\nfn other() {}\n").unwrap();
+        let r = run(&["impact", "--root", &format!("{name}/src")]);
+        let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
+        assert_eq!(v["changes"][0]["path"], file.as_str(), "{r:?}");
+        assert_eq!(v["definitions"][0]["name"], "other", "{r:?}");
+    }
+}

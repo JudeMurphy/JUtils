@@ -99,8 +99,9 @@ impl Git {
         Ok((exit, out, err))
     }
 
-    fn inspect(&self, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
+    fn inspect(&self, base: &str, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
         let mut cmd = self.command();
+        cmd.current_dir(base);
         let (root, opts) = args.split_last().unwrap();
         cmd.args(opts)
             .arg(format!(":(literal){root}"))
@@ -115,7 +116,9 @@ impl Git {
 
     pub fn impact(&self, root: &str) -> io::Result<Impact> {
         let mut warnings = String::new();
+        let (base, root) = crate::index::project::split(root);
         let patch = self.inspect(
+            base,
             &[
                 "diff",
                 "--relative",
@@ -137,6 +140,7 @@ impl Git {
         // "diff HEAD" alone reports merge conflicts as ordinary modifications.
         // Ask for tagged records so even untracked names containing tabs are unambiguous.
         let other = self.inspect(
+            base,
             &[
                 "ls-files",
                 "-t",
@@ -149,7 +153,7 @@ impl Git {
             ],
             &mut warnings,
         )?;
-        Impact::parse(&patch, &other, warnings)
+        Impact::parse(base, &patch, &other, warnings)
     }
 
     pub fn read(&self, args: &[&str]) -> io::Result<Value> {
@@ -235,7 +239,7 @@ pub struct Impact {
 
 impl Impact {
     // Raw NUL names keep tabs, line breaks, quoting and non-ASCII paths unambiguous.
-    fn parse(mut patch: &[u8], other: &[u8], warnings: String) -> io::Result<Self> {
+    fn parse(base: &str, mut patch: &[u8], other: &[u8], warnings: String) -> io::Result<Self> {
         let bad = || {
             io::Error::other(
                 "unrecognized Git patch or unresolved merge, inspect git diff separately",
@@ -243,7 +247,10 @@ impl Impact {
         };
         let path = |data: &[u8]| {
             std::str::from_utf8(data)
-                .map(str::to_owned)
+                .map(|name| match base {
+                    "." => name.to_owned(),
+                    _ => format!("{base}/{name}"),
+                })
                 .map_err(io::Error::other)
         };
         let mut tracked = Vec::new();

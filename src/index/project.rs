@@ -95,14 +95,32 @@ fn listed(base: &str, root: &str) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
+/// A repository below the current folder is listed from its own top. Seen from
+/// outside, Git names it as a single entry and nothing in it.
+pub(crate) fn split(root: &str) -> (&str, &str) {
+    let ends = root.match_indices('/').map(|(i, _)| i).chain([root.len()]);
+    ends.filter(|&i| {
+        Path::new(&root[..i])
+            .join(".git")
+            .symlink_metadata()
+            .is_ok()
+    })
+    .last()
+    .filter(|_| root != ".")
+    .map_or((".", root), |i| {
+        (&root[..i], root.get(i + 1..).unwrap_or("."))
+    })
+}
+
+/// The files to read, and the repositories below `root`, which are left out.
+fn paths(root: &str, source: bool) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
     validate_root(root)?;
     open(Path::new(root), true)?;
     if private(root) {
         return Err(io::Error::other("private path"));
     }
     let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
-    let (base, below) = if explicit { (root, ".") } else { (".", root) };
+    let (base, below) = if explicit { (root, ".") } else { split(root) };
     let names = match ignored::files(base, below, &left_out()) {
         Some(names) => names,
         None => listed(base, below)?
@@ -113,13 +131,20 @@ fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
             .map_err(|_| io::Error::other("non-UTF8 project path"))?,
     };
     let mut paths = Vec::new();
+    let mut inner = Vec::new();
+    let full = |p: &str| match base {
+        "." => PathBuf::from(p),
+        _ => Path::new(base).join(p),
+    };
     for p in &names {
-        if private(p)
-            || p.ends_with('/')
-            || p.contains(".min.")
-            || p.ends_with(".map")
-            || p.ends_with(".bundle.js")
-        {
+        if private(p) {
+            continue;
+        }
+        if p.ends_with('/') {
+            inner.push(full(p).display().to_string());
+            continue;
+        }
+        if p.contains(".min.") || p.ends_with(".map") || p.ends_with(".bundle.js") {
             continue;
         }
         let ext = p.rsplit('.').next().unwrap_or("");
@@ -147,14 +172,22 @@ fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
         {
             continue;
         }
-        paths.push(if explicit {
-            Path::new(root).join(p)
-        } else {
-            PathBuf::from(p)
-        });
+        paths.push(full(p));
+    }
+    if paths.is_empty() {
+        // Nothing read must not look like nothing found.
+        let kind = if source { "source files" } else { "files" };
+        let mut why = format!("no {kind} to read in {root}: empty, ignored by Git or left out");
+        if !inner.is_empty() {
+            why = format!(
+                "{why}, but it holds other repositories: {}",
+                inner.join(", ")
+            );
+        }
+        return Err(io::Error::other(why));
     }
     paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    Ok(paths)
+    Ok((paths, inner))
 }
 
 #[cfg(test)]
@@ -392,8 +425,12 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
         .map_err(io::Error::other)?;
     let mut hit = false;
     let mut skipped = std::collections::BTreeMap::new();
+    let (paths, inner) = paths(root, false)?;
+    if !inner.is_empty() {
+        skipped.insert("inner repository", inner.len());
+    }
     scan(
-        &paths(root, false)?,
+        &paths,
         3,
         |path, data| {
             let mut bytes = Vec::new();
@@ -445,7 +482,7 @@ impl Index {
         changes: &[(String, usize, usize)],
         run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let paths = paths(root, true)?;
+        let (paths, mut skipped) = paths(root, true)?;
         let mut cache = self
             .1
             .lock()
@@ -454,7 +491,6 @@ impl Index {
             .into_iter()
             .map(|d| (d.path.clone(), d))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut skipped = Vec::new();
         let mut literal_only = Vec::new();
         let mut lexical =
             std::collections::HashMap::<String, serde_json::Map<String, serde_json::Value>>::new();
