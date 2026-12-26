@@ -1,7 +1,6 @@
 //! JCore's private, read-only C ABI. Share explicitly inside one host permission domain.
 use super::{Buffer, FRAME, Session, failure};
 use std::{
-    env,
     ffi::{CStr, CString, c_char},
     fs::{self, File},
     os::unix::fs::MetadataExt,
@@ -20,7 +19,7 @@ pub extern "C" fn jcore_open_v1() -> *mut Handle {
     let Ok(directory) = File::open(".") else {
         return ptr::null_mut();
     };
-    if env::var_os("COMMAND_MODE").is_some() {
+    if !crate::files::standard_mode() {
         return ptr::null_mut();
     }
     Box::into_raw(Box::new(Handle {
@@ -58,7 +57,7 @@ pub unsafe extern "C" fn jcore_read_v1(handle: *mut Handle, request: *const c_ch
     let bytes = unsafe { CStr::from_ptr(request) }.to_bytes();
     let valid = matches!((host.directory.metadata(),fs::metadata(".")),
         (Ok(a),Ok(b)) if a.dev()==b.dev() && a.ino()==b.ino());
-    let reply = if !valid || env::var_os("COMMAND_MODE").is_some() {
+    let reply = if !valid || !crate::files::standard_mode() {
         failure("JCore working directory or mode changed, open a new session")
     } else if bytes.len() > FRAME {
         failure("request exceeds 64 KiB")
@@ -92,6 +91,7 @@ pub unsafe extern "C" fn jcore_close_v1(handle: *mut Handle) {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::env;
 
     #[test]
     fn shared_handles_revalidate_and_outlive_owner() {

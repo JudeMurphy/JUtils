@@ -49,7 +49,7 @@ Send one tool call with independent reads that may share an approval and a view 
 
 ## Use a persistent worker only when the runner supports it
 
-Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset. Send one JSON line, flush, read the matching `id` and inspect `results`. Keep stderr separate. Close stdin and wait when done.
+Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset or `unix2003`. Send one JSON line, flush, read the matching `id` and inspect `results`. Keep stderr separate. Close stdin and wait when done.
 
 ```json
 {"id":1,"reads":[["grep","-Fc","fn ","src/main.rs"],["head","-n","5","src/main.rs"]]}

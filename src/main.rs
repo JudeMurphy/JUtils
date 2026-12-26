@@ -769,7 +769,7 @@ fn main() -> ExitCode {
             .all(|key| env::var_os(key).is_none_or(|v| v.is_empty() || v == "C" || v == "POSIX")),
     };
     let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
-    let standard = env::var_os("COMMAND_MODE").is_none();
+    let standard = files::standard_mode();
     // Keep file mutations out of read-only batches, including all fallback routes.
     if matches!(tool, "cp" | "mkdir" | "rm") {
         if c && standard
@@ -822,7 +822,7 @@ fn main() -> ExitCode {
         Some(r) => finish(tool, r, &mut out),
         None if tool == "batch" => {
             eprintln!(
-                "jutils: batch requires UTF-8 arguments, non-terminal output and unset COMMAND_MODE"
+                "jutils: batch requires UTF-8 arguments, non-terminal output and COMMAND_MODE unset or unix2003"
             );
             ExitCode::from(2)
         }

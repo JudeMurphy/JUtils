@@ -1,6 +1,6 @@
 # JUtils CLI recipes
 
-Use UTF-8 arguments, captured stdout, regular files and unset `COMMAND_MODE` for the Rust paths. Use `LC_ALL=C` for byte-oriented tasks. Preserve the requested locale for character counts and language-sensitive sorting. The examples assume a trusted `jutils` on PATH. Substitute the selected executable and paths.
+Use UTF-8 arguments, captured stdout, regular files and `COMMAND_MODE` unset or `unix2003` for the Rust paths. Use `LC_ALL=C` for byte-oriented tasks. Preserve the requested locale for character counts and language-sensitive sorting. The examples assume a trusted `jutils` on PATH. Substitute the selected executable and paths.
 
 ## Inspect a checkout
 

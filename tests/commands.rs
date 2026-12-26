@@ -500,3 +500,39 @@ fn batch_runs_every_stage_after_a_miss_or_missing_file() {
     assert!(!p.join("x").exists());
     assert!(batch_of(p, &["cat a", "wc -l a"]).stderr.is_empty());
 }
+#[test]
+fn unix2003_command_mode_is_the_default_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("a"), "one\n\ttwo\n").unwrap();
+    for args in [
+        "batch grep -nF two a ::: ls -l a ::: wc -lc a",
+        "pipe cat -n a :: sed -n 1,2p",
+        "pipe grep -aF two a :: wc -l",
+    ] {
+        let run = |mode: Option<&str>| {
+            let mut c = cli(p);
+            c.env_remove("COMMAND_MODE").args(args.split(' '));
+            if let Some(m) = mode {
+                c.env("COMMAND_MODE", m);
+            }
+            let r = c.output().unwrap();
+            (r.status.code(), r.stdout, r.stderr)
+        };
+        let unset = run(None);
+        assert_eq!(unset.0, Some(0), "{args}");
+        assert_eq!(run(Some("unix2003")), unset, "{args}");
+        if args.starts_with("batch") {
+            assert_eq!(run(Some("legacy")).0, Some(2), "{args}");
+        }
+    }
+    for (mode, ok) in [("unix2003", true), ("legacy", false)] {
+        let r = Command::new(env!("CARGO_BIN_EXE_jutils-agent"))
+            .current_dir(p)
+            .env("COMMAND_MODE", mode)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(r.status.success(), ok, "{mode}: {:?}", r.stderr);
+    }
+}
