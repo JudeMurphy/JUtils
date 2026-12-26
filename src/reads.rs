@@ -2,6 +2,8 @@
 const SESSION: bool = false;
 const EMBEDDED: bool = true;
 mod alternatives;
+#[allow(dead_code)] // Only the standalone command follows the caller's locale.
+mod collate;
 mod diff;
 mod files;
 mod paths;
@@ -13,6 +15,8 @@ mod records;
 mod regions;
 #[cfg(target_os = "macos")]
 mod sha256;
+#[allow(dead_code)]
+mod sorted;
 pub mod stdio;
 mod streams;
 
@@ -100,7 +104,7 @@ fn one(
         return streams::date(args, out)?.ok();
     }
     if tool == "comm" && c {
-        return streams::comm(cwd, args, out)?.ok();
+        return streams::comm(cwd, args, None, out)?.ok();
     }
     if tool == "wc"
         && let ["-l", names @ ..] = args
@@ -143,7 +147,8 @@ fn one(
     let mut words = flags.to_vec();
     words.push(absolute);
     if tool == "grep" {
-        return records::run_retaining_grep(tool, &words, out, None, c, Some(original), false)?.ok();
+        return records::run_retaining_grep(tool, &words, out, None, c, Some(original), false)?
+            .ok();
     }
     files::run(tool, &words, c, out)?.ok()
 }
@@ -183,6 +188,7 @@ pub fn filter(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
             input,
             argv.last() == Some(&"-u"),
             argv.last() == Some(&"-r"),
+            None,
             &mut out,
         )?,
         ["uniq"] | ["uniq", "-c"] if c && !input.contains(&0) => {

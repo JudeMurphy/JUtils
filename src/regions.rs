@@ -24,17 +24,6 @@ struct Region {
     bytes: Vec<u8>,
 }
 
-#[derive(Default)]
-struct Queue {
-    next: usize,
-    head: usize,
-    counted: usize,
-    lines: u64,
-    stopped: bool,
-    slots: Vec<Option<Option<Region>>>,
-    spare: Vec<Vec<u8>>,
-}
-
 // Positional reads leave the shared offset alone, so a declined file can still
 // be handed to the native tool.
 fn fill(file: &File, buf: &mut Vec<u8>, from: usize, at: u64, len: usize) -> Option<()> {
@@ -188,43 +177,81 @@ fn pass(
     work: &(impl Fn(&[u8], u64, &mut Vec<u8>) -> Totals + Sync),
     mut emit: impl FnMut(Region) -> io::Result<Option<Vec<u8>>>,
 ) -> Option<io::Result<()>> {
+    #[derive(Default)]
+    struct Count {
+        regions: usize,
+        lines: u64,
+        failed: bool,
+    }
     let span = (size / 24).clamp(256 << 10, 1 << 20);
     let count = size.div_ceil(span) as usize;
-    let jobs = std::thread::available_parallelism()
+    let spare = Mutex::new(Vec::<Vec<u8>>::new());
+    let counts = Mutex::new(Count::default());
+    let counted = Condvar::new();
+    let region = |buf: &mut Vec<u8>, i: usize| {
+        let at = i as u64 * span;
+        let data = rows(file, buf, at, (at + span).min(size), size, check.is_some())
+            .filter(|data| check.is_none_or(|valid| valid(data)));
+        let mut before = 0;
+        if numbered {
+            // Regions are claimed in order, so the earlier ones are counted soon.
+            let own = data.map_or(0, |data| memchr_iter(b'\n', data).count() as u64);
+            let mut counts = counted
+                .wait_while(counts.lock().unwrap(), |c| c.regions < i && !c.failed)
+                .unwrap();
+            before = counts.lines;
+            counts.lines += own;
+            counts.regions += 1;
+            counts.failed |= data.is_none();
+            counted.notify_all();
+        }
+        let mut bytes = spare.lock().unwrap().pop().unwrap_or_default();
+        let totals = work(data?, before, &mut bytes);
+        Some(Region { totals, bytes })
+    };
+    ordered(count, Vec::new, region, |result| {
+        let Some(mut bytes) = emit(result)? else {
+            return Ok(false);
+        };
+        bytes.clear();
+        spare.lock().unwrap().push(bytes);
+        Ok(true)
+    })
+}
+
+pub(crate) fn jobs(count: usize) -> usize {
+    std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(6)
-        .min(count);
+        .min(count)
+}
+
+/// Make `count` items on several threads and hand them over in order. None
+/// means that an item could not be made or that `emit` declined one.
+pub(crate) fn ordered<S, T: Send>(
+    count: usize,
+    state: impl Fn() -> S + Sync,
+    make: impl Fn(&mut S, usize) -> Option<T> + Sync,
+    mut emit: impl FnMut(T) -> io::Result<bool>,
+) -> Option<io::Result<()>> {
+    struct Queue<T> {
+        next: usize,
+        head: usize,
+        stopped: bool,
+        slots: Vec<Option<T>>,
+    }
+    let jobs = jobs(count);
     let window = 2 * jobs + 2;
     let queue = Mutex::new(Queue {
+        next: 0,
+        head: 0,
+        stopped: false,
         slots: (0..window).map(|_| None).collect(),
-        ..Queue::default()
     });
     let space = Condvar::new();
     let ready = Condvar::new();
-    let counted = Condvar::new();
-    let region = |i: usize, buf: &mut Vec<u8>, mut bytes: Vec<u8>| {
-        let at = i as u64 * span;
-        let data = rows(file, buf, at, (at + span).min(size), size, check.is_some())?;
-        if check.is_some_and(|valid| !valid(data)) {
-            return None;
-        }
-        let mut before = 0;
-        if numbered {
-            let own = memchr_iter(b'\n', data).count() as u64;
-            // Regions are claimed in order, so the earlier ones are counted soon.
-            let mut q = counted
-                .wait_while(queue.lock().unwrap(), |q| q.counted < i && !q.stopped)
-                .unwrap();
-            before = q.lines;
-            q.lines += own;
-            q.counted += 1;
-            counted.notify_all();
-        }
-        let totals = work(data, before, &mut bytes);
-        Some(Region { totals, bytes })
-    };
-    let read = || {
-        let mut buf = Vec::new();
+    let run = || {
+        let mut state = state();
         let mut q = queue.lock().unwrap();
         loop {
             q = space
@@ -237,18 +264,16 @@ fn pass(
             }
             let i = q.next;
             q.next += 1;
-            let bytes = q.spare.pop().unwrap_or_default();
             drop(q);
-            let result = region(i, &mut buf, bytes);
+            let result = make(&mut state, i);
             q = queue.lock().unwrap();
             if result.is_none() {
                 q.stopped = true;
-                counted.notify_all();
                 space.notify_all();
                 ready.notify_one();
                 return;
             }
-            q.slots[i % window] = Some(result);
+            q.slots[i % window] = result;
             if q.head == i {
                 ready.notify_one();
             }
@@ -257,7 +282,7 @@ fn pass(
     std::thread::scope(|scope| {
         let mut consume = || {
             for _ in 0..jobs {
-                std::thread::Builder::new().spawn_scoped(scope, read).ok()?;
+                std::thread::Builder::new().spawn_scoped(scope, run).ok()?;
             }
             for i in 0..count {
                 let mut q = ready
@@ -265,16 +290,13 @@ fn pass(
                         q.slots[i % window].is_none() && !q.stopped
                     })
                     .unwrap();
-                let result = q.slots[i % window].take()??;
+                let result = q.slots[i % window].take()?;
                 q.head += 1;
                 space.notify_one();
                 drop(q);
                 match emit(result) {
-                    Ok(Some(mut spare)) => {
-                        spare.clear();
-                        queue.lock().unwrap().spare.push(spare);
-                    }
-                    Ok(None) => return None,
+                    Ok(true) => (),
+                    Ok(false) => return None,
                     Err(e) => return Some(Err(e)),
                 }
             }
@@ -283,7 +305,6 @@ fn pass(
         let result = consume();
         queue.lock().unwrap().stopped = true;
         space.notify_all();
-        counted.notify_all();
         result
     })
 }

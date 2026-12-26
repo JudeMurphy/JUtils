@@ -1,4 +1,4 @@
-use crate::records;
+use crate::{collate::Collator, records};
 use memchr::memchr_iter;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -109,7 +109,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         #[cfg(target_os = "macos")]
         ("shasum", args) => crate::sha256::run(std::path::Path::new(""), args, out),
         ("date", args) => crate::streams::date(args, out),
-        ("comm", args) if c => crate::streams::comm(std::path::Path::new(""), args, out),
+        ("comm", args) if c => crate::streams::comm(std::path::Path::new(""), args, None, out),
         ("rev", [path]) => {
             let mut file = regular(path)?;
             if (c || records::utf8_locale())
@@ -122,20 +122,23 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             }
             crate::streams::reverse(&records::read_text(&mut file)?, c, out)
         }
-        ("diff", args) if c => crate::diff::run(args, out),
+        ("diff", args) if c || (args.len() == 3 && args[0] == "-q" && records::english_utf8()) => {
+            crate::diff::run(args, out)
+        }
         #[cfg(target_os = "macos")]
         ("ps", args) => crate::ps::run(args, out),
         ("ls", args)
-            if c && [
-                "CLICOLOR",
-                "CLICOLOR_FORCE",
-                "LSCOLORS",
-                "LS_COLORS",
-                "BLOCKSIZE",
-                "LS_SAMESORT",
-            ]
-            .iter()
-            .all(|k| env::var_os(k).is_none()) =>
+            if (c || !crate::SESSION && !crate::EMBEDDED && records::utf8_locale())
+                && [
+                    "CLICOLOR",
+                    "CLICOLOR_FORCE",
+                    "LSCOLORS",
+                    "LS_COLORS",
+                    "BLOCKSIZE",
+                    "LS_SAMESORT",
+                ]
+                .iter()
+                .all(|k| env::var_os(k).is_none()) =>
         {
             let (flags, path) = match args {
                 [] => ("", "."),
@@ -149,13 +152,14 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 ] => (*flag, *path),
                 _ => return None,
             };
-            directory(path, Some(flags), out)
+            let collator = if c { None } else { Some(Collator::new()?) };
+            directory(path, Some(flags), collator.as_ref(), out)
         }
         (
             "find",
             [path, "-maxdepth", "1", "-type", "f", "-print"]
             | [path, "-maxdepth", "1", "-type", "f"],
-        ) => directory(path, None, out),
+        ) => directory(path, None, None, out),
         #[cfg(target_os = "macos")]
         ("find", [path, rest @ ..]) => {
             let (rest, max_depth) = match rest {
@@ -182,6 +186,34 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 _ => return None,
             };
             find_named(path, pattern, kind, max_depth, terminator, out)
+        }
+        // Classes and invalid text have their own rules in a UTF-8 locale.
+        #[cfg(target_os = "macos")]
+        ("tr", _)
+            if !c
+                && args
+                    .iter()
+                    .all(|s| s.is_ascii() && !s.contains(':') || s.len() == 1)
+                && fs::metadata("/dev/fd/0").ok()?.is_file()
+                && records::verified_utf8_locale() =>
+        {
+            use std::os::fd::AsFd;
+            translate(args, io::empty(), &mut io::sink())?.ok()?;
+            let mut file = File::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
+            if file.stream_position().ok()? != 0 {
+                return None;
+            }
+            let result = if let Some(meta) = records::wide(&file) {
+                let work = |rows: &[u8], out: &mut _| translate(args, rows, out).unwrap_or(Ok(0));
+                records::filter(&file, &meta, Some(records::text_check(false)), work, out)?
+            } else {
+                use std::os::unix::fs::FileExt;
+                let mut data = vec![0; file.metadata().ok()?.len() as usize];
+                file.read_exact_at(&mut data, 0).ok()?;
+                std::str::from_utf8(&data).ok()?;
+                translate(args, &data[..], out)?
+            };
+            Some(result.and_then(|n| file.seek(SeekFrom::End(0)).map(|_| n)))
         }
         ("tr", _) if c && fs::metadata("/dev/fd/0").ok()?.is_file() => {
             use std::os::fd::AsFd;
@@ -224,9 +256,9 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             line_totals(std::path::Path::new(""), names, out)
         }
         ("wc", [path]) if c && !path.starts_with('-') => {
-            word_count(regular(path)?, "-lwc", path, out)
+            word_count(regular(path)?, "-lwc", path, false, out)
         }
-        ("wc", ["-w", path]) if c => word_count(regular(path)?, "-w", path, out),
+        ("wc", ["-w", path]) if c => word_count(regular(path)?, "-w", path, false, out),
         ("wc", [flag @ ("-l" | "-c" | "-lc" | "-cl"), path]) => {
             file_count(regular(path)?, flag, path, out)
         }
@@ -550,8 +582,24 @@ pub(crate) fn file_count(file: File, flag: &str, path: &str, out: &mut impl Writ
     Some(count(file, flag, Some(path), out))
 }
 
-fn word_count(file: File, flag: &str, path: &str, out: &mut impl Write) -> Outcome {
+// In its UTF-8 locales BSD wc also splits words at every byte 0xA0.
+pub(crate) fn word_count(
+    mut file: File,
+    flag: &str,
+    path: &str,
+    utf8: bool,
+    out: &mut impl Write,
+) -> Outcome {
+    let check = |rows: &[u8]| memchr::memchr(0xa0, rows).is_none();
     let Some(meta) = records::wide(&file) else {
+        if utf8 {
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).ok()?;
+            if !check(&data) {
+                return None;
+            }
+            return Some(count(&data[..], flag, Some(path), out));
+        }
         return Some(count(file, flag, Some(path), out));
     };
     let work = |rows: &[u8], _, _: &mut Vec<u8>| {
@@ -559,7 +607,14 @@ fn word_count(file: File, flag: &str, path: &str, out: &mut impl Write) -> Outco
         let (words, lines) = word_counts::<false>(rows, &mut true);
         [words, lines]
     };
-    let totals = crate::regions::run(&file, &meta, None, false, work, &mut io::sink())?;
+    let totals = crate::regions::run(
+        &file,
+        &meta,
+        utf8.then_some(&check),
+        false,
+        work,
+        &mut io::sink(),
+    )?;
     Some(totals.and_then(|[words, lines]| {
         if flag == "-w" {
             writeln!(out, " {words:7} {path}")?;
@@ -853,7 +908,12 @@ impl Walk<'_> {
     }
 }
 
-fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
+fn directory(
+    path: &str,
+    flags: Option<&str>,
+    collator: Option<&Collator>,
+    out: &mut impl Write,
+) -> Outcome {
     let ls = flags.is_some();
     let timed = flags == Some("-t");
     let mut times = Vec::<(i64, i64)>::new();
@@ -988,7 +1048,18 @@ fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
             return None;
         }
     }
-    if timed {
+    if let Some(collator) = collator {
+        let texts: Vec<_> = names.iter().map(|name| &bytes[name.clone()]).collect();
+        if !texts.iter().all(|name| collator.certain(name)) {
+            return None;
+        }
+        let mut order = collator.sorted(&texts);
+        if timed {
+            // A stable sort keeps the collation order of equal times.
+            order.sort_by_key(|&i| std::cmp::Reverse(times[i]));
+        }
+        names = order.into_iter().map(|i| names[i].clone()).collect();
+    } else if timed {
         let mut rows: Vec<_> = times.into_iter().zip(names).collect();
         rows.sort_unstable_by_key(|(time, range)| {
             (std::cmp::Reverse(*time), &bytes[range.clone()])

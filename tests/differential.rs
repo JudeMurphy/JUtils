@@ -935,6 +935,64 @@ fn large_files_match_native_across_parallel_regions() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn utf8_locales_order_and_split_text_like_native() {
+    let mut c = Case::new();
+    let mut rng = seed::Seed::new(2612);
+    let bits = [
+        "a", "B", "b", "A", "é", "ü", "É", "_", "-", "1", "10", " ", "\t", ".", "ß", "e\u{301}",
+        "日", "π", "🙂",
+    ];
+    // The last four have no weight on macOS, which makes its order depend on the native sort.
+    let mut word = |n: usize, bits: &[&str]| -> String {
+        (0..n).map(|_| bits[rng.below(bits.len())]).collect()
+    };
+    let weighted = &bits[..bits.len() - 4];
+    let small: Vec<_> = (0..300).map(|i| word(i % 6, weighted)).collect();
+    let odd: Vec<_> = (0..300).map(|i| word(i % 6, &bits)).collect();
+    let mut large: Vec<_> = (0..90_000).map(|_| word(9, weighted)).collect();
+    large.extend(vec!["Same é".to_string(); 200_000]);
+    // Different texts with one collation, and a space only wc knows.
+    let ties = ["e\u{301}", "é", "e\u{301}", "a\u{a0}b"].map(String::from);
+    for locale in ["en_US.UTF-8", "C.UTF-8", "C"] {
+        c.locale = locale;
+        for rows in [&small[..], &odd, &large, &ties] {
+            c.put(rows.join("\n") + "\n");
+            for args in [
+                &["sort"][..],
+                &["sort", "-u"],
+                &["sort", "-r"],
+                &["uniq"],
+                &["uniq", "-c"],
+                &["wc"],
+                &["wc", "-w"],
+                &["awk", "{print $2}"],
+            ] {
+                c.on_file(args);
+            }
+            for args in [&["tr", "a-z", "A-Z"][..], &["tr", ":", ","]] {
+                c.check(args, true);
+            }
+        }
+        let left = c.invoke(&["sort", "in"], true, false).stdout;
+        fs::write(c.dir.path().join("left"), left).unwrap();
+        c.put("A\na\nb\né\nz\n");
+        for flags in [&[][..], &["-23"], &["-12"], &["-3"]] {
+            c.compare(&[&["comm"][..], flags, &["left", "in"]].concat());
+        }
+        let names = c.dir.path().join("names");
+        let _ = fs::remove_dir_all(&names);
+        fs::create_dir(&names).unwrap();
+        for name in ["b", "A", "a", "É", "é1", "_x", "-y", "10", "9", ".dot"] {
+            fs::write(names.join(name), "").unwrap();
+        }
+        for flags in [&[][..], &["-1"], &["-a"], &["-A"], &["-t"]] {
+            c.compare(&[&["ls"][..], flags, &["names"]].concat());
+        }
+    }
+}
+
 #[test]
 fn utf8_searches_match_native_without_normalization() {
     let mut c = Case::new();

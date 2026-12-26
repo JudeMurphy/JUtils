@@ -1,5 +1,6 @@
 //! Byte-order filters shared by file reads and bounded shell pipelines.
 use crate::{
+    collate::Collator,
     files::{self, Outcome},
     records,
 };
@@ -30,7 +31,12 @@ pub(crate) fn reverse(data: &[u8], c: bool, out: &mut impl Write) -> Outcome {
     })())
 }
 
-pub(crate) fn comm(cwd: &Path, args: &[&str], out: &mut impl Write) -> Outcome {
+pub(crate) fn comm(
+    cwd: &Path,
+    args: &[&str],
+    collator: Option<&Collator>,
+    out: &mut impl Write,
+) -> Outcome {
     let (mask, a, b) = match args {
         [a, b] => ("", a, b),
         [opts, a, b] if matches!(*opts, "-1" | "-2" | "-3" | "-12" | "-13" | "-23") => {
@@ -43,22 +49,46 @@ pub(crate) fn comm(cwd: &Path, args: &[&str], out: &mut impl Write) -> Outcome {
             return None;
         }
         let bytes = records::read_text(&mut files::regular(cwd.join(p).to_str()?)?)?;
+        if collator.is_some() && std::str::from_utf8(&bytes).is_err() {
+            return None;
+        }
         (bytes.is_empty() || bytes.ends_with(b"\n")).then_some(bytes)
     };
     let (left, right) = (read(a)?, read(b)?);
-    let (mut a, mut b) = (
-        left.split_inclusive(|&x| x == b'\n').peekable(),
-        right.split_inclusive(|&x| x == b'\n').peekable(),
-    );
     let cols = [
         !mask.contains('1'),
         !mask.contains('2'),
         !mask.contains('3'),
     ];
-    Some((|| {
+    if let Some(collator) = collator {
+        // Decide every order before the first byte. The result fits in memory.
+        let mut bytes = Vec::new();
+        merge(&left, &right, cols, |x, y| collator.order(x, y), &mut bytes)?.ok()?;
+        return Some(out.write_all(&bytes).map(|()| 0));
+    }
+    merge(&left, &right, cols, |x, y| Some(x.cmp(y)), out)
+}
+
+fn merge(
+    left: &[u8],
+    right: &[u8],
+    cols: [bool; 3],
+    compare: impl Fn(&[u8], &[u8]) -> Option<Ordering>,
+    out: &mut impl Write,
+) -> Outcome {
+    let (mut a, mut b) = (
+        left.split_inclusive(|&x| x == b'\n').peekable(),
+        right.split_inclusive(|&x| x == b'\n').peekable(),
+    );
+    let mut step = || {
         loop {
             let order = match (a.peek(), b.peek()) {
-                (Some(x), Some(y)) => x[..x.len() - 1].cmp(&y[..y.len() - 1]),
+                (Some(x), Some(y)) => {
+                    let Some(order) = compare(&x[..x.len() - 1], &y[..y.len() - 1]) else {
+                        return Ok(None);
+                    };
+                    order
+                }
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => break,
@@ -77,8 +107,9 @@ pub(crate) fn comm(cwd: &Path, args: &[&str], out: &mut impl Write) -> Outcome {
                 out.write_all(line.unwrap())?;
             }
         }
-        Ok(0)
-    })())
+        Ok(Some(0))
+    };
+    step().transpose()
 }
 
 // Keep names, timezone extensions, padding modifiers and parsing with BSD date.

@@ -8,6 +8,7 @@ const EMBEDDED: bool = false;
 #[unsafe(link_section = "__TEXT,__jutils_read2")]
 static READ_ABI: u8 = 1;
 mod alternatives;
+mod collate;
 mod diff;
 mod files;
 mod mutations;
@@ -21,6 +22,7 @@ mod regions;
 mod replace;
 #[cfg(target_os = "macos")]
 mod sha256;
+mod sorted;
 #[cfg(target_os = "macos")]
 mod stages;
 mod stdio;
@@ -91,6 +93,8 @@ mod recursive {
     use std::path::{Path, PathBuf};
     use std::sync::{Condvar, Mutex};
     const FILE_LIMIT: usize = 2 << 20;
+    // Results held back while a later path can still send the search to BSD grep.
+    const STAGED: usize = 16 << 20;
 
     fn readers(count: usize) -> usize {
         count
@@ -302,32 +306,35 @@ mod recursive {
                 return None;
             }
         }
-        // Keep stdout untouched until every input has been checked for aliases.
-        let mut bytes = Vec::new();
-        let status = run(args, &mut bytes, Some(&dst), utf8)?.ok()?;
-        if !bytes.is_empty() {
+        // Leave low-space and partial writes to BSD grep's buffered diagnostics.
+        let room = |bytes: u64| {
             let mut stats = std::mem::MaybeUninit::uninit();
             // SAFETY: fstatfs initializes stats on success without moving the shared offset.
             let stats = unsafe {
                 if libc::fstatfs(fd.as_raw_fd(), stats.as_mut_ptr()) != 0 {
-                    return None;
+                    return false;
                 }
                 stats.assume_init()
             };
-            // Leave low-space and partial writes to BSD grep's buffered diagnostics.
-            if stats.f_bavail.saturating_mul(u64::from(stats.f_bsize))
-                < bytes.len() as u64 + FILE_LIMIT as u64
-            {
-                return None;
-            }
-        }
-        Some(out.write_all(&bytes).map(|_| status))
+            stats.f_bavail.saturating_mul(u64::from(stats.f_bsize))
+                >= bytes.saturating_add(FILE_LIMIT as u64)
+        };
+        run(args, out, Some((&dst, &room)), utf8)
+    }
+
+    // The search must not read what it writes, also not through another name.
+    // Return the bytes that remain to be searched if no path is the output file.
+    fn distinct(paths: &[PathBuf], dst: &fs::Metadata) -> Option<u64> {
+        paths.iter().try_fold(0u64, |sum, path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            ((meta.dev(), meta.ino()) != (dst.dev(), dst.ino())).then(|| sum + meta.len())
+        })
     }
 
     pub(super) fn run(
         args: &[&str],
         out: &mut impl Write,
-        destination: Option<&fs::Metadata>,
+        destination: Option<(&fs::Metadata, &dyn Fn(u64) -> bool)>,
         utf8: bool,
     ) -> crate::files::Outcome {
         let (flags, suffix, pattern, root) = match args {
@@ -380,90 +387,108 @@ mod recursive {
         }
         // The whole UTF-8 file is validated before the first hit. On the
         // verified null device only the per-file status needs to be retained.
-        let discard = utf8 && destination.is_some_and(super::is_dev_null);
+        let discard = utf8 && destination.is_some_and(|(dst, _)| super::is_dev_null(dst));
         let search = Search {
             needle: Finder::new(text),
             prefix,
             utf8,
             list: discard || flags.contains('l'),
             numbered: flags.contains('n'),
-            destination,
+            destination: destination.map(|(dst, _)| dst),
         };
         // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
         let single = flags.replace('r', "H");
         let jobs = readers(paths.len());
         let mut status = 1;
-        let mut staged = 0;
-        let mut emit = |i: usize, result: Option<Vec<u8>>| -> crate::files::Outcome {
-            match result {
-                Some(bytes) if bytes.is_empty() => {}
-                Some(_) if discard => status = 0,
-                Some(bytes) => {
-                    // UTF-8 results stay private until every path is safe.
-                    if utf8 || destination.is_some() {
-                        staged += bytes.len();
-                        if staged > FILE_LIMIT {
+        // UTF-8 results and files stay private until every path is safe.
+        let mut private = utf8 || destination.is_some();
+        let mut staged = Vec::new();
+        let mut emit =
+            |i: usize, result: Option<Vec<u8>>, out: &mut dyn Write| -> crate::files::Outcome {
+                match result {
+                    Some(bytes) if bytes.is_empty() => {}
+                    Some(_) if discard => status = 0,
+                    Some(bytes) => {
+                        if status == 1 {
+                            status = 0;
+                        }
+                        if !private {
+                            return Some(out.write_all(&bytes).map(|()| status));
+                        }
+                        staged.extend_from_slice(&bytes);
+                    }
+                    None if private && utf8 && (destination.is_none() || discard) => {
+                        // One image or large file must not send the whole tree to native grep.
+                        let child = std::process::Command::new("/usr/bin/grep")
+                            .args([&single, pattern])
+                            .arg(&paths[i])
+                            .output()
+                            .ok()?;
+                        if !child.stderr.is_empty() {
                             return None;
                         }
+                        match child.status.code() {
+                            Some(0) => status = 0,
+                            Some(1) => {}
+                            _ => return None,
+                        }
+                        staged.extend_from_slice(&child.stdout);
                     }
-                    if status == 1 {
-                        status = 0;
-                    }
-                    if let Err(e) = out.write_all(&bytes).and_then(|_| out.flush()) {
-                        return Some(Err(e));
+                    None if private || status == 1 => return None,
+                    None => {
+                        if let Err(e) = out.flush() {
+                            return Some(Err(e));
+                        }
+                        // A prefix is already visible. Only delegate this file, never replay the tree.
+                        let child = std::process::Command::new("/usr/bin/grep")
+                            .args([&single, pattern])
+                            .arg(&paths[i])
+                            .status();
+                        match child {
+                            Ok(code) if matches!(code.code(), Some(0 | 1)) => {}
+                            Ok(code)
+                                if std::os::unix::process::ExitStatusExt::signal(&code)
+                                    == Some(libc::SIGPIPE) =>
+                            {
+                                // SAFETY: restore grep's pipe termination in the forwarding process.
+                                unsafe {
+                                    libc::raise(libc::SIGPIPE);
+                                }
+                                return Some(Ok(2));
+                            }
+                            Ok(_) => status = 2,
+                            Err(e) => return Some(Err(e)),
+                        }
                     }
                 }
-                None if utf8 && (destination.is_none() || discard) => {
-                    // One image or large file must not send the whole tree to native grep.
-                    let child = std::process::Command::new("/usr/bin/grep")
-                        .args([&single, pattern])
-                        .arg(&paths[i])
-                        .output()
-                        .ok()?;
-                    staged += child.stdout.len();
-                    if staged > FILE_LIMIT || !child.stderr.is_empty() {
+                if staged.len() > STAGED {
+                    // A visible prefix is safe once no later path is the output.
+                    // A line can repeat its path and number for every byte.
+                    if let Some((dst, room)) = destination
+                        && !room(distinct(&paths[i + 1..], dst)?.saturating_mul(32))
+                    {
                         return None;
                     }
-                    match child.status.code() {
-                        Some(0) => status = 0,
-                        Some(1) => {}
-                        _ => return None,
-                    }
-                    if let Err(e) = out.write_all(&child.stdout) {
+                    private = false;
+                    if let Err(e) = out.write_all(&std::mem::take(&mut staged)) {
                         return Some(Err(e));
                     }
                 }
-                None if status == 1 || destination.is_some() => return None,
-                None => {
-                    // A prefix is already visible. Only delegate this file, never replay the tree.
-                    let child = std::process::Command::new("/usr/bin/grep")
-                        .args([&single, pattern])
-                        .arg(&paths[i])
-                        .status();
-                    match child {
-                        Ok(code) if matches!(code.code(), Some(0 | 1)) => {}
-                        Ok(code)
-                            if std::os::unix::process::ExitStatusExt::signal(&code)
-                                == Some(libc::SIGPIPE) =>
-                        {
-                            // SAFETY: restore grep's pipe termination in the forwarding process.
-                            unsafe {
-                                libc::raise(libc::SIGPIPE);
-                            }
-                            return Some(Ok(2));
-                        }
-                        Ok(_) => status = 2,
-                        Err(e) => return Some(Err(e)),
+                if i + 1 == paths.len() && !staged.is_empty() {
+                    if let Some((_, room)) = destination
+                        && !room(staged.len() as u64)
+                    {
+                        return None;
                     }
+                    return Some(out.write_all(&staged).map(|()| status));
                 }
-            }
-            Some(Ok(status))
-        };
+                Some(Ok(status))
+            };
         if jobs == 1 {
             let mut buf = Vec::new();
             let mut code = 1;
             for (i, path) in paths.iter().enumerate() {
-                match emit(i, search.file(path, &mut buf))? {
+                match emit(i, search.file(path, &mut buf), out)? {
                     Ok(c) => code = c,
                     Err(e) => return Some(Err(e)),
                 }
@@ -523,9 +548,19 @@ mod recursive {
                 let mut code = 1;
                 for i in 0..paths.len() {
                     let result = {
-                        let mut q = ready
-                            .wait_while(queue.lock().unwrap(), |q| q.slots[i % WINDOW].is_none())
-                            .unwrap();
+                        let mut q = queue.lock().unwrap();
+                        if q.slots[i % WINDOW].is_none() {
+                            drop(q);
+                            // Show what is there before waiting for the next file.
+                            if let Err(e) = out.flush() {
+                                return Some(Err(e));
+                            }
+                            q = ready
+                                .wait_while(queue.lock().unwrap(), |q| {
+                                    q.slots[i % WINDOW].is_none()
+                                })
+                                .unwrap();
+                        }
                         let result = q.slots[i % WINDOW].take().unwrap();
                         let full = q.full();
                         q.bytes -= result.as_ref().map_or(0, Vec::capacity);
@@ -535,7 +570,7 @@ mod recursive {
                         }
                         result
                     };
-                    match emit(i, result)? {
+                    match emit(i, result, out)? {
                         Ok(c) => code = c,
                         Err(e) => return Some(Err(e)),
                     }
@@ -562,10 +597,8 @@ fn grep_or_native(
             return Ok(result);
         }
     } else if args.first().is_some_and(|flag| flag.starts_with("-r")) {
-        // Keep the entire bounded UTF-8 result private until every path is safe.
-        let mut pending = Vec::new();
-        if let Some(result) = recursive::run(args, &mut pending, None, true) {
-            return Ok(result.and_then(|code| out.write_all(&pending).map(|_| code)));
+        if let Some(result) = recursive::run(args, out, None, true) {
+            return Ok(result);
         }
     }
     let mut original = None;
@@ -852,7 +885,8 @@ fn main() -> ExitCode {
     let standard = files::standard_mode();
     // Keep file mutations out of read-only batches, including all fallback routes.
     if matches!(tool, "cp" | "mkdir" | "rm") {
-        if c && standard
+        if (c || records::english_utf8())
+            && standard
             && let Some(a) = parsed.as_deref()
             && let Some(status) = mutations::run(tool, a)
         {
@@ -898,7 +932,7 @@ fn main() -> ExitCode {
             Err(mut cmd) => return execute(&mut cmd),
         },
         #[cfg(target_os = "macos")]
-        ("sed" | "cut" | "awk", Some(a)) if fast && !c => {
+        ("sed" | "cut" | "awk" | "sort" | "uniq" | "wc" | "comm", Some(a)) if fast && !c => {
             files::run(tool, a, c, &mut out).or_else(|| records::batch_text(tool, a, &mut out))
         }
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
@@ -1292,10 +1326,6 @@ fn recursive_search_keeps_large_results_and_binary_neighbors_fast() {
         );
         assert!(out == want.stdout, "C locale: {c}");
     }
-    std::fs::write(root.join("huge"), "hit\n".repeat(200_000)).unwrap();
-    let mut out = Vec::new();
-    assert!(grep_or_native(&args, false, false, &mut out).is_err());
-    assert!(out.is_empty());
 }
 
 #[cfg(target_os = "macos")]

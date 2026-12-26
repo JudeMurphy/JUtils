@@ -5,6 +5,8 @@ mod alternatives;
 pub mod block;
 mod bridge;
 pub mod changes;
+#[allow(dead_code)] // Only the standalone command follows the caller's locale.
+mod collate;
 pub mod context;
 mod diff;
 mod excerpts;
@@ -23,6 +25,8 @@ mod regions;
 mod session_git;
 #[cfg(target_os = "macos")]
 mod sha256;
+#[allow(dead_code)]
+mod sorted;
 mod streams;
 mod symbols;
 

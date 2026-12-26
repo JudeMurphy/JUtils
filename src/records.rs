@@ -1,5 +1,5 @@
 use crate::files::{Outcome, number, regular, scan_blocks};
-use crate::regions;
+use crate::{collate::Collator, regions};
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem::Finder, memrchr};
 use std::{
     env,
@@ -319,9 +319,6 @@ pub(crate) fn run_retaining_grep(
                     return None;
                 }
                 let mode = awk_action(action, sep)?;
-                if !c && matches!(mode, Mode::Project(..)) {
-                    return None;
-                }
                 return search.collect(&regular(path)?, Finder::new(needle), mode, tool, out);
             }
             let field = awk_field(program)?;
@@ -331,11 +328,20 @@ pub(crate) fn run_retaining_grep(
                 return filter(&file, &meta, Some(text_check(c)), work, out);
             }
             let data = text(file)?;
+            if !c && std::str::from_utf8(&data).is_err() {
+                return None;
+            }
             Some(awk(&data, sep, field, out))
         }
         ("sort", [path]) | ("sort", ["-r" | "-u", path]) => {
             let unique = args.len() == 2 && args[0] == "-u";
             let f = regular(path)?;
+            let large = wide(&f);
+            if let Some(meta) = &large
+                && !(unique && meta.len() > MAX_TEXT)
+            {
+                return crate::sorted::sort(&f, meta, unique, args[0] == "-r", None, out);
+            }
             if unique && f.metadata().ok()?.len() > MAX_TEXT {
                 use std::os::unix::fs::FileExt;
                 let len = f.metadata().ok()?.len();
@@ -346,10 +352,12 @@ pub(crate) fn run_retaining_grep(
                         return None;
                     }
                 }
-                return distinct(f, true, out);
+                // Few different lines need little memory. Many need a full sort.
+                return distinct(&f, true, out)
+                    .or_else(|| crate::sorted::sort(&f, &large?, true, false, None, out));
             }
             let data = text(f)?;
-            ordered(&data, unique, args.first() == Some(&"-r"), out)
+            ordered(&data, unique, args.first() == Some(&"-r"), None, out)
         }
         ("uniq", [path]) | ("uniq", ["-c", path]) => {
             let data = text(regular(path)?)?;
@@ -359,12 +367,35 @@ pub(crate) fn run_retaining_grep(
     }
 }
 
-pub(crate) fn ordered(data: &[u8], unique: bool, reverse: bool, out: &mut impl Write) -> Outcome {
+pub(crate) fn ordered(
+    data: &[u8],
+    unique: bool,
+    reverse: bool,
+    collator: Option<&Collator>,
+    out: &mut impl Write,
+) -> Outcome {
     // BSD sort can treat an unterminated final block differently at a 4 KiB boundary.
     if !data.is_empty() && data.len().is_multiple_of(4096) && !data.ends_with(b"\n") {
         return None;
     }
     let data = if unique { unique_span(data) } else { data };
+    if let Some(collator) = collator {
+        // Every distinct line needs one collation key.
+        let mut texts = std::collections::HashMap::<&[u8], usize>::new();
+        for (row, n) in runs(data) {
+            *texts.entry(body(row)).or_default() += n;
+        }
+        let texts: Vec<_> = texts.into_iter().collect();
+        let mut order = collator.sorted(&texts.iter().map(|(row, _)| *row).collect::<Vec<_>>());
+        if reverse {
+            order.reverse();
+        }
+        let rows = order.into_iter().flat_map(|i| {
+            let (row, n) = texts[i];
+            std::iter::repeat_n(row, if unique { 1 } else { n })
+        });
+        return Some(write_lines(rows, out));
+    }
     let count = memchr_iter(b'\n', data).count();
     if count > 1_000_000 {
         return if unique {
@@ -637,7 +668,7 @@ pub(crate) fn records_in_chunk(buf: &[u8]) -> u64 {
     memchr_iter(b'\n', buf).count() as u64 + u64::from(!buf.is_empty() && !buf.ends_with(b"\n"))
 }
 
-fn body(row: &[u8]) -> &[u8] {
+pub(crate) fn body(row: &[u8]) -> &[u8] {
     row.strip_suffix(b"\n").unwrap_or(row)
 }
 
@@ -1372,6 +1403,52 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         {
             return run(tool, args, out, None, false);
         }
+        ("sed", ["-n", "$="]) => None,
+        ("awk", [.., program])
+            if program.starts_with("{print $") && !path.contains('=') && verified_utf8_locale() =>
+        {
+            return run(tool, args, out, None, false);
+        }
+        ("sort", [] | ["-r" | "-u"]) => {
+            let collator = Collator::new()?;
+            let file = regular(path)?;
+            let reverse = opts == ["-r"];
+            if let Some(meta) = wide(&file) {
+                let unique = opts == ["-u"];
+                return crate::sorted::sort(&file, &meta, unique, reverse, Some(&collator), out);
+            }
+            let data = text(file)?;
+            if !collator.certain(&data) {
+                return None;
+            }
+            return ordered(&data, opts == ["-u"], reverse, Some(&collator), out);
+        }
+        ("uniq", [] | ["-c"]) => {
+            let collator = Collator::new()?;
+            let data = text(regular(path)?)?;
+            std::str::from_utf8(&data).ok()?;
+            // Texts that only collate alike are one group for BSD uniq.
+            let mut last: Option<&[u8]> = None;
+            for (row, _) in runs(&data) {
+                if let Some(last) = last.replace(body(row)) {
+                    collator.order(last, body(row))?;
+                }
+            }
+            return Some(uniq(&data, !opts.is_empty(), out));
+        }
+        ("wc", [] | ["-w"]) if !path.starts_with('-') && verified_utf8_locale() => {
+            return crate::files::word_count(
+                regular(path)?,
+                opts.first().unwrap_or(&"-lwc"),
+                path,
+                true,
+                out,
+            );
+        }
+        ("comm", _) => {
+            let collator = Collator::new()?;
+            return crate::streams::comm(std::path::Path::new(""), args, Some(&collator), out);
+        }
         ("cut", _) => {
             let (sep, field) = field_spec(opts)?;
             if !verified_utf8_locale() {
@@ -1408,6 +1485,18 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         Rows::All
     };
     count_rows(tool, &file, rows, true, out)
+}
+
+// Messages and file changes do not depend on these two locales.
+pub(crate) fn english_utf8() -> bool {
+    !crate::SESSION
+        && !crate::EMBEDDED
+        && env::var_os("NLSPATH").is_none()
+        && ["LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(env::var_os)
+            .all(|s| s.is_empty() || s == "en_US.UTF-8" || s == "C.UTF-8")
+        && utf8_locale()
 }
 
 #[cfg(target_os = "macos")]
@@ -1722,7 +1811,7 @@ impl LineNumber {
     }
 }
 
-fn runs(mut data: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
+pub(crate) fn runs(mut data: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
     std::iter::from_fn(move || {
         if data.is_empty() {
             return None;
