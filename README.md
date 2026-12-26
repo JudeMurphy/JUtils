@@ -7,29 +7,38 @@ Biggest measured lead over each competitor: **104× macOS · 12× GNU · 4.9× u
 The 104× is a real job: [21 numbered lines from a 32 MiB log](bench/utility-results.json#L58) take **11 ms** instead of **1.1 seconds**, because JUtils numbers only the lines you ask for.
 
 ## How it compares
-JU shows JUtils median time in ms including startup, and ratios show how many times as long the others took (below 1× means faster).
+JUtils shows its median time including startup. The others show how many times as long they took (below 1× means they were faster).
 
 ### [Read and sort](bench/utility-results.json#L58)
 
-Read 21 lines with or without numbers, sort 262,144 paths and keep unique ones, count lines or read the first line. Mac is macOS and uu is uutils.
+Read 21 lines from a 32 MiB log with or without line numbers, or sort 262,144 paths and keep unique ones.
 
-| Task | JU | Mac | GNU | uu |
-|---|---:|---:|---:|---:|
-| Num. | **11** | 104× | 12× | 3.9× |
-| Slice | **10** | 5.7× | 5.8× | 4.4× |
-| Sort | **8.5** | 5.9× | 3.3× | 4.9× |
-| Lines | **11** | 3.6× | 1.3× | 1.7× |
-| First | **6.7** | 0.8× | tie | 1.9× |
+| Tool | Number | Range | Sort |
+|---|---:|---:|---:|
+| **JUtils** | **11 ms** | **10 ms** | **8.5 ms** |
+| macOS | 104× | 5.7× | 5.9× |
+| GNU | 12× | 5.8× | 3.3× |
+| uutils | 3.9× | 4.4× | 4.9× |
+
+Count all lines or read only the first one.
+
+| Tool | Count lines | First line |
+|---|---:|---:|
+| **JUtils** | **11 ms** | **6.7 ms** |
+| macOS | 3.6× | 0.8× |
+| GNU | 1.3× | tie |
+| uutils | 1.7× | 1.9× |
 
 ### [Search text](bench/utility-results.json#L138)
 
-Count matches in a 32 MiB log, print numbered hits or search 4,096 files. Mac and GNU use grep. The rg column is ripgrep.
+Count matches in a 32 MiB log, print numbered hits or search 4,096 files. macOS and GNU use grep.
 
-| Task | JU | Mac | GNU | rg |
-|---|---:|---:|---:|---:|
-| Count | **9.4** | 3.6× | tie | 1.1× |
-| Hits | **12** | 2.9× | 1.1× | tie |
-| Folder | **75** | 1.1× | tie | 0.8× |
+| Tool | Count | Hits | Folder |
+|---|---:|---:|---:|
+| **JUtils** | **9.4 ms** | **12 ms** | **75 ms** |
+| macOS | 3.6× | 2.9× | 1.1× |
+| GNU | tie | 1.1× | tie |
+| ripgrep | 1.1× | tie | 0.8× |
 
 ### [Find files](bench/utility-results.json#L186)
 
@@ -37,11 +46,11 @@ List Rust files in sorted order or count files named `main.rs`. macOS and GNU us
 
 | Tool | Rust files | By name |
 |---|---:|---:|
-| JUtils | **8.3** | **7.9** |
+| **JUtils** | **8.3 ms** | **7.9 ms** |
 | macOS | 1.5× | 1.5× |
 | GNU | tie | tie |
 | fd | 2.4× | 2.5× |
-| rg | 1.5× | 1.6× |
+| ripgrep | 1.5× | 1.6× |
 
 [Apple M3 Ultra · macOS 27.0.1 · JUtils af6c3cd · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 15.2.0 · fd 10.5.2](bench/utility-results.json)
 
