@@ -737,7 +737,11 @@ fn record_boundaries() {
     c.put([&vec![b'\n'; 131072][..], b"x\0a"].concat());
     for cmd in counts {
         c.on_file(cmd);
-        expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+        if matches!(cmd[0], "grep" | "sed") && cmd.get(1) != Some(&"s/hit/found/g") {
+            c.fast_on_file(cmd);
+        } else {
+            expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+        }
     }
 }
 
@@ -844,7 +848,11 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
     for tail in [b"\xff".as_slice(), b"\xf0\x9f", b"\0"] {
         c.put([&data[..], tail].concat());
         for stage in stages {
-            expect(c.j(&[&["batch"], stage, &["in"]].concat()), 2, b"");
+            if matches!(stage[0], "grep" | "sed") && stage.get(1) != Some(&"s/hit/found/g") {
+                c.fast_on_file(stage);
+            } else {
+                expect(c.j(&[&["batch"], stage, &["in"]].concat()), 2, b"");
+            }
         }
     }
     c.put("\n\n");
@@ -904,16 +912,16 @@ fn unsafe_locale_searches_delegate_before_output() {
             data.extend_from_slice(tail);
             c.put(data);
             c.on_file(&["grep", "-nF", "one"]);
-            expect(c.j(&["batch", "grep", "-nF", "one", "in"]), 2, b"");
+            c.fast_on_file(&["grep", "-nF", "one"]);
         }
         c.put("K\nK\ns\nſ\n");
         for term in ["k", "s", "K", "ſ"] {
             c.on_file(&["grep", "-i", term]);
-            expect(c.j(&["batch", "grep", "-i", term, "in"]), 2, b"");
+            c.fast_on_file(&["grep", "-i", term]);
         }
     }
     c.locale = "en_US.ISO8859-1";
-    expect(c.j(&["batch", "grep", "-F", "K", "in"]), 2, b"");
+    c.fast_on_file(&["grep", "-F", "K"]);
 }
 
 #[test]
@@ -1087,6 +1095,7 @@ fn batch() {
         1,
         payload,
     );
+    c.fast_on_file(&["grep", "-c", "a.*"]);
     let literal = "a file; echo literal";
     fs::write(c.dir.path().join(literal), payload).unwrap();
     expect(
@@ -1099,7 +1108,6 @@ fn batch() {
         &[":::"],
         &["git", "add", "in"],
         &["sed", "-i", "", "s/a/z/", "in"],
-        &["grep", "-c", "a.*", "in"],
         &["sed", "s/./z/g", "in"],
         &["sed", "s/a/&&/g", "in"],
         &["awk", "-F", "[: ]", "{print $2}", "in"],
@@ -1500,7 +1508,11 @@ fn matched_fields_and_locations() {
     data.push(0);
     c.put(&data);
     for (cmd, _) in checks {
-        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+        if cmd[0] == "grep" || cmd == ["sed", "-n", "$p"] {
+            c.fast_on_file(cmd)
+        } else {
+            expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+        }
     }
 }
 
@@ -1559,7 +1571,11 @@ fn anchors_and_excerpts() {
     data.push(0);
     c.put(data);
     for (cmd, _) in checks {
-        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+        if cmd[0] == "grep" || cmd == ["sed", "-n", "$p"] {
+            c.fast_on_file(cmd)
+        } else {
+            expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+        }
     }
 }
 
@@ -1614,7 +1630,7 @@ fn sparse_awk_filters() {
         0,
         &b"x\n".repeat(3_800_000),
     );
-    expect(c.j(&["batch", "grep", "-Fn", "needle", "in"]), 2, b"");
+    c.fast_on_file(&["grep", "-Fn", "needle"]);
 }
 
 #[test]
@@ -1655,7 +1671,11 @@ fn counts_stream_across_files_larger_than_the_text_limit() {
         &["grep", "-c", "^$"],
         &["grep", "-Fc", "needle"],
     ] {
-        expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+        if matches!(cmd[0], "grep" | "sed") && cmd.get(1) != Some(&"s/hit/found/g") {
+            c.fast_on_file(cmd);
+        } else {
+            expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+        }
     }
 }
 
@@ -1679,7 +1699,15 @@ fn text_limit() {
             if size <= 32 << 20 {
                 expect(result, 0, b"1\n");
             } else {
-                expect(result, 2, b"");
+                if args[0] == "awk" {
+                    expect(result, 2, b"");
+                } else {
+                    same(
+                        args,
+                        result,
+                        c.invoke(&[args, &["in"]].concat(), true, false),
+                    );
+                }
             }
         }
         c.compare(&["grep", "-Fc", "a", "in"]);
@@ -1689,7 +1717,7 @@ fn text_limit() {
     c.put([b"a\n".repeat(65536).as_slice(), b"ax\0last\n"].concat());
     for flag in ["-c", "-Fc"] {
         c.compare(&["grep", flag, "a", "in"]);
-        expect(c.j(&["batch", "grep", flag, "a", "in"]), 2, b"");
+        c.fast_on_file(&["grep", flag, "a"]);
     }
 }
 #[test]
@@ -1706,7 +1734,7 @@ fn sparse_grep_validates_last_block_before_printing() {
         c.put(&data);
         for flag in ["-F", "-Fn", "-nF", "-x", "-i"] {
             if binary {
-                expect(c.j(&["batch", "grep", flag, "abcdefgh", "in"]), 2, b"");
+                c.fast_on_file(&["grep", flag, "abcdefgh"]);
                 c.compare(&["grep", flag, "abcdefgh", "in"]);
             } else {
                 c.fast_on_file(&["grep", flag, "abcdefgh"]);

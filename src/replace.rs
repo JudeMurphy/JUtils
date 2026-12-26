@@ -10,14 +10,26 @@ use std::{
     path::Path,
 };
 
+// macOS keeps these root aliases on its system volume. Resolve no user links.
+fn physical(path: &Path, flags: i32) -> io::Result<File> {
+    let mapped;
+    let path = if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
+        mapped = Path::new("/private").join(path.strip_prefix("/").unwrap());
+        &mapped
+    } else {
+        path
+    };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+}
+
 fn open(path: &Path) -> io::Result<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::other("expected a regular file, not a link"));
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+    let f = physical(path, 0)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
@@ -85,6 +97,9 @@ fn same_version(a: &Metadata, b: &Metadata) -> bool {
 }
 
 pub(super) fn run(args: &[OsString]) -> io::Result<()> {
+    if args.is_empty() {
+        return multi();
+    }
     let (path, args) = args
         .split_first()
         .ok_or_else(|| io::Error::other("missing file"))?;
@@ -98,9 +113,23 @@ fn apply(
     args: &[OsString],
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    prepare(path, all, rules(args)?)?.commit(before_commit)
+}
+fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
     let mut file = open(path)?;
     file.try_lock()?;
+    use std::os::macos::fs::MetadataExt as _;
     let original = file.metadata()?;
+    // Do not copy a flag that would keep us from exchanging or removing the temporary file.
+    if original.st_flags()
+        & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
+        != 0
+    {
+        return Err(io::Error::other(
+            "refusing an immutable or append-only file",
+        ));
+    }
+
     if original.nlink() != 1 {
         return Err(io::Error::other("refusing a file with multiple hard links"));
     }
@@ -109,7 +138,7 @@ fn apply(
     if text.contains('\0') {
         return Err(io::Error::other("file contains NUL"));
     }
-    let edits = rules(args)?;
+
     let mut spans = Vec::new();
     for (index, (old, new)) in edits.iter().enumerate() {
         let first = spans.len();
@@ -133,7 +162,7 @@ fn apply(
                 })
                 .collect::<Vec<_>>();
             let lines = if lines.is_empty() {
-                "none".to_string()
+                format!("none, closest line {}", closest(&text, old))
             } else {
                 lines.join(", ")
             };
@@ -147,41 +176,177 @@ fn apply(
     if spans.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(io::Error::other("overlapping replacements"));
     }
-    // Compare the combined output, since neighboring edits can cancel each other.
+
+    let mut changed = String::with_capacity(text.len());
+    let mut lines = Vec::new();
     let mut cursor = 0;
-    let rest = spans
-        .iter()
-        .try_fold(text.as_str(), |rest, &(start, end, new)| {
-            let tail = if rest.len() == text.len() - cursor {
-                &text[start..]
-            } else {
-                rest.strip_prefix(&text[cursor..start])?
-            };
-            cursor = end;
-            tail.strip_prefix(new)
-        });
-    if rest.is_some_and(|tail| tail.len() == text.len() - cursor) {
-        return Ok(());
+    let mut line = 1;
+    for (start, end, new) in spans {
+        let leading = &text[cursor..start];
+        changed.push_str(leading);
+        line += memchr::memchr_iter(b'\n', leading.as_bytes()).count();
+        changed.push_str(new);
+        let first = line;
+        line += memchr::memchr_iter(b'\n', new.as_bytes()).count();
+        lines.push((first, line));
+        cursor = end;
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut out = io::BufWriter::new(&mut tmp);
-        let mut cursor = 0;
-        for (at, end, new) in spans {
-            out.write_all(&text.as_bytes()[cursor..at])?;
-            out.write_all(new.as_bytes())?;
-            cursor = end;
+    changed.push_str(&text[cursor..]);
+    Ok(Plan {
+        path,
+        file,
+        original,
+        text,
+        changed,
+        lines,
+    })
+}
+struct Plan<'a> {
+    path: &'a Path,
+    file: File,
+    original: Metadata,
+    text: String,
+    changed: String,
+    lines: Vec<(usize, usize)>,
+}
+impl Plan<'_> {
+    fn check(&self) -> io::Result<()> {
+        if !same_file(&self.original, &self.path.symlink_metadata()?) {
+            return Err(io::Error::other("input changed during replacement"));
         }
-        out.write_all(&text.as_bytes()[cursor..])?;
-        out.flush()?;
+        Ok(())
     }
-    publish(path, &file, &original, &text, tmp, before_commit)
+    fn commit(&self, before_commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        if self.text == self.changed {
+            return Ok(());
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = physical(parent, libc::O_DIRECTORY)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(self.changed.as_bytes())?;
+        publish(
+            &directory,
+            self.path,
+            &self.file,
+            &self.original,
+            &self.text,
+            tmp,
+            before_commit,
+        )
+    }
+    fn report(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.text == self.changed {
+            return Ok(());
+        }
+        let mut spans = self.lines.iter().peekable();
+        let mut end = 0;
+        for (index, line) in self.changed.split('\n').enumerate() {
+            let num = index + 1;
+            while let Some(&&(a, b)) = spans.peek() {
+                if a > num + 2 {
+                    break;
+                }
+                end = end.max(b + 2);
+                spans.next();
+            }
+            if num <= end {
+                writeln!(out, "{}:{num}:{line}", self.path.display())?
+            }
+        }
+        Ok(())
+    }
 }
 
+fn multi() -> io::Result<()> {
+    let input: serde_json::Value = serde_json::from_reader(io::stdin().lock())?;
+    let groups = input
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| io::Error::other("expected a nonempty array of {path, edits}"))?;
+    let mut plans = Vec::new();
+    for group in groups {
+        let fail = || io::Error::other("expected {path, edits:[{old,new}]}");
+        let path = Path::new(group["path"].as_str().ok_or_else(fail)?);
+        if group.as_object().is_none_or(|m| m.len() != 2) {
+            return Err(fail());
+        }
+        let edits = group["edits"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(fail)?
+            .iter()
+            .map(|e| {
+                let old = e["old"].as_str().ok_or_else(fail)?;
+                let new = e["new"].as_str().ok_or_else(fail)?;
+                if e.as_object().is_none_or(|m| m.len() != 2)
+                    || old.is_empty()
+                    || old.contains('\0')
+                    || new.contains('\0')
+                {
+                    return Err(fail());
+                }
+                Ok((old.to_owned(), new.to_owned()))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        plans.push(
+            prepare(path, false, edits)
+                .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
+        );
+    }
+    for plan in &plans {
+        plan.check()?
+    }
+    for (i, plan) in plans.iter().enumerate() {
+        plan.commit(|| Ok(())).map_err(|e| {
+            let finished = plans[..i]
+                .iter()
+                .filter(|p| p.text != p.changed)
+                .map(|p| p.path.display().to_string())
+                .collect::<Vec<_>>();
+            io::Error::other(format!(
+                "{}: {e}, already replaced: {finished:?}",
+                plan.path.display()
+            ))
+        })?;
+    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for plan in &plans {
+        plan.report(&mut out)?;
+    }
+    out.flush()
+}
+
+fn closest(text: &str, old: &str) -> usize {
+    let target = old
+        .lines()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(old)
+        .trim();
+    let mut best = (0, 1);
+    for (i, line) in text.lines().enumerate() {
+        let candidate = line.trim();
+        let prefix = target
+            .bytes()
+            .zip(candidate.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = target
+            .bytes()
+            .rev()
+            .zip(candidate.bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let score = (prefix + suffix) * 100 / (target.len().max(candidate.len()) + 1);
+        if score > best.0 {
+            best = (score, i + 1)
+        }
+    }
+    best.1
+}
 // fcopyfile may skip metadata that the caller cannot set. Compare the two
 // descriptors before publication, including the binary ACL, UID, GID and flags.
 fn security(file: &File) -> io::Result<Vec<u32>> {
@@ -257,6 +422,7 @@ fn metadata_matches(a: &File, b: &File) -> io::Result<bool> {
 }
 
 fn publish(
+    directory: &File,
     path: &Path,
     file: &File,
     original: &Metadata,
@@ -264,17 +430,7 @@ fn publish(
     mut tmp: tempfile::NamedTempFile,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::os::macos::fs::MetadataExt as _;
     use std::os::unix::fs::FileExt;
-    // Do not copy a flag that would keep us from exchanging or removing the temporary file.
-    if original.st_flags()
-        & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
-        != 0
-    {
-        return Err(io::Error::other(
-            "refusing an immutable or append-only file",
-        ));
-    }
     let ready = tmp.as_file();
     ready.try_lock()?;
     let written = ready.metadata()?.modified()?;
@@ -296,11 +452,14 @@ fn publish(
         return Err(io::Error::other("cannot preserve file metadata"));
     }
     let candidate = ready.metadata()?;
-    let dest = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    let temp = std::ffi::CString::new(tmp.path().as_os_str().as_encoded_bytes())?;
+    let fd = directory.as_raw_fd();
+    let dest = std::ffi::CString::new(path.file_name().unwrap().as_encoded_bytes())?;
+    let temp = std::ffi::CString::new(tmp.path().file_name().unwrap().as_encoded_bytes())?;
     let swap = || {
         // SAFETY: both C strings remain valid through this atomic exchange.
-        if unsafe { libc::renamex_np(temp.as_ptr(), dest.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        if unsafe { libc::renameatx_np(fd, temp.as_ptr(), fd, dest.as_ptr(), libc::RENAME_SWAP) }
+            == 0
+        {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -592,6 +751,31 @@ fn held_writer_changes_bytes_after_last_check() -> io::Result<()> {
         );
         assert_eq!(fs::read(&path)?, value);
         assert_eq!(path.metadata()?.ino(), writer.metadata()?.ino());
+    }
+    Ok(())
+}
+#[test]
+fn randomized_edits_use_original_offsets() -> io::Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut seed = 111u32;
+    for i in 0..3000 {
+        // A concurrently forked child may still hold the previous inode until exec.
+        let p = d.path().join(i.to_string());
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let pad = "λ\r\n".repeat((seed % 11) as usize);
+        let before = format!("{pad}<a>{pad}<b>{i}");
+        std::fs::write(&p, &before)?;
+        let edits = vec![
+            ("<b>".into(), pad.clone()),
+            ("<a>".into(), format!("<b>{seed}")),
+        ];
+        let plan = prepare(&p, false, edits)?;
+        assert_eq!(plan.changed, format!("{pad}<b>{seed}{pad}{pad}{i}"));
+        if i % 100 == 0 {
+            plan.commit(|| Ok(()))?;
+            assert_eq!(std::fs::read_to_string(&p)?, plan.changed);
+        }
+        std::fs::remove_file(&p)?;
     }
     Ok(())
 }

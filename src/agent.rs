@@ -1,14 +1,17 @@
-//! One permission domain per stdio session. No socket, shell or native fallback.
+//! One permission domain per stdio session. No socket or shell. Native fallbacks take only validated reads.
 const SESSION: bool = true;
 const EMBEDDED: bool = false;
 mod alternatives;
 mod bridge;
+pub mod changes;
 pub mod context;
 mod diff;
 mod excerpts;
+pub mod failures;
 mod files;
 mod index;
 mod mcp;
+mod native_read;
 mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
@@ -81,6 +84,7 @@ fn result(code: u8, buf: &[u8]) -> Value {
 }
 
 struct Session {
+    trusted_mcp: bool,
     index: index::Index,
     git: Option<session_git::Git>,
     jobs: usize,
@@ -90,6 +94,7 @@ impl Session {
     fn new(jobs: Option<usize>, git: Option<session_git::Git>) -> Self {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         Self {
+            trusted_mcp: false,
             index: index::Index::default(),
             git,
             jobs: jobs.unwrap_or_else(|| (cores / 2).clamp(1, 4)).min(cores),
@@ -117,6 +122,7 @@ impl Session {
         out.0.clear();
         let read = match tool {
             "understand" => return self.context_row(args, false).unwrap_or_else(failure),
+            "git" if self.trusted_mcp => return failure("use a dedicated MCP tool"),
             "git" if args.first() == Some(&"impact") => {
                 return self.context_row(&args[1..], true).unwrap_or_else(failure);
             }
@@ -130,7 +136,9 @@ impl Session {
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
             | "rev" | "comm" | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename"
-            | "dirname" => files::run(tool, args, true, out),
+            | "dirname" => {
+                files::run(tool, args, true, out).or_else(|| native_read::run(tool, args, out))
+            }
             _ => None,
         };
         match read {
@@ -343,12 +351,13 @@ fn serve(session: &Session, protocol: bool) -> io::Result<()> {
 fn start() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let mut mcp = false;
+    let mut trusted = false;
     let mut git = None;
     let mut root = None;
     let mut jobs = None;
     let invalid = || {
         io::Error::other(
-            "usage: jutils-agent [--root DIR] [--jobs 1..4] [--mcp | --git /absolute/path/to/git]",
+            "usage: jutils-agent [--root DIR] [--jobs 1..4] [--mcp [--trusted-git] | --git /absolute/path/to/git]",
         )
     };
     while let Some(arg) = args.next() {
@@ -362,6 +371,7 @@ fn start() -> io::Result<()> {
                 return Ok(());
             }
             Some("--mcp") if !mcp && git.is_none() => mcp = true,
+            Some("--trusted-git") if mcp && !trusted => trusted = true,
             Some("--root") if root.is_none() => root = Some(args.next().ok_or_else(invalid)?),
             Some("--git") if !mcp && git.is_none() => {
                 let path = PathBuf::from(args.next().ok_or_else(invalid)?);
@@ -381,13 +391,17 @@ fn start() -> io::Result<()> {
             _ => return Err(invalid()),
         }
     }
+    if trusted {
+        git = Some(session_git::Git::new("/usr/bin/git".into()));
+    }
     if let Some(path) = root {
         env::set_current_dir(path)?;
     }
     if env::var_os("COMMAND_MODE").is_some() {
         return Err(io::Error::other("COMMAND_MODE must be unset"));
     }
-    let session = Session::new(jobs, git);
+    let mut session = Session::new(jobs, git);
+    session.trusted_mcp = trusted;
     serve(&session, mcp)
 }
 

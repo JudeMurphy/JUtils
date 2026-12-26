@@ -71,7 +71,7 @@ jutils pipe nl -ba src/main.rs :: sed -n 40,60p
 jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 ```
 
-Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. In UTF-8 locales a batch refuses invalid text, NUL bytes and case-insensitive grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
+Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. For unsupported locale and binary grep shapes, batch delegates approved forms to native grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
 Standalone calls can delegate to native tools and execute side effects. Keep Git and writes outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
 
@@ -80,3 +80,17 @@ Standalone calls can delegate to native tools and execute side effects. Keep Git
 With captured output use `LC_ALL=C ~/.local/bin/jutils batch grep -nE '^Error|failed' log ::: sed -n '1,3p;7p' log ::: shasum -a 256 log ::: head -6 log ::: tail -1 log ::: wc -l log other ::: ls -t src`. Each read also works in the agent and `jutils_read` with physical in-root paths. A nonzero status stops the CLI batch. Use standalone commands for complex EREs, long listings or paths that need native fallback.
 
 Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD NEW` separately. The original text must match exactly once unless `--all` follows FILE. Never send a replacement to batch, the agent or MCP. See [CLI details](references/cli.md).
+
+Project queries respect .gitignore. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. Search-many reports oversized inputs at line zero. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
+
+Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Use jutils_read in MCP. The first nonzero CLI stage stops the batch. No writes or shell programs.
+
+Use `jutils replace < edits.json` for multiple files. Input example
+`[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
+Each old value must appear exactly once in the original and spans cannot overlap. Locks and all matches are checked before publication. Each file is exchanged atomically. An interruption or I/O failure during publication can leave a completed prefix. Inspect the files before retrying. Success prints new lines with two lines of context. CLI only.
+
+In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porcelain v2 status, staged and unstaged diffs. Use the indicated Git command to expand shortened patches. Untracked files appear by name. MCP exposes `jutils_changes` with an optional relative root only on a trusted Git server.
+
+On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rescans text on changes, including rewrites and rotation. CLI only.
+
+Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.

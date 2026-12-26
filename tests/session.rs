@@ -901,3 +901,94 @@ fn shared_reads_never_expose_replace_or_paths_outside_root() {
         b"first\nnext\n"
     );
 }
+
+#[test]
+fn native_batch_uses_physical_inputs_and_preserves_labels() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("a"), "Hello\nthere\n").unwrap();
+    fs::write(tmp.path().join("b"), "Hello\n").unwrap();
+    symlink("a", tmp.path().join("outside")).unwrap();
+    let mut c = Client::new(tmp.path(), &[]);
+    let rows = c.read(json!([
+        ["grep", "-nEi", "^hello", "a", "b"],
+        ["cat", "a", "b"],
+        ["sed", "-n", "1,2p", "a", "b"],
+        ["cat", "a", "outside"],
+        ["sed", "-n", "1wbad", "a"],
+        ["ls", "-la", "."]
+    ]));
+    assert_eq!(rows[0]["out"], "a:1:Hello\nb:1:Hello\n", "{rows}");
+    assert_eq!(rows[1]["out"], "Hello\nthere\nHello\n");
+    assert_eq!(rows[2]["out"], "Hello\nthere\n");
+    for i in [3, 4] {
+        assert_eq!(rows[i]["status"], 2);
+    }
+    assert_eq!(rows[5]["status"], 0);
+    assert!(!tmp.path().join("bad").exists());
+}
+
+#[test]
+fn dedicated_mcp_tools_keep_edits_out_of_the_server() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("tests.log"),
+        "test bad ... FAILED\ntest result: FAILED.\n",
+    )
+    .unwrap();
+    fs::write(root.join("module.rs"), "fn entry() {}").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("/usr/bin/git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut c = Client::new(root, &["--mcp", "--trusted-git"]);
+    let req = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    c.send(req("initialize", json!({"protocolVersion":"2025-06-18"})));
+    c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    for (name, args, expected) in [
+        (
+            "jutils_search_many",
+            json!({"terms":["entry"]}),
+            "module.rs:1:",
+        ),
+        ("jutils_changes", json!({}), "branch.oid"),
+        ("jutils_impact", json!({}), "module.rs"),
+        (
+            "jutils_failures",
+            json!({"path":"tests.log"}),
+            "test bad ... FAILED",
+        ),
+    ] {
+        let r = c.send(req("tools/call", json!({"name":name,"arguments":args})));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+    let r = c.send(req(
+        "tools/call",
+        json!({"name":"jutils_replace","arguments":{}}),
+    ));
+    assert_eq!(r["error"]["code"], -32602);
+}

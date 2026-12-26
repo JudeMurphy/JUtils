@@ -31,7 +31,7 @@ Use JUtils for read-only file work, always with LC_ALL=C in front.
 Use the normal tool when JUtils refuses a command.
 ```
 
-The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_read` for grouped reads and `jutils_understand` to find a symbol, its callers and likely tests. It cannot change files, run Git or open a shell. There is also a [skill](.agents/skills/jutils/SKILL.md) for Codex and Claude Code.
+The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_read` for grouped reads and `jutils_understand` to find a symbol, its callers and likely tests. It also offers `jutils_search_many` and, for a trusted checkout launched with `--mcp --trusted-git`, `jutils_impact`. It cannot edit files or open a shell. There is also a [skill](.agents/skills/jutils/SKILL.md) for Codex and Claude Code.
 
 ## How it compares
 
@@ -155,7 +155,17 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 
 ## Limits
 - macOS and GNU head read the first line faster, by less than 1 ms.
-- Unsupported forms may call the system utility. A batch refuses unsupported stages.
+- Unsupported forms may call the system utility. A batch can use native head, tail, cat, wc, grep, ls and numeric sed -n ranges over multiple files. It rejects arbitrary scripts and writers.
 - Exact replacement is a standalone write. [Read the file safety limits](docs/guide.md#replace-exact-text-with-the-standalone-cli) before editing.
 
 [Command guide](docs/guide.md) · [Agent workflows](docs/agent-commands.md) · [Earlier benchmarks](docs/benchmarks.md) · [Verification](docs/guide.md#verification)
+
+Use `jutils replace < edits.json` for multiple files. Input example
+`[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
+Each old value must appear exactly once in the original and spans cannot overlap. Locks and all matches are checked before publication. Each file is exchanged atomically. An interruption or I/O failure during publication can leave a completed prefix. Inspect the files before retrying. Success prints new lines with two lines of context. CLI only.
+
+In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porcelain v2 status, staged and unstaged diffs. Use the indicated Git command to expand shortened patches. Untracked files appear by name. MCP exposes `jutils_changes` with an optional relative root only on a trusted Git server.
+
+On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rescans text on changes, including rewrites and rotation. CLI only.
+
+Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Error lines printed by a test are left out once the final summary of that runner follows. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.

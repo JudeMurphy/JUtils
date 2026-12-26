@@ -1,0 +1,413 @@
+//! Physical reads. Use Git's ignore parser against an empty private index so
+//! tracked generated files obey the same exclusions as untracked files.
+use super::*;
+use serde_json::json;
+use std::{process::Command, thread};
+
+const MAX_FILE: u64 = 2 << 20;
+pub(crate) fn private(p: &str) -> bool {
+    p.split('/').any(|part| {
+        let n = part.to_ascii_lowercase();
+        n.starts_with(".env")
+            || n.starts_with(".tabl_runtime_env")
+            || matches!(
+                n.as_str(),
+                ".git"
+                    | ".ssh"
+                    | "keys"
+                    | "id_rsa"
+                    | "id_ed25519"
+                    | "credentials.json"
+                    | "secrets.json"
+            )
+            || [
+                ".p8",
+                ".pem",
+                ".key",
+                ".p12",
+                ".pfx",
+                ".keystore",
+                ".jks",
+                ".mobileprovision",
+            ]
+            .iter()
+            .any(|e| n.ends_with(e))
+    })
+}
+fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
+    validate_root(root)?;
+    open(Path::new(root), true)?;
+    if private(root) {
+        return Err(io::Error::other("private path"));
+    }
+    let scratch = tempfile::tempdir()?;
+    for d in ["objects", "refs"] {
+        std::fs::create_dir(scratch.path().join(d))?;
+    }
+    std::fs::write(scratch.path().join("HEAD"), "ref: refs/heads/main\n")?;
+    let mut git = Command::new("/usr/bin/git");
+    git.env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["--no-optional-locks", "--literal-pathspecs", "--git-dir"])
+        .arg(scratch.path())
+        .args([
+            "--work-tree",
+            ".",
+            "ls-files",
+            "--others",
+            "-z",
+            "--exclude-per-directory=.gitignore",
+        ]);
+    for d in EXCLUDED.iter().copied().chain([
+        "build",
+        "derivedData",
+        "DerivedData",
+        "Pods",
+        ".gradle",
+        "coverage",
+        "vendor",
+        "out",
+        ".cache",
+        ".turbo",
+        ".swiftpm",
+    ]) {
+        git.arg(format!("--exclude={d}/"));
+    }
+    let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
+    if explicit {
+        git.current_dir(root);
+    }
+    let output = git
+        .arg("--")
+        .arg(if explicit { "." } else { root })
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(io::Error::other("cannot enumerate project files"));
+    }
+    let mut paths = Vec::new();
+    for raw in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let p = std::str::from_utf8(raw).map_err(|_| io::Error::other("non-UTF8 project path"))?;
+        if private(p)
+            || p.ends_with('/')
+            || p.contains(".min.")
+            || p.ends_with(".map")
+            || p.ends_with(".bundle.js")
+        {
+            continue;
+        }
+        let ext = p.rsplit('.').next().unwrap_or("");
+        if source
+            && !(symbols::supported(p)
+                || matches!(
+                    ext,
+                    "vue"
+                        | "swift"
+                        | "kt"
+                        | "kts"
+                        | "java"
+                        | "m"
+                        | "mm"
+                        | "h"
+                        | "cpp"
+                        | "c"
+                        | "go"
+                        | "rb"
+                        | "svelte"
+                        | "sh"
+                        | "cs"
+                        | "html"
+                ))
+        {
+            continue;
+        }
+        paths.push(if explicit {
+            Path::new(root).join(p)
+        } else {
+            PathBuf::from(p)
+        });
+    }
+    paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    Ok(paths)
+}
+fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
+    let file = match open(p, false) {
+        Ok(f) => f,
+        Err(e) => {
+            if p.is_symlink() {
+                return Ok(Some("link"));
+            }
+            return Err(e.into());
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(Some("special"));
+    }
+    if meta.len() > MAX_FILE {
+        return Ok(Some("size"));
+    }
+    data.clear();
+    file.take(MAX_FILE + 1).read_to_end(data)?;
+    if data.len() as u64 > MAX_FILE {
+        return Ok(Some("size"));
+    }
+    if memchr(0, data).is_some() {
+        return Ok(Some("binary"));
+    }
+    // Only a leading comment can declare a generated file.
+    for raw in data[..data.len().min(512)].split(|&b| b == b'\n') {
+        let line = raw.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(comment) = [b"//".as_slice(), b"#", b"/*", b"*", b"<!--"]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(*prefix))
+        else {
+            break;
+        };
+        let text = comment.trim_ascii_start();
+        if [
+            b"@generated".as_slice(),
+            b"Code generated ",
+            b"automatically generated by ",
+            b"AUTO-GENERATED",
+            b"This file was automatically generated by ",
+            b"This file is automatically generated by ",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        {
+            return Ok(Some("generated"));
+        }
+    }
+    Ok(None)
+}
+// Bound the open descriptors and raw input independently of repository size.
+fn scan<T: Send>(
+    paths: &[PathBuf],
+    visit: impl Fn(&Path, &[u8]) -> io::Result<T> + Sync,
+    mut emit: impl FnMut(&Path, Result<T, &'static str>) -> io::Result<()>,
+) -> io::Result<()> {
+    let count = if paths.len() < 64 {
+        1
+    } else {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    };
+    thread::scope(|scope| {
+        let mut receivers = Vec::new();
+        for i in 0..count {
+            let (tx, rx) = std::sync::mpsc::sync_channel(4);
+            receivers.push(rx);
+            let visit = &visit;
+            thread::Builder::new().spawn_scoped(scope, move || {
+                let mut buf = Vec::new();
+                for p in paths.iter().skip(i).step_by(count) {
+                    let row = read(p, &mut buf).and_then(|reason| match reason {
+                        Some(s) => Ok(Err(s)),
+                        None => visit(p, &buf).map(Ok),
+                    });
+                    if tx.send(row).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        }
+        for (i, p) in paths.iter().enumerate() {
+            emit(p, receivers[i % count].recv().map_err(io::Error::other)??)?;
+        }
+        Ok(())
+    })
+}
+pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Result<u8> {
+    let machine = aho_corasick::AhoCorasick::builder()
+        .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+        .build(keys)
+        .map_err(io::Error::other)?;
+    let mut hit = false;
+    let mut skipped = std::collections::BTreeMap::new();
+    scan(
+        &paths(root, false)?,
+        |path, data| {
+            let mut bytes = Vec::new();
+            if machine.is_match(data) {
+                let doc = Document {
+                    path: path.to_owned(),
+                    data: data.to_vec(),
+                    ..Default::default()
+                };
+                doc.name(true)?;
+                doc.matching_lines(|s| machine.find(s).map(|x| x.start()), &mut bytes)?;
+            }
+            Ok(bytes)
+        },
+        |path, result| {
+            match result {
+                Ok(bytes) => {
+                    hit |= !bytes.is_empty();
+                    out.write_all(&bytes)?;
+                }
+                Err(reason) => {
+                    *skipped.entry(reason).or_insert(0usize) += 1;
+                    // Name only text that a reader could expect to find here.
+                    match reason {
+                        "size" => writeln!(out, "{}:0:skipped (>2 MiB)", path.display())?,
+                        "generated" => writeln!(out, "{}:0:skipped (generated)", path.display())?,
+                        _ => (),
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if !skipped.is_empty() {
+        let counts: Vec<_> = skipped.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        writeln!(out, "{root}:0:skipped ({})", counts.join(", "))?;
+    }
+    Ok(u8::from(!hit))
+}
+
+impl Index {
+    pub fn with_sources<T>(
+        &self,
+        root: &str,
+        queries: &[&str],
+        changes: &[(String, usize, usize)],
+        run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let paths = paths(root, true)?;
+        let mut cache = self
+            .1
+            .lock()
+            .map_err(|_| io::Error::other("index unavailable"))?;
+        let mut previous = std::mem::take(&mut cache.files)
+            .into_iter()
+            .map(|d| (d.path.clone(), d))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut skipped = Vec::new();
+        let mut literal_only = Vec::new();
+        let mut lexical =
+            std::collections::HashMap::<String, serde_json::Map<String, serde_json::Value>>::new();
+        let mut parsed = 0;
+        let mut binary = 0;
+        let mut budget = 32usize << 20;
+        let mut parse_bytes = if !changes.is_empty() {
+            MAX_TEXT
+        } else if paths.len() > 128 {
+            192 << 10
+        } else {
+            MAX_TEXT
+        };
+        let filters: Vec<_> = queries
+            .iter()
+            .copied()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s, Finder::new(s)))
+            .collect();
+        let mut changed = std::collections::HashSet::new();
+        for (path, _, _) in changes {
+            changed.insert(path.as_str());
+        }
+        scan(
+            &paths,
+            |path, data| {
+                let name = path.to_str().unwrap();
+                let mut hits = Vec::new();
+                for (q, finder) in &filters {
+                    let mut offset = 0;
+                    let mut line = 1;
+                    let mut numbers = Vec::new();
+                    while let Some(i) = finder.find(&data[offset..]) {
+                        line += memchr_iter(b'\n', &data[offset..offset + i]).count();
+                        numbers.push(line);
+                        offset += i;
+                        if let Some(n) = memchr(b'\n', &data[offset..]) {
+                            offset += n + 1;
+                            line += 1
+                        } else {
+                            break;
+                        }
+                    }
+                    if !numbers.is_empty() {
+                        hits.push((*q, numbers))
+                    }
+                }
+                let selected = paths.len() <= 128
+                    || changed.contains(name)
+                    || !hits.is_empty()
+                    || filters.iter().any(|(q, _)| {
+                        q.contains(' ')
+                            && q.split_whitespace()
+                                .all(|term| memchr::memmem::find(data, term.as_bytes()).is_some())
+                    });
+                Ok((hits, selected.then(|| data.to_vec())))
+            },
+            |path, result| {
+                let name = path.to_str().unwrap();
+                let (hits, data) = match result {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        binary += usize::from(reason == "binary");
+                        skipped.push(name.to_owned());
+                        return Ok(());
+                    }
+                };
+                let hits_empty = hits.is_empty();
+                for (q, lines) in hits {
+                    lexical
+                        .entry(q.to_owned())
+                        .or_default()
+                        .insert(name.to_owned(), json!(lines));
+                }
+                let Some(data) = data else { return Ok(()) };
+                if !symbols::supported(name) || data.len() > parse_bytes {
+                    if !hits_empty || changed.contains(name) {
+                        literal_only.push(name.to_string())
+                    }
+                    return Ok(());
+                }
+                parse_bytes -= data.len();
+                let symbols = if let Some(old) = previous.remove(path).filter(|d| d.data == data) {
+                    old.symbols.unwrap()
+                } else {
+                    let Ok(s) = symbols::parse(name, &data) else {
+                        skipped.push(name.to_owned());
+                        return Ok(());
+                    };
+                    parsed += 1;
+                    Box::new(s)
+                };
+                if let Some(rem) = budget.checked_sub(symbols.weight()) {
+                    budget = rem;
+                    cache.files.push(Document {
+                        path: path.to_path_buf(),
+                        data,
+                        symbols: Some(symbols),
+                        ..Default::default()
+                    });
+                } else {
+                    skipped.push(name.to_owned())
+                }
+                Ok(())
+            },
+        )?;
+        let inputs = cache
+            .files
+            .iter()
+            .map(|d| symbols::Source {
+                path: d.path.to_str().unwrap(),
+                data: &d.data,
+                symbols: d.symbols.as_deref().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let stats = json!({"sources":inputs.len(),"scanned":paths.len(),"parsed":parsed,"binary_skipped":binary,"root":root,"skipped":skipped,"literal_only":literal_only,"excluded_dirs":EXCLUDED});
+        run(&mut Sources {
+            inputs,
+            stats,
+            lexical,
+        })
+    }
+}

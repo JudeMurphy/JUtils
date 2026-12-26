@@ -11,6 +11,7 @@ mod alternatives;
 mod diff;
 mod files;
 mod mutations;
+mod native_read;
 mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
@@ -21,6 +22,8 @@ mod replace;
 mod sha256;
 mod stdio;
 mod streams;
+#[cfg(target_os = "macos")]
+mod wait;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -30,11 +33,16 @@ use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
-       jutils impact --git /path/to/git [--root DIR] [--full] [QUERY]
+       jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
+       jutils wait [--timeout MS] file PATH | text PATH TEXT | pid PID
+       jutils failures LOG  (Jest, Playwright, pytest, cargo, Gradle)
+       jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
+       jutils replace < edits.json  (array of {path, edits: [{old, new}]})
        jutils replace FILE [--all] [--files OLD NEW ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
+       Batch supports multiple files for head tail grep wc ls cat and sed -n ranges.
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
@@ -662,6 +670,40 @@ fn main() -> ExitCode {
     let args: Vec<_> = argv.collect();
     let prefix = match tool {
         #[cfg(target_os = "macos")]
+        "wait" if !gnu => return wait::command(&args),
+        #[cfg(target_os = "macos")]
+        "failures" | "changes" | "replace" if !gnu && args.len() == 1 && args[0] == "--help" => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(target_os = "macos")]
+        "failures" if !gnu && args.len() == 1 => {
+            return match args[0]
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid log path"))
+                .and_then(jcore::failures::command)
+                .and_then(|s| io::stdout().write_all(s.as_bytes()))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("jutils failures: {e}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        #[cfg(target_os = "macos")]
+        "changes" if !gnu && args.is_empty() => {
+            return match jcore::changes::summary(".")
+                .and_then(|s| io::stdout().write_all(s.as_bytes()))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("jutils changes: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(target_os = "macos")]
         "replace" if !gnu => {
             return match replace::run(&args) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -955,7 +997,8 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
         #[cfg(target_os = "macos")]
         let result = result
             .or_else(|| records::batch_text(tool, argv, out))
-            .or_else(|| descriptor_stage(tool, argv));
+            .or_else(|| descriptor_stage(tool, argv))
+            .or_else(|| native_read::run(tool, argv, out));
         let Some(status) = result else {
             eprintln!(
                 "jutils: batch stage {} unavailable, run this command separately",
@@ -1174,8 +1217,14 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
     for tail in [b'\0', 0xff] {
         std::fs::write(&path, [b'h', b'i', b't', b'\n', tail]).unwrap();
         out.clear();
-        let want = std::process::Command::new("/usr/bin/grep").args(args).output().unwrap();
+        let want = std::process::Command::new("/usr/bin/grep")
+            .args(args)
+            .output()
+            .unwrap();
         let code = grep_or_native(&args, false, &mut out).unwrap().unwrap();
-        assert_eq!((Some(i32::from(code)), &out), (want.status.code(), &want.stdout));
+        assert_eq!(
+            (Some(i32::from(code)), &out),
+            (want.status.code(), &want.stdout)
+        );
     }
 }
