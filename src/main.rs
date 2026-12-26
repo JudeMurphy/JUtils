@@ -21,6 +21,8 @@ mod regions;
 #[cfg(target_os = "macos")]
 mod replace;
 #[cfg(target_os = "macos")]
+mod run;
+#[cfg(target_os = "macos")]
 mod sha256;
 mod sorted;
 #[cfg(target_os = "macos")]
@@ -42,6 +44,8 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils search-many [--root DIR] TEXT ...
        jutils wait [--timeout MS] [--tail N] file PATH | text PATH TEXT | pid PID
        jutils grep [-nFEiw] --block TEXT FILE ...  (each hit with its function, 400 lines at most)
+       jutils run [--log NEW_FILE] COMMAND [ARG ...]  (whole output in a log; answers with
+       failures, last lines, exit code and time, and returns the exit code of COMMAND)
        jutils failures LOG  (Jest, Playwright, pytest, cargo, Gradle)
        jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
@@ -758,6 +762,8 @@ fn main() -> ExitCode {
     let prefix = match tool {
         #[cfg(target_os = "macos")]
         "wait" if !gnu => return wait::command(&args),
+        #[cfg(target_os = "macos")]
+        "run" if !gnu => return run::command(&args),
         #[cfg(target_os = "macos")]
         "failures" | "changes" | "replace" if !gnu && args.len() == 1 && args[0] == "--help" => {
             println!("{HELP}");
