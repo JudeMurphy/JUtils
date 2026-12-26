@@ -50,6 +50,10 @@ pub fn read(
     let (&tool, args) = argv.split_first()?;
     let mut out = Buffer::default();
     let code = if tool == "jutils" && args.first() == Some(&"batch") {
+        // Filters after :: belong to the CLI.
+        if args.contains(&"::") {
+            return None;
+        }
         for stage in args[1..].split(|s| *s == ":::") {
             // The CLI runs all stages and names the failed one on stderr.
             if one(cwd, stage, c, &mut out, &mut None)? != 0 {

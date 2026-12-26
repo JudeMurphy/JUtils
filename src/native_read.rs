@@ -121,8 +121,8 @@ fn operands(tool: &str, args: &[&str]) -> Option<(usize, bool)> {
     Some((n, list || !hide && (force || paths.len() > 1)))
 }
 
-pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
-    let program = match tool {
+fn program(tool: &str) -> Option<&'static str> {
+    Some(match tool {
         "head" => "/usr/bin/head",
         "tail" => "/usr/bin/tail",
         "wc" => "/usr/bin/wc",
@@ -131,24 +131,37 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
         "sed" => "/usr/bin/sed",
         "ls" => "/bin/ls",
         _ => return None,
-    };
-    let (n, labels) = operands(tool, args)?;
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).env_remove("GREP_OPTIONS");
+    })
+}
+
+/// The native command for an approved read. A missing name stays in, the tool reports it.
+pub(crate) fn command(tool: &str, args: &[&str]) -> Option<Command> {
+    let (n, _) = operands(tool, args)?;
+    if args[n..].iter().any(|p| {
+        std::fs::metadata(p)
+            .is_ok_and(|m| files::on_devfs(&m) != Some(false) || (!m.is_file() && tool != "ls"))
+    }) {
+        return None;
+    }
+    let mut cmd = Command::new(program(tool)?);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .env_remove("GREP_OPTIONS");
+    Some(cmd)
+}
+
+pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     if !crate::SESSION {
-        if args[n..].iter().any(|p| {
-            std::fs::metadata(p).map_or(false, |m| {
-                files::on_devfs(&m) != Some(false) || (!m.is_file() && tool != "ls")
-            })
-        }) {
-            return None;
-        }
+        let mut cmd = command(tool, args)?;
         return Some(
             out.flush()
-                .and_then(|_| cmd.args(args).status())
+                .and_then(|_| cmd.status())
                 .map(|s| s.code().unwrap_or(2) as u8),
         );
     }
+    let mut cmd = Command::new(program(tool)?);
+    let (n, labels) = operands(tool, args)?;
+    cmd.stdin(Stdio::null()).env_remove("GREP_OPTIONS");
     // Workers pass only pre-opened physical inputs. No request path reaches the native parser.
     if tool == "ls" {
         use std::os::unix::fs::OpenOptionsExt;

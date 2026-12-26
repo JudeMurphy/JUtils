@@ -20,6 +20,8 @@ mod records;
 mod replace;
 #[cfg(target_os = "macos")]
 mod sha256;
+#[cfg(target_os = "macos")]
+mod stages;
 mod stdio;
 mod streams;
 #[cfg(target_os = "macos")]
@@ -42,7 +44,9 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
        jutils replace FILE [--all] [--files OLD NEW ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
-       Batch supports multiple files for head tail grep wc ls cat and sed -n ranges.
+       Batch supports multiple files for head tail grep wc ls cat and sed -n ranges,
+       rg, git [-C DIR] status|diff|log|show|rev-parse, and filters after :: such as
+       jutils batch git log -9 --oneline :: cut -c1-80 ::: cat LOG :: rg '^FAIL' :: tail -n 8
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
@@ -962,16 +966,30 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             eprintln!("jutils: empty batch stage {}", i + 1);
             return ExitCode::from(2);
         };
+        #[cfg(target_os = "macos")]
+        let filtered = *tool != "pipe" && stages::has_filter(stage);
+        #[cfg(not(target_os = "macos"))]
+        let filtered = false;
         let result = if *tool == "pipe" {
             records::pipeline(argv, c, out)
+        } else if filtered {
+            None
         } else {
             files::run(tool, argv, c, out)
         };
         #[cfg(target_os = "macos")]
-        let result = result
-            .or_else(|| records::batch_text(tool, argv, out))
-            .or_else(|| descriptor_stage(tool, argv))
-            .or_else(|| native_read::run(tool, argv, out));
+        let result = if filtered {
+            stages::run(stage, out)
+        } else {
+            result
+                .or_else(|| records::batch_text(tool, argv, out))
+                .or_else(|| descriptor_stage(tool, argv))
+                .or_else(|| native_read::run(tool, argv, out))
+                .or_else(|| match *tool {
+                    "git" | "rg" => stages::run(stage, out),
+                    _ => None,
+                })
+        };
         let Some(status) = result else {
             eprintln!(
                 "jutils: batch stage {} ({tool}) unavailable, run this command separately",
