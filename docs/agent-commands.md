@@ -30,7 +30,7 @@ JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat REA
 | Run a test or build | `jutils run cargo test` | The whole output stays in a private log. The answer has the failures, the last lines, the exit code and the time. The exit code of the command is returned, a pipe to `tail` would lose it. |
 | Check a test log | `jutils failures tests.log` | Unrecognized input returns 2. Keep logs private. |
 | Wait for output | `jutils wait --timeout 3000 text tests.log finished` | Timeout returns 124. |
-| Suggest checks after edits | `jutils impact --git /usr/bin/git --root src` | Requires a trusted checkout and approved Git. Verify the full suite before shipping. |
+| Suggest checks after edits | `jutils impact --git /usr/bin/git --root src` | Requires a trusted checkout and approved Git. Start it inside the repository, a root in another one is refused. Verify the full suite before shipping. |
 | Search a known file | `jutils batch rg -nF 'fn run' src/files.rs` | This uses one explicit stage with the batch exit and pipe rules. Patterns, several files and context lines work too. Use ripgrep directly for folders, configuration, binary detection or a consumer that can close the pipe. |
 | Compare files | `jutils diff -q old.rs new.rs` or `jutils diff -u old.rs new.rs` | Status 1 means different. Use a separate call if the next read must still run. Keep repository diffs with Git. |
 | Check a process before a read | `jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs` | Use one live process owned by the caller. Prefer native `ps` for a single check or other formats. |
