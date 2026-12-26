@@ -183,6 +183,10 @@ mod recursive {
                     if self.utf8
                         && (memchr(0, data).is_some() || std::str::from_utf8(data).is_err())
                     {
+                        // Absent ASCII bytes cannot match, whatever the rest decodes to.
+                        if self.needle.find(data).is_none() {
+                            break 'blocks;
+                        }
                         return None;
                     }
                     // BSD grep classifies only the first 32 KiB.
@@ -357,6 +361,8 @@ mod recursive {
             numbered: flags.contains('n'),
             destination,
         };
+        // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
+        let single = flags.replace('r', "H");
         let jobs = readers(paths.len());
         let mut status = 1;
         let mut staged = 0;
@@ -364,24 +370,12 @@ mod recursive {
             match result {
                 Some(bytes) if bytes.is_empty() => {}
                 Some(bytes) => {
-                    // BSD's traversal handles a late symlink differently from a
-                    // new grep on that path. Delegate before a streaming prefix.
-                    if utf8 {
-                        staged += bytes.len();
-                        if staged >= libc::BUFSIZ as usize {
-                            return None;
-                        }
-                    } else if destination.is_some() {
+                    // UTF-8 results stay private until every path is safe.
+                    if utf8 || destination.is_some() {
                         staged += bytes.len();
                         if staged > FILE_LIMIT {
                             return None;
                         }
-                    } else if status == 1
-                        && paths.len() - i > WINDOW
-                        && bytes.len() >= libc::BUFSIZ as usize
-                    {
-                        // The first write can block with paths outside the read window.
-                        return None;
                     }
                     if status == 1 {
                         status = 0;
@@ -390,11 +384,31 @@ mod recursive {
                         return Some(Err(e));
                     }
                 }
-                None if status == 1 || utf8 || destination.is_some() => return None,
+                None if utf8 && destination.is_none() => {
+                    // One image or large file must not send the whole tree to native grep.
+                    let child = std::process::Command::new("/usr/bin/grep")
+                        .args([&single, pattern])
+                        .arg(&paths[i])
+                        .output()
+                        .ok()?;
+                    staged += child.stdout.len();
+                    if staged > FILE_LIMIT || !child.stderr.is_empty() {
+                        return None;
+                    }
+                    match child.status.code() {
+                        Some(0) => status = 0,
+                        Some(1) => {}
+                        _ => return None,
+                    }
+                    if let Err(e) = out.write_all(&child.stdout) {
+                        return Some(Err(e));
+                    }
+                }
+                None if status == 1 || destination.is_some() => return None,
                 None => {
                     // A prefix is already visible. Only delegate this file, never replay the tree.
                     let child = std::process::Command::new("/usr/bin/grep")
-                        .args([flags, pattern])
+                        .args([&single, pattern])
                         .arg(&paths[i])
                         .status();
                     match child {
@@ -1064,16 +1078,31 @@ fn recursive_redirect_checks_the_open_file_before_emitting_a_prefix() {
 }
 #[cfg(target_os = "macos")]
 #[test]
-fn recursive_utf8_delegates_streaming_output_before_the_first_write() {
+fn recursive_search_keeps_large_results_and_binary_neighbors_fast() {
     let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let data = "hit\n".repeat(libc::BUFSIZ as usize / 8);
-    for name in ["a", "b"] {
-        std::fs::write(root.join(name), &data).unwrap();
+    // One file with far more than BUFSIZ of hits, and more paths than the read window.
+    for i in 0..200 {
+        std::fs::write(root.join(format!("f{i}")), "hit é\n").unwrap();
     }
+    std::fs::write(root.join("a"), "hit é\n".repeat(400)).unwrap();
+    std::fs::write(root.join("absent"), b"\0\xff").unwrap();
+    std::fs::write(root.join("binary"), b"hit\0\n").unwrap();
+    std::fs::write(root.join("large"), "x\n".repeat(2 << 20)).unwrap();
+    let args = ["-rnF", "hit", root.to_str().unwrap()];
+    let want = std::process::Command::new("/usr/bin/grep")
+        .args(args)
+        .env("LC_ALL", "en_US.UTF-8")
+        .output()
+        .unwrap();
+    for c in [true, false] {
+        let mut out = Vec::new();
+        assert_eq!(grep_or_native(&args, c, &mut out).unwrap().unwrap(), 0);
+        assert!(out == want.stdout, "C locale: {c}");
+    }
+    std::fs::write(root.join("huge"), "hit\n".repeat(200_000)).unwrap();
     let mut out = Vec::new();
-    let args = ["-rF", "hit", root.to_str().unwrap()];
     assert!(grep_or_native(&args, false, &mut out).is_err());
     assert!(out.is_empty());
 }
@@ -1093,7 +1122,8 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
     for tail in [b'\0', 0xff] {
         std::fs::write(&path, [b'h', b'i', b't', b'\n', tail]).unwrap();
         out.clear();
-        assert!(grep_or_native(&["-rlF", "hit", file], false, &mut out).is_err());
-        assert!(out.is_empty());
+        let want = std::process::Command::new("/usr/bin/grep").args(args).output().unwrap();
+        let code = grep_or_native(&args, false, &mut out).unwrap().unwrap();
+        assert_eq!((Some(i32::from(code)), &out), (want.status.code(), &want.stdout));
     }
 }
