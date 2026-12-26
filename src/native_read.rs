@@ -195,8 +195,7 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             }
             one.pop();
             let gap = if i == 0 { "" } else { "\n" };
-            if let Err(e) =
-                writeln!(out, "{gap}==> {path} <==").and_then(|_| out.write_all(&body))
+            if let Err(e) = writeln!(out, "{gap}==> {path} <==").and_then(|_| out.write_all(&body))
             {
                 return Some(Err(e));
             }

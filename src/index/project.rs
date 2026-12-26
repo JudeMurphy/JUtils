@@ -264,7 +264,10 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
         },
     )?;
     if !skipped.is_empty() {
-        let counts: Vec<_> = skipped.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        let counts: Vec<_> = skipped
+            .iter()
+            .map(|(why, n)| format!("{n} {why}"))
+            .collect();
         writeln!(out, "{root}:0:skipped ({})", counts.join(", "))?;
     }
     Ok(u8::from(!hit))
