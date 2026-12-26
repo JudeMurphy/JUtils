@@ -68,11 +68,204 @@ fn execute(command: &mut Command) -> ExitCode {
     })
 }
 
+#[cfg(target_os = "macos")]
+mod recursive {
+    use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Search<'a> {
+        needle: Finder<'a>,
+        list: bool,
+        numbered: bool,
+        budget: AtomicUsize,
+    }
+
+    // BSD grep visits each directory in readdir order, descending immediately.
+    fn walk(root: &Path, suffix: &str, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
+        if depth > 128 {
+            return None;
+        }
+        for entry in fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), suffix, paths, depth + 1)?;
+            } else if kind.is_file() {
+                let path = entry.path();
+                if path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(suffix.as_bytes())
+                {
+                    if paths.len() == 100_000 {
+                        return None;
+                    }
+                    paths.push(path);
+                }
+            } else if !kind.is_symlink() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    impl Search<'_> {
+        fn file(&self, path: &Path, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(path)
+                .ok()?;
+            let meta = f.metadata().ok()?;
+            if !meta.is_file() || meta.len() > 64 << 20 {
+                return None;
+            }
+            let n = meta.len() as usize;
+            if buf.len() < n {
+                buf.resize(n, 0);
+            }
+            let data = &mut buf[..n];
+            f.read_exact(data).ok()?;
+            if !crate::diff::unchanged(&f, &meta) {
+                return None;
+            }
+            let mut out = Vec::new();
+            let path = path.as_os_str().as_encoded_bytes();
+            let mut rest = &data[..];
+            let mut number = 0usize;
+            while let Some(hit) = self.needle.find(rest) {
+                if self.list {
+                    out.extend_from_slice(path);
+                    out.push(b'\n');
+                    break;
+                }
+                // BSD grep classifies only the first 32 KiB.
+                if out.is_empty() && memchr(0, &data[..n.min(32768)]).is_some() {
+                    out.extend_from_slice(b"Binary file ");
+                    out.extend_from_slice(path);
+                    out.extend_from_slice(b" matches\n");
+                    break;
+                }
+                let start = memrchr(b'\n', &rest[..hit]).map_or(0, |i| i + 1);
+                let end = memchr(b'\n', &rest[hit..]).map_or(rest.len(), |i| hit + i);
+                if out.len() + path.len() + end - start + 24 > 32 << 20 {
+                    return None;
+                }
+                out.extend_from_slice(path);
+                out.push(b':');
+                if self.numbered {
+                    number += 1 + memchr_iter(b'\n', &rest[..start]).count();
+                    write!(out, "{number}:").ok()?;
+                }
+                out.extend_from_slice(&rest[start..end]);
+                out.push(b'\n');
+                rest = rest.get(end + 1..).unwrap_or_default();
+            }
+            if !out.is_empty() {
+                self.budget
+                    .try_update(Relaxed, Relaxed, |b| b.checked_sub(out.len()))
+                    .ok()?;
+            }
+            Some(out)
+        }
+    }
+
+    pub(super) fn run(args: &[&str], out: &mut impl Write) -> crate::files::Outcome {
+        let (flags, suffix, pattern, root) = match args {
+            [flags, pattern, root] => (*flags, "", *pattern, *root),
+            [flags, include, pattern, root] => {
+                let suffix = include.strip_prefix("--include=*")?;
+                if !suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return None;
+                }
+                (*flags, suffix, *pattern, *root)
+            }
+            _ => return None,
+        };
+        if !matches!(flags, "-rnF" | "-rn" | "-rlF" | "-rl" | "-r" | "-rF")
+            || pattern.is_empty()
+            || pattern.len() > 256
+            || !pattern.is_ascii()
+            || pattern.starts_with('-')
+            || pattern.contains('\n')
+            || (!flags.ends_with('F') && pattern.contains(['\\', '.', '[', '*', '^', '$']))
+            || root.starts_with('-')
+            || std::env::var_os("GREP_OPTIONS").is_some()
+        {
+            return None;
+        }
+        let mut paths = Vec::new();
+        let meta = fs::symlink_metadata(root).ok()?;
+        if meta.is_dir() {
+            walk(Path::new(root), suffix, &mut paths, 0)?;
+        } else if meta.is_file() && args.len() == 3 {
+            // Recursive grep prints the path even for one explicit file.
+            paths.push(PathBuf::from(root));
+        } else {
+            return None;
+        }
+        let search = Search {
+            needle: Finder::new(pattern),
+            list: flags.contains('l'),
+            numbered: flags.contains('n'),
+            budget: AtomicUsize::new(96 << 20),
+        };
+        let next = AtomicUsize::new(0);
+        let read = || {
+            let mut buf = Vec::new();
+            let mut hits = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                if i >= paths.len() {
+                    break;
+                }
+                let bytes = search.file(&paths[i], &mut buf)?;
+                if !bytes.is_empty() {
+                    hits.push((i, bytes));
+                }
+            }
+            Some(hits)
+        };
+        // Bound both per-process I/O contention and the number of live buffers.
+        let jobs = paths.len().div_ceil(64).clamp(1, 6);
+        let mut hits = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 1..jobs {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, read).ok()?);
+            }
+            let mut hits = read()?;
+            for worker in workers {
+                hits.extend(worker.join().ok()??);
+            }
+            Some(hits)
+        })?;
+        // No output until all readers succeed. A failed scan can still exec grep.
+        hits.sort_unstable_by_key(|(i, _)| *i);
+        let status = u8::from(hits.is_empty());
+        Some(
+            hits.into_iter()
+                .try_for_each(|(_, bytes)| out.write_all(&bytes))
+                .map(|()| status),
+        )
+    }
+}
+
 fn grep_or_native(
     args: &[&str],
     c: bool,
     out: &mut impl Write,
 ) -> Result<io::Result<u8>, Box<Command>> {
+    #[cfg(target_os = "macos")]
+    if c && let Some(result) = recursive::run(args, out) {
+        return Ok(result);
+    }
     let mut original = None;
     if let Some(result) =
         records::run_retaining_grep("grep", args, out, None, c, Some(&mut original))
@@ -342,4 +535,43 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
+    use std::{fs, os::unix::fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    // Cross the reader threshold and put matches on both sides of directory boundaries.
+    for i in 0..65 {
+        fs::write(sub.join(format!("{i}.ts")), b"miss\nhit\xff\nhit").unwrap();
+    }
+    fs::write(root.join("binary"), b"hit\0").unwrap();
+    let mut late = vec![b'x'; 32768];
+    late.extend_from_slice(b"\0hit\r\n");
+    fs::write(root.join("late.ts"), late).unwrap();
+    symlink("sub", root.join("alias")).unwrap();
+    let file = root.join("late.ts");
+    for (target, mut args) in [
+        (&file, vec!["-rnF", "hit"]),
+        (&root, vec!["-rnF", "hit"]),
+        (&root, vec!["-rn", "--include=*.ts", "hit"]),
+        (&root, vec!["-rlF", "hit"]),
+        (&root, vec!["-r", "absent"]),
+    ] {
+        args.push(target.to_str().unwrap());
+        let expected = Command::new("/usr/bin/grep")
+            .args(&args)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let mut out = Vec::new();
+        let status = grep_or_native(&args, true, &mut out).unwrap().unwrap();
+        assert_eq!(Some(i32::from(status)), expected.status.code());
+        assert!(expected.stderr.is_empty());
+        assert_eq!(out, expected.stdout);
+    }
 }
