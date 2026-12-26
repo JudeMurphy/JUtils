@@ -2,13 +2,14 @@
 
 **The file commands you already know, rebuilt in Rust for speed on macOS.** Same input, same output, checked byte for byte.
 
-Get [21 numbered lines from the middle of a 32 MiB log](bench/utility-results.json#L58): **JUtils 11 ms** · uutils 41 ms · GNU 127 ms · macOS 1,109 ms
+Get [21 numbered lines from the middle of a 32 MiB log](bench/utility-results.json#L58): **JUtils 7.0 ms** · uutils 16 ms · GNU 65 ms · macOS 1,020 ms
 
 JUtils numbers only the lines you ask for. With macOS and GNU, `cat -n` numbers the whole log first.
 
 ## Why use JUtils
 
 - **Nothing new to learn.** `grep`, `sed`, `head`, `sort`, `find` and the other everyday file tools, with the flags and output you know from macOS.
+- **It uses your whole Mac.** A folder search runs on several cores by itself. No setting needed.
 - **It skips work.** Lines you never see are not formatted, and plain text is searched as bytes, without a regular expression.
 - **It is checked.** Every benchmark below compares output, errors and exit status with the original tool.
 
@@ -38,104 +39,104 @@ The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_re
 
 macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
 
-### [Get 21 numbered lines from a 32 MiB log](bench/utility-results.json#L58)
+### [Get 21 numbered lines from a 32 MiB log](bench/utility-results.json#L59)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **11** | **94** | **Fastest** |
-| macOS | 1,109 | 0.9 | 104× slower |
-| GNU | 127 | 7.8 | 12× slower |
-| uutils | 41 | 24 | 3.9× slower |
+| **JUtils** | **7.0** | **142** | **Fastest** |
+| macOS | 1,020 | 1.0 | 145× slower |
+| GNU | 65 | 15 | 9.3× slower |
+| uutils | 16 | 63 | 2.3× slower |
 
-### [Sort 262,144 paths, keep unique ones](bench/utility-results.json#L90)
-
-| Tool | Time (ms) | Speed (per s) | vs JUtils |
-|---|---:|---:|---:|
-| **JUtils** | **8.5** | **117** | **Fastest** |
-| macOS | 51 | 20 | 5.9× slower |
-| GNU | 28 | 35 | 3.3× slower |
-| uutils | 42 | 24 | 4.9× slower |
-
-### [Count matches in a 32 MiB log](bench/utility-results.json#L138)
+### [Search 4,096 files](bench/utility-results.json#L178)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **9.4** | **107** | Tied |
-| macOS | 34 | 30 | 3.6× slower |
-| GNU | 9.6 | 104 | tie |
-| ripgrep | 11 | 95 | 1.1× slower |
+| **JUtils** | **37** | **27** | **Fastest** |
+| macOS | 74 | 13 | 2.0× slower |
+| GNU | 64 | 16 | 1.7× slower |
+| ripgrep | 65 | 15 | 1.8× slower |
 
-### [Find every main.rs in a folder](bench/utility-results.json#L204)
+### [Sort 262,144 paths, keep unique ones](bench/utility-results.json#L93)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **7.9** | **127** | Tied |
-| macOS | 12 | 85 | 1.5× slower |
-| GNU | 8.1 | 124 | tie |
-| fd | 19 | 52 | 2.5× slower |
-| ripgrep | 13 | 78 | 1.6× slower |
+| **JUtils** | **4.7** | **214** | **Fastest** |
+| macOS | 38 | 26 | 8.2× slower |
+| GNU | 15 | 67 | 3.2× slower |
+| uutils | 16 | 64 | 3.4× slower |
+
+### [Count matches in a 32 MiB log](bench/utility-results.json#L144)
+
+| Tool | Time (ms) | Speed (per s) | vs JUtils |
+|---|---:|---:|---:|
+| **JUtils** | **5.3** | **189** | **Fastest** |
+| macOS | 29 | 34 | 5.5× slower |
+| GNU | 6.5 | 154 | 1.2× slower |
+| ripgrep | 7.1 | 141 | 1.3× slower |
 
 <details>
-<summary><strong>Six more tasks, including the one macOS wins and the one ripgrep wins</strong></summary>
+<summary><strong>Six more tasks, including the one macOS and GNU win</strong></summary>
 
-### [Get 21 plain lines from a 32 MiB log](bench/utility-results.json#L74)
-
-| Tool | Time (ms) | Speed (per s) | vs JUtils |
-|---|---:|---:|---:|
-| **JUtils** | **10** | **98** | **Fastest** |
-| macOS | 58 | 17 | 5.7× slower |
-| GNU | 59 | 17 | 5.8× slower |
-| uutils | 45 | 22 | 4.4× slower |
-
-### [Count all lines](bench/utility-results.json#L106)
+### [Get 21 plain lines from a 32 MiB log](bench/utility-results.json#L76)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **11** | **90** | **Fastest** |
-| macOS | 40 | 25 | 3.6× slower |
-| GNU | 15 | 68 | 1.3× slower |
-| uutils | 18 | 54 | 1.7× slower |
+| **JUtils** | **6.2** | **161** | **Fastest** |
+| macOS | 50 | 20 | 8.0× slower |
+| GNU | 48 | 21 | 7.7× slower |
+| uutils | 15 | 67 | 2.4× slower |
 
-### [Read the first line](bench/utility-results.json#L122)
-
-| Tool | Time (ms) | Speed (per s) | vs JUtils |
-|---|---:|---:|---:|
-| **JUtils** | **6.7** | **150** | Not first |
-| macOS | 5.5 | 181 | 1.2× faster |
-| GNU | 6.4 | 156 | tie |
-| uutils | 13 | 79 | 1.9× slower |
-
-### [Print numbered hits](bench/utility-results.json#L154)
+### [Count all lines](bench/utility-results.json#L110)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **12** | **83** | Tied |
-| macOS | 34 | 29 | 2.9× slower |
-| GNU | 14 | 74 | 1.1× slower |
-| ripgrep | 11 | 88 | tie |
+| **JUtils** | **6.7** | **149** | **Fastest** |
+| macOS | 33 | 30 | 4.9× slower |
+| GNU | 8.8 | 114 | 1.3× slower |
+| uutils | 10 | 100 | 1.5× slower |
 
-### [Search 4,096 files](bench/utility-results.json#L170)
-
-| Tool | Time (ms) | Speed (per s) | vs JUtils |
-|---|---:|---:|---:|
-| **JUtils** | **75** | **13** | Not first |
-| macOS | 84 | 12 | 1.1× slower |
-| GNU | 74 | 14 | tie |
-| ripgrep | 56 | 18 | 1.3× faster |
-
-### [List Rust files in order](bench/utility-results.json#L186)
+### [Print numbered hits](bench/utility-results.json#L161)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **8.3** | **120** | Tied |
-| macOS | 12 | 80 | 1.5× slower |
-| GNU | 8.7 | 114 | tie |
-| fd | 20 | 50 | 2.4× slower |
-| ripgrep | 13 | 78 | 1.5× slower |
+| **JUtils** | **5.9** | **171** | **Fastest** |
+| macOS | 29 | 34 | 5.0× slower |
+| GNU | 10 | 98 | 1.7× slower |
+| ripgrep | 7.9 | 126 | 1.4× slower |
+
+### [List Rust files in order](bench/utility-results.json#L195)
+
+| Tool | Time (ms) | Speed (per s) | vs JUtils |
+|---|---:|---:|---:|
+| **JUtils** | **6.0** | **168** | **Fastest** |
+| macOS | 10 | 100 | 1.7× slower |
+| GNU | 6.3 | 159 | 1.1× slower |
+| fd | 21 | 48 | 3.5× slower |
+| ripgrep | 9.4 | 106 | 1.6× slower |
+
+### [Find every main.rs in a folder](bench/utility-results.json#L214)
+
+| Tool | Time (ms) | Speed (per s) | vs JUtils |
+|---|---:|---:|---:|
+| **JUtils** | **5.9** | **170** | Tied |
+| macOS | 9.6 | 104 | 1.6× slower |
+| GNU | 5.9 | 168 | tie |
+| fd | 20 | 49 | 3.5× slower |
+| ripgrep | 9.0 | 111 | 1.5× slower |
+
+### [Read the first line](bench/utility-results.json#L127)
+
+| Tool | Time (ms) | Speed (per s) | vs JUtils |
+|---|---:|---:|---:|
+| **JUtils** | **3.6** | **274** | Not first |
+| macOS | 2.8 | 360 | 1.3× faster |
+| GNU | 3.3 | 305 | 1.1× faster |
+| uutils | 7.0 | 142 | 1.9× slower |
 
 </details>
 
-[Apple M3 Ultra · macOS 27.0.1 · JUtils af6c3cd · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 15.2.0 · fd 10.5.2](bench/utility-results.json)
+[Apple M3 Ultra · macOS 27.0.1 · JUtils 0f52d19 · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 15.2.0 · fd 10.5.2](bench/utility-results.json)
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md).
 
@@ -153,7 +154,7 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 ```
 
 ## Limits
-- macOS head read the first line faster. Ripgrep won the folder search. GNU head and JUtils tied.
+- macOS and GNU head read the first line faster, by less than 1 ms.
 - Unsupported forms may call the system utility. A batch refuses unsupported stages.
 - Exact replacement is a standalone write. [Read the file safety limits](docs/guide.md#replace-exact-text-with-the-standalone-cli) before editing.
 

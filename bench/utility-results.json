@@ -1,9 +1,9 @@
 {
-  "utc": "2026-12-26T03:16:43.305871+00:00",
+  "utc": "2026-12-26T05:51:26.540891+00:00",
   "machine": "Apple M3 Ultra",
   "macOS": "27.0.1",
   "python": "3.15.3",
-  "revision": "3bc4e3b",
+  "revision": "0f52d19",
   "rounds": 31,
   "versions": {
     "cat": "text_cmds-199",
@@ -30,7 +30,7 @@
     "fd": "fd 10.5.2"
   },
   "sha256": {
-    "jutils": "b821d22f6603d84eefc17fe51f8ac6fdc02d51bda2016423560d889551919090",
+    "jutils": "a7dbe776f22cbe3ad33ddc680077a06cc834eb4ec49380ef1d7abe9a2af1311b",
     "cat": "1e238665b377c3ef21734890c783aa828cf912d175b90998b88276cefad0b25a",
     "sort": "e279743c4020dd1ca7d271997ae5876edc83e0782d9bf3c70e79a525cecc9d70",
     "head": "06d2f2d8436758697f6b2e43ca22ded98d15dc0077bc58e9b483ef795fad0b7c",
@@ -53,7 +53,7 @@
     "uu-sort": "60d7ef72081a7b3589ab3fdd4b9a3692f30fe4128877b9c61e960546df5c21ee",
     "rg": "bd9f4c328a191f387c84f5d867a0a3e539560002489a0a97d3fc16de8190bd67",
     "fd": "7eeac34eb24d2c25fa0f10db29ea4b5cf330a630f0fb23ad43ddaddcb215bdbd",
-    "before": "335eca16d1b753a9503154dbdfdf12aec21839a17e6771f358579dffe1ae03bb"
+    "before": "f79fead69e5ee263e08ba548c4c8e05adde2a5ffba005362a82711ab123b2953"
   },
   "tasks": {
     "number": {
@@ -66,11 +66,11 @@
       "stdout_sha256": "fa171d3378e7f149ce117000d165c657e0a907c8fe62e049de9c142898bba92e",
       "bytes": 1491,
       "median_us": {
-        "JUtils": 7115,
-        "macOS": 992637,
-        "GNU": 69245,
-        "uutils": 18198,
-        "Before": 7280
+        "JUtils": 7031,
+        "macOS": 1020011,
+        "GNU": 65207,
+        "uutils": 15907,
+        "Before": 6801
       }
     },
     "excerpt": {
@@ -83,11 +83,11 @@
       "stdout_sha256": "ade72eb45a8254b5b755cdb4cc17a13c77072f6a58876031e946eb7167c15a68",
       "bytes": 1344,
       "median_us": {
-        "JUtils": 6604,
-        "macOS": 49843,
-        "GNU": 47913,
-        "uutils": 18261,
-        "Before": 6692
+        "JUtils": 6202,
+        "macOS": 49833,
+        "GNU": 47646,
+        "uutils": 14920,
+        "Before": 6066
       }
     },
     "unique": {
@@ -100,11 +100,11 @@
       "stdout_sha256": "1d93df6569308d08aa931d9f940180e142e62029b117d203bef00824c4c5b3e8",
       "bytes": 24576,
       "median_us": {
-        "JUtils": 4893,
-        "macOS": 38021,
-        "GNU": 15490,
-        "uutils": 16611,
-        "Before": 4813
+        "JUtils": 4673,
+        "macOS": 38363,
+        "GNU": 15002,
+        "uutils": 15723,
+        "Before": 4744
       }
     },
     "lines": {
@@ -117,11 +117,11 @@
       "stdout_sha256": "4f6635fab154104736e0968c922ca1ecddf0a43758e4bbf89005b1208689251e",
       "bytes": 7,
       "median_us": {
-        "JUtils": 6792,
-        "macOS": 32489,
-        "GNU": 8790,
-        "uutils": 10240,
-        "Before": 6674
+        "JUtils": 6708,
+        "macOS": 33109,
+        "GNU": 8766,
+        "uutils": 9974,
+        "Before": 6356
       }
     },
     "first": {
@@ -134,11 +134,11 @@
       "stdout_sha256": "6ec7649f4198080f0a2ccb98df8223b69431aae04eedacfbfa9794ae21e79439",
       "bytes": 64,
       "median_us": {
-        "JUtils": 4075,
-        "macOS": 3158,
-        "GNU": 3626,
-        "uutils": 8047,
-        "Before": 4039
+        "JUtils": 3644,
+        "macOS": 2777,
+        "GNU": 3282,
+        "uutils": 7033,
+        "Before": 3649
       }
     },
     "count": {
@@ -151,11 +151,11 @@
       "stdout_sha256": "240269e94afb4bbc4c643851e366bf4f0d870ff0753d250b854f748cf3516285",
       "bytes": 4,
       "median_us": {
-        "JUtils": 6028,
-        "macOS": 29410,
-        "GNU": 7137,
-        "rg": 7807,
-        "Before": 6250
+        "JUtils": 5283,
+        "macOS": 29270,
+        "GNU": 6483,
+        "rg": 7098,
+        "Before": 6642
       }
     },
     "numbered-hits": {
@@ -168,11 +168,11 @@
       "stdout_sha256": "650b24cb68af6820c62347bac9af4ccc9d834151831a17e6757c06052707f848",
       "bytes": 36241,
       "median_us": {
-        "JUtils": 6397,
-        "macOS": 29607,
-        "GNU": 10663,
-        "rg": 8536,
-        "Before": 6314
+        "JUtils": 5864,
+        "macOS": 29360,
+        "GNU": 10158,
+        "rg": 7940,
+        "Before": 8735
       }
     },
     "folder": {
@@ -185,11 +185,11 @@
       "stdout_sha256": "e2935aade061caa598808bd14648d27ab79f051e08f37463d7b5e5ab60d529b3",
       "bytes": 6928,
       "median_us": {
-        "JUtils": 46581,
-        "macOS": 76629,
-        "GNU": 65735,
-        "rg": 68316,
-        "Before": 46280
+        "JUtils": 36900,
+        "macOS": 74486,
+        "GNU": 64282,
+        "rg": 64752,
+        "Before": 68143
       }
     },
     "discover": {
@@ -203,12 +203,12 @@
       "stdout_sha256": "fb85afde70ecdffcf0fe29cd2fa9dbf03125b7fa208f1779a98a5d3b5d174f43",
       "bytes": 14240,
       "median_us": {
-        "JUtils": 6370,
-        "macOS": 9290,
-        "GNU": 6937,
-        "fd": 20740,
-        "rg": 10032,
-        "Before": 6296
+        "JUtils": 5965,
+        "macOS": 10009,
+        "GNU": 6279,
+        "fd": 20868,
+        "rg": 9432,
+        "Before": 5955
       }
     },
     "by-name": {
@@ -222,12 +222,12 @@
       "stdout_sha256": "d04accece859831fb4fd48c7faf7fe94460968cebe63767bc29297c8d3393f43",
       "bytes": 9,
       "median_us": {
-        "JUtils": 6207,
-        "macOS": 8922,
-        "GNU": 6617,
-        "fd": 20534,
-        "rg": 10263,
-        "Before": 6412
+        "JUtils": 5880,
+        "macOS": 9630,
+        "GNU": 5946,
+        "fd": 20449,
+        "rg": 9041,
+        "Before": 5816
       }
     }
   }
