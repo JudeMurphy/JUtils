@@ -61,7 +61,7 @@ Use JUtils for read-only file work, always with LC_ALL=C in front.
 - One read: jutils grep -nF text file
 - Several reads: one call, jutils batch <read> ::: <read> ::: <read>
 - Part of a large log: jutils pipe cat -n file :: sed -n 40,60p
-- Test or build: jutils run <command>, never a pipe to tail
+- Test or build: jutils run <command>, without LC_ALL=C and without a pipe to tail
 - Log of an earlier run: jutils failures run.log
 - Waiting for a job: jutils wait --timeout 600000 --tail 20 text run.log 'EXIT'
 Use the normal tool when JUtils refuses a command.
