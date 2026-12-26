@@ -189,16 +189,7 @@ impl Index {
             ));
         }
         let mut tree = self.tree(root, false)?;
-        let all = Finder::new("");
-        if let Err(error) = tree.verify(Some(&all), workers) {
-            if workers <= 1 {
-                return Err(error);
-            }
-            // All readers have stopped and verify discarded the partial tree.
-            // Retry once in path order with a fresh budget before emitting bytes.
-            *tree = Tree::load(Path::new(root), false)?;
-            tree.verify(Some(&all), 1)?;
-        }
+        tree.verify(Some(&Finder::new("")), workers)?;
         if tree
             .automaton
             .as_ref()
@@ -307,7 +298,28 @@ impl Index {
     }
 }
 
-fn open(path: &Path, dir: bool) -> io::Result<File> {
+enum ReadError {
+    Changed,
+    Input(io::Error),
+    Resource(io::Error),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Input(error)
+    }
+}
+
+impl From<ReadError> for io::Error {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Changed => io::Error::other(CHANGED),
+            ReadError::Input(e) | ReadError::Resource(e) => e,
+        }
+    }
+}
+
+fn open(path: &Path, dir: bool) -> Result<File, ReadError> {
     let mut flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY;
     if dir {
         flags |= libc::O_DIRECTORY;
@@ -316,13 +328,19 @@ fn open(path: &Path, dir: bool) -> io::Result<File> {
         .read(true)
         .custom_flags(flags)
         .open(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        .map_err(|e| {
+            let error = io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+            match e.raw_os_error() {
+                Some(libc::EMFILE | libc::ENFILE) => ReadError::Resource(error),
+                _ => ReadError::Input(error),
+            }
+        })?;
     // SAFETY: f is open and "." is a terminated string.
     if dir
         && unsafe { libc::faccessat(f.as_raw_fd(), c".".as_ptr(), libc::X_OK, libc::AT_EACCESS) }
             < 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     Ok(f)
 }
@@ -449,12 +467,6 @@ impl Tree {
     }
 
     fn refresh(&mut self, name: Option<&Finder<'_>>, workers: usize) -> io::Result<()> {
-        #[cfg(test)]
-        if workers > 1
-            && let Some(error) = tests::READER_ERROR.take()
-        {
-            return Err(error);
-        }
         let remaining = AtomicUsize::new(MAX_TEXT);
         // Keep small queries and descriptor-constrained sessions serial. Workers
         // own disjoint slices. Only emit in path order after all checks pass.
@@ -474,26 +486,68 @@ impl Tree {
         } else {
             false
         };
+        #[cfg(test)]
+        let injected = tests::READER_ERROR.take();
+        #[cfg(test)]
+        let parallel = parallel || (workers > 1 && injected.is_some());
         if parallel {
+            let budget = remaining.load(Ordering::Relaxed);
             let chunk = files.len().div_ceil(workers);
-            std::thread::scope(|scope| {
+            let retry = std::thread::scope(|scope| {
                 let mut jobs = Vec::new();
                 let mut groups = files.chunks_mut(chunk);
                 let first = groups.next().unwrap();
+                let mut retry = false;
                 for files in groups {
                     let budget = &remaining;
-                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
                         Self::refresh_files(files, name, &mut Vec::new(), budget)
-                    })?);
+                    });
+                    match reader {
+                        Ok(job) => jobs.push(job),
+                        Err(_) => {
+                            retry = true;
+                            break;
+                        }
+                    }
                 }
-                Self::refresh_files(first, name, &mut self.scratch, &remaining)?;
+                let mut result = Self::refresh_files(first, name, &mut self.scratch, &remaining);
+                #[cfg(test)]
+                if let Some(e) = injected {
+                    result = Err(ReadError::Resource(e));
+                }
+                // Keep path order, but never retry past a detected change in another slice.
                 for job in jobs {
-                    job.join().unwrap()?;
+                    let next = job.join().unwrap();
+                    if result.is_ok()
+                        || (matches!(result, Err(ReadError::Resource(_)))
+                            && matches!(next, Err(ReadError::Changed)))
+                    {
+                        result = next;
+                    }
                 }
-                Ok::<_, io::Error>(())
+                match result {
+                    Ok(()) => Ok(retry),
+                    Err(ReadError::Resource(_)) => Ok(true),
+                    Err(error) => Err(error),
+                }
             })?;
+            if retry {
+                // Drop provisional bytes before restoring the shared allowance.
+                for doc in &mut *files {
+                    *doc = Document {
+                        path: std::mem::take(&mut doc.path),
+                        ..Document::default()
+                    };
+                }
+                Self::refresh_files(files, name, &mut self.scratch, &AtomicUsize::new(budget))?;
+            }
         } else {
             Self::refresh_files(files, name, &mut self.scratch, &remaining)?;
+        }
+        #[cfg(test)]
+        if tests::ADD_BEFORE_CHECK.take() {
+            std::fs::write(self.root.join("b"), b"hit\n")?;
         }
         if !self.current()? {
             return Err(io::Error::other(CHANGED));
@@ -506,7 +560,7 @@ impl Tree {
         name: Option<&Finder<'_>>,
         scratch: &mut Vec<u8>,
         remaining: &AtomicUsize,
-    ) -> io::Result<()> {
+    ) -> Result<(), ReadError> {
         for doc in files {
             if let Some(name) = name {
                 if name.find(doc.path.as_os_str().as_bytes()).is_none() {
@@ -522,14 +576,14 @@ impl Tree {
             let mut f = open(&doc.path, false)?;
             let meta = f.metadata()?;
             if !meta.is_file() {
-                return Err(io::Error::other(CHANGED));
+                return Err(ReadError::Changed);
             }
             let size = meta.len() as usize;
             remaining
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     n.checked_sub(size)
                 })
-                .map_err(|_| io::Error::other(LIMIT))?;
+                .map_err(|_| ReadError::Resource(io::Error::other(LIMIT)))?;
             let mut changed = size != doc.data.len();
             if changed {
                 doc.data = vec![0; size];
@@ -546,7 +600,7 @@ impl Tree {
                 }
             }
             if f.read(&mut [0])? != 0 || !same(&meta, &f.metadata()?) {
-                return Err(io::Error::other(CHANGED));
+                return Err(ReadError::Changed);
             }
             if changed {
                 doc.symbols = None;
@@ -773,7 +827,24 @@ mod tests {
 
     // Inject failures without exhausting process-wide limits or racing the scheduler.
     thread_local! {
+        pub(super) static ADD_BEFORE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static READER_ERROR: std::cell::Cell<Option<io::Error>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn single_file_directory_change_is_not_retried_with_three_workers() {
+        let (tmp, root) = fixture();
+        fs::write(tmp.path().join("a"), b"miss\n").unwrap();
+        ADD_BEFORE_CHECK.set(true);
+        let mut out = Vec::new();
+        let error = Index::default()
+            .many(&root, &["hit"], &mut out, 3)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "index input changed while reading, retry the query"
+        );
+        assert!(out.is_empty());
     }
 
     fn retry_reader(errno: i32) {
