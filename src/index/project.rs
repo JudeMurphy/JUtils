@@ -228,6 +228,7 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
         .build(keys)
         .map_err(io::Error::other)?;
     let mut hit = false;
+    let mut skipped = std::collections::BTreeMap::new();
     scan(
         &paths(root, false)?,
         |path, data| {
@@ -249,12 +250,23 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
                     hit |= !bytes.is_empty();
                     out.write_all(&bytes)?;
                 }
-                Err("size") => writeln!(out, "{}:0:skipped (>2 MiB)", path.display())?,
-                Err(reason) => writeln!(out, "{}:0:skipped ({reason})", path.display())?,
+                Err(reason) => {
+                    *skipped.entry(reason).or_insert(0usize) += 1;
+                    // Name only text that a reader could expect to find here.
+                    match reason {
+                        "size" => writeln!(out, "{}:0:skipped (>2 MiB)", path.display())?,
+                        "generated" => writeln!(out, "{}:0:skipped (generated)", path.display())?,
+                        _ => (),
+                    }
+                }
             }
             Ok(())
         },
     )?;
+    if !skipped.is_empty() {
+        let counts: Vec<_> = skipped.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        writeln!(out, "{root}:0:skipped ({})", counts.join(", "))?;
+    }
     Ok(u8::from(!hit))
 }
 

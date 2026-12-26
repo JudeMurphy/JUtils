@@ -11,7 +11,7 @@ use std::{
 const HELP: &str = "usage: jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
        jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] [--] TEXT ...
-Project reads respect .gitignore. Inspect literal_lines, index.literal_only and index.skipped. Files over 2 MiB use line 0 in search-many.";
+Project reads respect .gitignore. Inspect literal_lines, index.literal_only and index.skipped. search-many names generated files and files over 2 MiB on line 0 and counts every skipped file on a last line 0.";
 
 pub(crate) fn bounded(mut answer: Value) -> io::Result<Value> {
     if serde_json::to_vec(&answer)?.len() > OUTPUT {

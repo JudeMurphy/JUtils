@@ -39,7 +39,7 @@ fn project_queries_keep_literal_sites_and_report_oversize() {
         .unwrap();
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        "feature.kt:1:alpha()\nfile.rs:1:alpha()\nhuge.ts:0:skipped (>2 MiB)\nsource.swift:1:alpha()\nsource.vue:1:alpha()\n"
+        "feature.kt:1:alpha()\nfile.rs:1:alpha()\nhuge.ts:0:skipped (>2 MiB)\nsource.swift:1:alpha()\nsource.vue:1:alpha()\n.:0:skipped (1 size)\n"
     );
 }
 #[test]
@@ -459,4 +459,33 @@ fn a6_replace_refuses_parent_links() {
     let target = tmp.path().join("t");
     fs::write(&target, "old").unwrap();
     assert!(run(target.to_str().unwrap()));
+}
+
+#[test]
+fn n1_unread_files_share_one_closing_line() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for i in 0..70 {
+        fs::write(p.join(format!("{i:02}.png")), b"\x89PNG\0needle").unwrap();
+    }
+    fs::write(p.join("a.rs"), "fn needle() {}\n").unwrap();
+    fs::write(p.join("b.rs"), "// @generated\nfn needle() {}\n").unwrap();
+    fs::File::create(p.join("huge.ts"))
+        .unwrap()
+        .set_len(3 << 20)
+        .unwrap();
+    std::os::unix::fs::symlink("a.rs", p.join("link.rs")).unwrap();
+    let named = "b.rs:0:skipped (generated)\nhuge.ts:0:skipped (>2 MiB)\n";
+    let total = ".:0:skipped (70 binary, 1 generated, 1 link, 1 size)\n";
+    for (word, hit, code) in [
+        ("needle", "a.rs:1:fn needle() {}\n", 0),
+        ("absent", "", 1),
+    ] {
+        let r = cli(p).args(["search-many", word]).output().unwrap();
+        assert_eq!(
+            String::from_utf8(r.stdout).unwrap(),
+            format!("{hit}{named}{total}")
+        );
+        assert_eq!(r.status.code(), Some(code));
+    }
 }
