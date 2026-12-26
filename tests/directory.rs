@@ -395,3 +395,46 @@ fn recursive_descriptor_preserves_matches_and_shared_offset() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_grep_matches_when_the_results_exceed_the_private_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let tree = root.join("tree");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..40 {
+        fs::write(tree.join(format!("f{i}")), "hit é\n".repeat(40_000)).unwrap();
+    }
+    // Files that need the native tool, before and after the stage is full.
+    for i in [3, 21, 39] {
+        fs::write(tree.join(format!("f{i}")), b"hit\nhit\0\n").unwrap();
+    }
+    let bin = env::var_os("JUTILS").unwrap_or_else(|| env!("CARGO_BIN_EXE_jutils").into());
+    let bin = fs::canonicalize(bin).unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for file in [false, true] {
+            let run = |cmd: &mut Command| {
+                let path = root.join("out");
+                cmd.args(["-rnF", "hit", "tree"])
+                    .current_dir(root)
+                    .env_clear()
+                    .env("LC_ALL", locale);
+                if file {
+                    cmd.stdout(fs::File::create(&path).unwrap());
+                }
+                let out = cmd.output().unwrap();
+                let bytes = if file {
+                    fs::read(path).unwrap()
+                } else {
+                    out.stdout
+                };
+                (out.status.code(), bytes, out.stderr)
+            };
+            let want = run(&mut Command::new("/usr/bin/grep"));
+            assert!(want.1.len() > 24 << 20);
+            let got = run(Command::new(&bin).arg("grep"));
+            assert!(got == want, "{locale}, file: {file}");
+        }
+    }
+}

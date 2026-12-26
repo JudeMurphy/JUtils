@@ -884,6 +884,136 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
 }
 
 #[test]
+fn large_files_match_native_across_parallel_regions() {
+    let mut c = Case::new();
+    let mut rng = seed::Seed::new(5150);
+    let mut data = Vec::new();
+    while data.len() < 3 << 20 {
+        let n = 1 + rng.below(90);
+        data.extend_from_slice(&rng.sample(b"hit: ab\tx::\n\r", n));
+        data.extend_from_slice(["\n", " π 🙂\nhit \n", "\n\n"][rng.below(3)].as_bytes());
+    }
+    // One line covers a whole region and a newline sits exactly on a boundary.
+    data.splice(700_000..700_000, vec![b'y'; 600_000]);
+    data[(512 << 10) - 1] = b'\n';
+    data.extend_from_slice(b"hit:last");
+    c.put(&data);
+    for locale in ["C", "en_US.UTF-8"] {
+        c.locale = locale;
+        thread::scope(|scope| {
+            for args in [
+                &["grep", "-nF", "hit"][..],
+                &["grep", "-vn", "hit"],
+                &["grep", "-c", "^hit"],
+                &["grep", "-nE", "^hit|x$"],
+                &["grep", "-cvE", "ab|x"],
+                &["grep", "-c", "."],
+                &["sed", "-n", "/^hit/="],
+                &["sed", "s/hit/found/g"],
+                &["sed", "-n", "$="],
+                &["awk", "/hit/ {print NR}"],
+                &["awk", "{print $2}"],
+                &["cut", "-d:", "-f2"],
+                &["cut", "-b", "2-5"],
+                &["cat", "-n"],
+                &["nl", "-ba"],
+                &["rev"],
+                &["wc"],
+                &["wc", "-w"],
+            ] {
+                let c = &c;
+                scope.spawn(move || c.on_file(args));
+            }
+            scope.spawn(|| c.check(&["tr", ":", ","], true));
+        });
+    }
+    // A bad byte in the last region must reach the native tool untouched.
+    data.extend_from_slice(b"\n\0\xff\n");
+    c.put(&data);
+    for args in [&["grep", "-nF", "hit"][..], &["sed", "s/hit/x/g"], &["rev"]] {
+        c.on_file(args);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn utf8_locales_order_and_split_text_like_native() {
+    let mut c = Case::new();
+    let mut rng = seed::Seed::new(2612);
+    let bits = [
+        "a", "B", "b", "A", "é", "ü", "É", "_", "-", "1", "10", " ", "\t", ".", "ß", "e\u{301}",
+        "日", "π", "🙂",
+    ];
+    // The last four have no weight on macOS, which makes its order depend on the native sort.
+    let mut word = |n: usize, bits: &[&str]| -> String {
+        (0..n).map(|_| bits[rng.below(bits.len())]).collect()
+    };
+    let weighted = &bits[..bits.len() - 4];
+    let small: Vec<_> = (0..300).map(|i| word(i % 6, weighted)).collect();
+    let odd: Vec<_> = (0..300).map(|i| word(i % 6, &bits)).collect();
+    let mut large: Vec<_> = (0..90_000).map(|_| word(9, weighted)).collect();
+    large.extend(vec!["Same é".to_string(); 200_000]);
+    // Symbols alone have one order. With tabs, or as ties of each other, they do not.
+    let symbols: Vec<_> = large.iter().map(|row| row.replace('\t', "π")).collect();
+    // macOS sorts each of these before the next one and the last before the first.
+    let circle = ["A ππ", "a \tπ", "aπ "].map(String::from);
+    let circles = [
+        [0, 1, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+        [1, 0, 2],
+        [0, 2, 1],
+    ]
+    .map(|order| order.map(|i| circle[i].clone()));
+    let mut mixed = symbols.clone();
+    mixed.extend(circle.clone());
+    let mut tied = symbols.clone();
+    tied.extend(["1🙂".to_string(), "1π".to_string()]);
+    // Different texts with one collation, and a space only wc knows.
+    let ties = ["e\u{301}", "é", "e\u{301}", "a\u{a0}b"].map(String::from);
+    for locale in ["en_US.UTF-8", "C.UTF-8", "C"] {
+        c.locale = locale;
+        for rows in [&small[..], &odd, &large, &symbols, &mixed, &tied, &ties]
+            .into_iter()
+            .chain(circles.iter().map(|rows| &rows[..]))
+        {
+            c.put(rows.join("\n") + "\n");
+            for args in [
+                &["sort"][..],
+                &["sort", "-u"],
+                &["sort", "-r"],
+                &["uniq"],
+                &["uniq", "-c"],
+                &["wc"],
+                &["wc", "-w"],
+                &["awk", "{print $2}"],
+            ] {
+                c.on_file(args);
+            }
+            for args in [&["tr", "a-z", "A-Z"][..], &["tr", ":", ","]] {
+                c.check(args, true);
+            }
+        }
+        let left = c.invoke(&["sort", "in"], true, false).stdout;
+        fs::write(c.dir.path().join("left"), left).unwrap();
+        c.put("A\na\nb\né\nz\n");
+        for flags in [&[][..], &["-23"], &["-12"], &["-3"]] {
+            c.compare(&[&["comm"][..], flags, &["left", "in"]].concat());
+        }
+        let names = c.dir.path().join("names");
+        let _ = fs::remove_dir_all(&names);
+        fs::create_dir(&names).unwrap();
+        for name in ["b", "A", "a", "É", "é1", "_x", "-y", "10", "9", ".dot"] {
+            fs::write(names.join(name), "").unwrap();
+        }
+        for flags in [&[][..], &["-1"], &["-a"], &["-A"], &["-t"]] {
+            c.compare(&[&["ls"][..], flags, &["names"]].concat());
+        }
+    }
+}
+
+#[test]
 fn utf8_searches_match_native_without_normalization() {
     let mut c = Case::new();
     // Split a scalar at the block boundary, then leave the last line unterminated.
@@ -1643,9 +1773,9 @@ fn sparse_awk_filters() {
         expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
         c.on_file(&["awk", program]);
     }
-    // The complete matching rows exceed 32 MiB. The projected fields fit.
+    // The complete matching rows exceed 32 MiB. They stream after the check.
     c.put(b"needle x\n".repeat(3_800_000));
-    expect(c.j(&["batch", "awk", "/needle/", "in"]), 2, b"");
+    c.fast_on_file(&["awk", "/needle/"]);
     expect(
         c.j(&["batch", "awk", "/needle/ {print $2}", "in"]),
         0,

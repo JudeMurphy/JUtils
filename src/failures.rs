@@ -38,6 +38,27 @@ fn playwright_case(s: &str) -> bool {
                 || case.contains(".test."))
     })
 }
+/// A shell names a dead program as `x.sh: line 1: 123 Killed: 9  cmd` or
+/// `zsh: segmentation fault  cmd`.
+fn died(s: &str) -> bool {
+    let named = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        ["killed", "segmentation fault", "abort trap", "bus error"]
+            .iter()
+            .any(|w| s.starts_with(w))
+    };
+    if let Some(rest) = s.strip_prefix("zsh: ") {
+        return named(rest);
+    }
+    if let Some((_, rest)) = s.split_once(": line ") {
+        let number = |s: &str| s.parse::<u32>().is_ok();
+        return rest.split_once(": ").is_some_and(|(line, rest)| {
+            rest.split_once(' ')
+                .is_some_and(|(pid, end)| number(line) && number(pid) && named(end.trim_start()))
+        });
+    }
+    s == "Killed" || s.starts_with("Killed: 9") || s.starts_with("segmentation fault")
+}
 #[derive(Default)]
 struct Report {
     formats: BTreeSet<&'static str>,
@@ -46,7 +67,8 @@ struct Report {
     block: Option<&'static str>,
     heading: String,
     incomplete: bool,
-    /// Runner whose tests are writing, and for Jest the console indentation.
+    /// Runner whose tests are writing. For Jest with the console indentation,
+    /// for pytest 1 in a section that repeats captured output.
     output: Option<(&'static str, usize)>,
     /// Error lines from test output. The final summary proves they were harmless.
     held: String,
@@ -90,7 +112,7 @@ impl Report {
             return;
         }
         if s.starts_with("---") && s.contains(" Captured ") {
-            self.capture("pytest", 0);
+            self.capture("pytest", 1);
             return;
         }
         if s.contains("Captured log")
@@ -106,8 +128,12 @@ impl Report {
         if s.starts_with("===") {
             self.output = None;
         }
-        // Pytest writes these itself while its tests can still be writing.
-        let certain = s.starts_with("INTERNALERROR>") || s.starts_with("ERROR: Coverage failure");
+        // Pytest writes these itself while its tests can still be writing. A
+        // crash can stand behind the progress dots of its line.
+        let certain = s.starts_with("INTERNALERROR>")
+            || s.starts_with("ERROR: Coverage failure")
+            || s.starts_with("!!!") && s.contains(" _pytest.outcomes.Exit: ")
+            || s.contains("Fatal Python error: ") && self.output != Some(("pytest", 1));
         // npm repeats a failure that the runner already reported.
         let npm = (s.starts_with("npm ERR!") || s.starts_with("npm error "))
             && (self.details.is_empty() || self.block == Some("runner"));
@@ -117,6 +143,9 @@ impl Report {
             || s.starts_with("FATAL ERROR:")
             || s.starts_with("Fatal Python error:")
             || s.starts_with("Segmentation fault")
+            || died(s)
+            || s.starts_with("fatal runtime error:")
+            || s.starts_with("thread '") && s.ends_with(" has overflowed its stack")
             || s.starts_with("ERROR:")
             || s.starts_with("error:") && !s.starts_with("error: test failed")
             || s.starts_with("error[E")
