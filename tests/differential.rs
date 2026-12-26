@@ -848,7 +848,8 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
     for tail in [b"\xff".as_slice(), b"\xf0\x9f", b"\0"] {
         c.put([&data[..], tail].concat());
         for stage in stages {
-            if matches!(stage[0], "grep" | "sed") && stage.get(1) != Some(&"s/hit/found/g") {
+            // The native stage takes no sed or awk program.
+            if stage[0] == "grep" {
                 c.fast_on_file(stage);
             } else {
                 expect(c.j(&[&["batch"], stage, &["in"]].concat()), 2, b"");
