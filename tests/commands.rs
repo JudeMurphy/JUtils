@@ -434,3 +434,29 @@ fn a5_wait_rescans_overwritten_and_regrown_text() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+#[test]
+fn a6_replace_refuses_parent_links() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    fs::create_dir_all(p.join("src/sub")).unwrap();
+    fs::write(p.join("src/sub/t"), "old").unwrap();
+    std::os::unix::fs::symlink("src", p.join("alias")).unwrap();
+    fs::write(p.join("old"), "old").unwrap();
+    fs::write(p.join("new"), "new").unwrap();
+    let run = |file| {
+        cli(p)
+            .args(["replace", file, "--files", "old", "new"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!run("alias/sub/t"));
+    assert_eq!(fs::read(p.join("src/sub/t")).unwrap(), b"old");
+    assert!(run("src/sub/t"));
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let target = tmp.path().join("t");
+    fs::write(&target, "old").unwrap();
+    assert!(run(target.to_str().unwrap()));
+}

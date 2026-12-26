@@ -10,14 +10,26 @@ use std::{
     path::Path,
 };
 
+// macOS keeps these root aliases on its system volume. Resolve no user links.
+fn physical(path: &Path, flags: i32) -> io::Result<File> {
+    let mapped;
+    let path = if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
+        mapped = Path::new("/private").join(path.strip_prefix("/").unwrap());
+        &mapped
+    } else {
+        path
+    };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+}
+
 fn open(path: &Path) -> io::Result<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::other("expected a regular file, not a link"));
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+    let f = physical(path, 0)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
@@ -213,9 +225,11 @@ impl Plan<'_> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let directory = physical(parent, libc::O_DIRECTORY)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(self.changed.as_bytes())?;
         publish(
+            &directory,
             self.path,
             &self.file,
             &self.original,
@@ -408,6 +422,7 @@ fn metadata_matches(a: &File, b: &File) -> io::Result<bool> {
 }
 
 fn publish(
+    directory: &File,
     path: &Path,
     file: &File,
     original: &Metadata,
@@ -437,11 +452,14 @@ fn publish(
         return Err(io::Error::other("cannot preserve file metadata"));
     }
     let candidate = ready.metadata()?;
-    let dest = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    let temp = std::ffi::CString::new(tmp.path().as_os_str().as_encoded_bytes())?;
+    let fd = directory.as_raw_fd();
+    let dest = std::ffi::CString::new(path.file_name().unwrap().as_encoded_bytes())?;
+    let temp = std::ffi::CString::new(tmp.path().file_name().unwrap().as_encoded_bytes())?;
     let swap = || {
         // SAFETY: both C strings remain valid through this atomic exchange.
-        if unsafe { libc::renamex_np(temp.as_ptr(), dest.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        if unsafe { libc::renameatx_np(fd, temp.as_ptr(), fd, dest.as_ptr(), libc::RENAME_SWAP) }
+            == 0
+        {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
