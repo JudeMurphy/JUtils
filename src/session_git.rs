@@ -1,5 +1,5 @@
 //! Trusted raw sessions only. Git remains responsible for refs, index, filters and permissions.
-use crate::{Buffer, bytes, failure};
+use crate::{Buffer, bytes, failure, git_config};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -27,6 +27,16 @@ pub(crate) const EXCLUSIONS: &[&str] = &[
 pub struct Git {
     path: PathBuf,
     status: Mutex<Option<Vec<u8>>>,
+}
+
+/// Keeps Git from starting programs that a repository names. None if a caller's
+/// `git -c` would win over that.
+fn without_programs(cmd: &mut Command) -> Option<()> {
+    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+        return None;
+    }
+    let git = cmd.get_program().to_owned();
+    git_config::override_config(cmd, &git_config::filter_keys(git.as_ref(), &[])?)
 }
 
 fn read(mut stream: impl Read) -> io::Result<Vec<u8>> {
@@ -101,6 +111,8 @@ impl Git {
 
     fn inspect(&self, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
         let mut cmd = self.command();
+        without_programs(&mut cmd)
+            .ok_or_else(|| io::Error::other("cannot keep Git from starting programs"))?;
         let (root, opts) = args.split_last().unwrap();
         cmd.args(opts)
             .arg(format!(":(literal){root}"))

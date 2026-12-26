@@ -112,8 +112,13 @@ pub(crate) fn split(root: &str) -> (&str, &str) {
     })
 }
 
-/// The files to read, and the repositories below `root`, which are left out.
-fn paths(root: &str, source: bool) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
+struct Listing {
+    paths: Vec<PathBuf>,
+    /// Left out without a rule of the project: what and why.
+    skipped: Vec<(String, &'static str)>,
+}
+
+fn paths(root: &str, source: bool) -> io::Result<Listing> {
     validate_root(root)?;
     open(Path::new(root), true)?;
     if private(root) {
@@ -121,30 +126,39 @@ fn paths(root: &str, source: bool) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
     }
     let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
     let (base, below) = if explicit { (root, ".") } else { split(root) };
-    let names = match ignored::files(base, below, &left_out()) {
-        Some(names) => names,
-        None => listed(base, below)?
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|raw| std::str::from_utf8(raw).map(str::to_owned))
-            .collect::<Result<_, _>>()
-            .map_err(|_| io::Error::other("non-UTF8 project path"))?,
+    let (names, cut) = match ignored::files(base, below, &left_out()) {
+        Some(got) => got,
+        // shortcut: Git does not say which folders `left_out` took, count them when asked for.
+        None => (
+            listed(base, below)?
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|raw| std::str::from_utf8(raw).map(str::to_owned))
+                .collect::<Result<_, _>>()
+                .map_err(|_| io::Error::other("non-UTF8 project path"))?,
+            Vec::new(),
+        ),
     };
     let mut paths = Vec::new();
-    let mut inner = Vec::new();
     let full = |p: &str| match base {
         "." => PathBuf::from(p),
         _ => Path::new(base).join(p),
     };
+    let mut skipped: Vec<_> = cut
+        .iter()
+        .filter(|p| !private(p))
+        .map(|p| (format!("{}/", full(p).display()), "tool folder"))
+        .collect();
     for p in &names {
         if private(p) {
             continue;
         }
         if p.ends_with('/') {
-            inner.push(full(p).display().to_string());
+            skipped.push((full(p).display().to_string(), "inner repository"));
             continue;
         }
         if p.contains(".min.") || p.ends_with(".map") || p.ends_with(".bundle.js") {
+            skipped.push((full(p).display().to_string(), "built"));
             continue;
         }
         let ext = p.rsplit('.').next().unwrap_or("");
@@ -178,16 +192,13 @@ fn paths(root: &str, source: bool) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
         // Nothing read must not look like nothing found.
         let kind = if source { "source files" } else { "files" };
         let mut why = format!("no {kind} to read in {root}: empty, ignored by Git or left out");
-        if !inner.is_empty() {
-            why = format!(
-                "{why}, but it holds other repositories: {}",
-                inner.join(", ")
-            );
+        for (path, reason) in skipped.iter().take(20) {
+            why += &format!(", {path} ({reason})");
         }
         return Err(io::Error::other(why));
     }
     paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    Ok((paths, inner))
+    Ok(Listing { paths, skipped })
 }
 
 #[cfg(test)]
@@ -289,7 +300,7 @@ mod tests {
             let base = dir.path().to_str().unwrap();
             let root = folders[pick(folders.len())].strip_prefix(base).unwrap();
             let root = root.to_str().filter(|r| !r.is_empty()).unwrap_or(".");
-            let Some(mut got) = ignored::files(base, root, &left_out()) else {
+            let Some((mut got, _)) = ignored::files(base, root, &left_out()) else {
                 continue;
             };
             own += 1;
@@ -425,12 +436,12 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
         .map_err(io::Error::other)?;
     let mut hit = false;
     let mut skipped = std::collections::BTreeMap::new();
-    let (paths, inner) = paths(root, false)?;
-    if !inner.is_empty() {
-        skipped.insert("inner repository", inner.len());
+    let listing = paths(root, false)?;
+    for (_, reason) in &listing.skipped {
+        *skipped.entry(*reason).or_insert(0usize) += 1;
     }
     scan(
-        &paths,
+        &listing.paths,
         3,
         |path, data| {
             let mut bytes = Vec::new();
@@ -482,7 +493,12 @@ impl Index {
         changes: &[(String, usize, usize)],
         run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let (paths, mut skipped) = paths(root, true)?;
+        let Listing { paths, skipped } = paths(root, true)?;
+        let mut skipped: Vec<_> = skipped
+            .into_iter()
+            .filter(|(_, reason)| *reason == "inner repository")
+            .map(|(path, _)| path)
+            .collect();
         let mut cache = self
             .1
             .lock()

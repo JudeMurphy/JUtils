@@ -92,13 +92,12 @@ struct Walk<'a> {
     /// Rules with the length of the path they apply below, the deepest last.
     rules: Vec<(usize, Vec<Rule>)>,
     found: Vec<String>,
+    /// Folders that only their name leaves out, not a rule of the project.
+    cut: Vec<String>,
 }
 
 impl Walk<'_> {
     fn ignored(&self, path: &str, name: &str, folder: bool) -> Option<bool> {
-        if folder && self.names.contains(&name) {
-            return Some(true);
-        }
         for (start, rules) in self.rules.iter().rev() {
             for rule in rules.iter().rev().filter(|rule| folder || !rule.folder) {
                 let text = if rule.name { name } else { &path[*start..] };
@@ -139,7 +138,12 @@ impl Walk<'_> {
             }
             let length = path.len();
             path.push_str(name);
-            if !self.ignored(path, name, kind.is_dir())? {
+            let ignored = self.ignored(path, name, kind.is_dir());
+            if kind.is_dir() && self.names.contains(&name) {
+                if ignored == Some(false) {
+                    self.cut.push(path.clone());
+                }
+            } else if !ignored? {
                 if kind.is_dir() {
                     path.push('/');
                     self.folder(path)?;
@@ -155,14 +159,16 @@ impl Walk<'_> {
 }
 
 /// Files and links below `root`, a path below `base`, that no rule and none of the
-/// folder `names` leaves out. Git's own settings do not count.
-pub(super) fn files(base: &str, root: &str, names: &[&str]) -> Option<Vec<String>> {
+/// folder `names` leaves out, and the folders that only `names` leaves out.
+/// Git's own settings do not count.
+pub(super) fn files(base: &str, root: &str, names: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
     let base = PathBuf::from(base);
     let mut walk = Walk {
         base: &base,
         names,
         rules: Vec::new(),
         found: Vec::new(),
+        cut: Vec::new(),
     };
     let mut path = String::new();
     if root != "." {
@@ -171,7 +177,8 @@ pub(super) fn files(base: &str, root: &str, names: &[&str]) -> Option<Vec<String
             walk.rules.push((path.len(), rules(&folder)?));
             path.push_str(part);
             // Git also reads the rules of a folder that holds the root.
-            if walk.ignored(&path, part, true)?
+            if names.contains(&part)
+                || walk.ignored(&path, part, true)?
                 || fs::symlink_metadata(walk.base.join(&path).join(".git")).is_ok()
             {
                 return None;
@@ -180,5 +187,5 @@ pub(super) fn files(base: &str, root: &str, names: &[&str]) -> Option<Vec<String
         }
     }
     walk.folder(&mut path)?;
-    Some(walk.found)
+    Some((walk.found, walk.cut))
 }

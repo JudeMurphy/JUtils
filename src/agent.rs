@@ -12,6 +12,7 @@ mod diff;
 mod excerpts;
 pub mod failures;
 mod files;
+mod git_config;
 mod index;
 mod mcp;
 mod native_read;

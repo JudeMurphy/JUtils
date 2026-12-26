@@ -1,7 +1,10 @@
 //! Git reads, ripgrep and filters after `::` for the CLI batch. Exact allowlists only.
 //! Unknown options are refused, so no stage can write a file or start another program.
 //! One exception, as in plain Git: `git diff` may refresh time stamps in `.git/index`.
-use crate::files::{self, Outcome};
+use crate::{
+    files::{self, Outcome},
+    git_config,
+};
 use std::{
     io::{self, Write},
     os::unix::process::ExitStatusExt,
@@ -492,11 +495,11 @@ fn git(mut args: &[&str]) -> Option<Command> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     let filters = if matches!(sub, "status" | "diff") {
-        filter_keys(&dirs)?
+        git_config::filter_keys("git".as_ref(), &dirs)?
     } else {
         Vec::new()
     };
-    override_config(&mut cmd, &filters)?;
+    git_config::override_config(&mut cmd, &filters)?;
     Some(cmd)
 }
 
@@ -512,69 +515,6 @@ fn plain_format(f: &str) -> bool {
         .skip(1)
         .any(|s| s.trim_start_matches(['-', '+', ' ']).starts_with('G'));
     builtin || custom && !signature
-}
-
-/// Clean filters run on changed files. Blank them and require them: Git then stops
-/// with an error for a file that needs one, and never starts it or shows a false change.
-fn filter_keys(dirs: &[&str]) -> Option<Vec<String>> {
-    let mut cmd = Command::new("git");
-    for dir in dirs {
-        cmd.args(["-C", dir]);
-    }
-    let out = cmd
-        .args(["config", "-z", "--name-only", "--get-regexp", "^filter\\."])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let mut keys = Vec::new();
-    for key in out.stdout.split(|b| *b == 0).filter(|k| !k.is_empty()) {
-        let (driver, _) = std::str::from_utf8(key).ok()?.rsplit_once('.')?;
-        if !keys.iter().any(|k| k == driver) {
-            keys.push(driver.to_owned());
-        }
-    }
-    Some(keys)
-}
-
-/// Exact keys through the environment. `-c` would split a name at its first `=`.
-fn override_config(cmd: &mut Command, filters: &[String]) -> Option<()> {
-    let mut n: usize = match std::env::var("GIT_CONFIG_COUNT") {
-        Ok(v) if !v.is_empty() => v.parse().ok()?,
-        _ => 0,
-    };
-    let mut set = |key: &str, value: &str| {
-        cmd.env(format!("GIT_CONFIG_KEY_{n}"), key)
-            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
-        n += 1;
-    };
-    for (key, value) in [
-        ("core.fsmonitor", "false"),
-        ("core.hooksPath", "/dev/null"),
-        ("log.showSignature", "false"),
-        ("log.diffMerges", "separate"),
-        ("format.pretty", "medium"),
-        ("diff.submodule", "short"),
-        ("status.submoduleSummary", "false"),
-        ("gpg.program", "/usr/bin/false"),
-        ("gpg.openpgp.program", "/usr/bin/false"),
-        ("gpg.x509.program", "/usr/bin/false"),
-        ("gpg.ssh.program", "/usr/bin/false"),
-    ] {
-        set(key, value);
-    }
-    for driver in filters {
-        for (name, value) in [
-            ("clean", ""),
-            ("smudge", ""),
-            ("process", ""),
-            ("required", "true"),
-        ] {
-            set(&format!("{driver}.{name}"), value);
-        }
-    }
-    cmd.env("GIT_CONFIG_COUNT", n.to_string());
-    Some(())
 }
 
 /// Split at `::`, except where it is the text a search looks for.

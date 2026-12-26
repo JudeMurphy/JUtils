@@ -11,6 +11,7 @@ mod alternatives;
 mod collate;
 mod diff;
 mod files;
+mod git_config;
 #[cfg(target_os = "macos")]
 mod lines;
 mod mutations;

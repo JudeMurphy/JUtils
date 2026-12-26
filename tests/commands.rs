@@ -39,7 +39,7 @@ fn project_queries_keep_literal_sites_and_report_oversize() {
         .unwrap();
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        "feature.kt:1:alpha()\nfile.rs:1:alpha()\nhuge.ts:0:skipped (>2 MiB)\nsource.swift:1:alpha()\nsource.vue:1:alpha()\n.:0:skipped (1 size)\n"
+        "feature.kt:1:alpha()\nfile.rs:1:alpha()\nhuge.ts:0:skipped (>2 MiB)\nsource.swift:1:alpha()\nsource.vue:1:alpha()\n.:0:skipped (1 built, 1 size)\n"
     );
 }
 #[test]
@@ -1260,6 +1260,17 @@ fn a_repository_below_the_current_folder_is_searched() {
         assert_eq!(r.0, Some(0), "{r:?}");
         assert!(!p.join("hook.ran").exists(), "{root}");
     }
+    // Settings of the own repository start nothing either.
+    git(p, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    git(p, &["config", "filter.f.clean", hook.to_str().unwrap()]);
+    let r = run(&["impact", "--root", "."]);
+    assert_eq!(r.0, Some(0), "{r:?}");
+    fs::write(p.join(".gitattributes"), "top.rs filter=f\n").unwrap();
+    let r = run(&["impact", "--root", "."]);
+    assert_eq!((r.0, r.1.as_str()), (Some(2), ""), "{r:?}");
+    assert!(!p.join("hook.ran").exists());
+    fs::remove_file(p.join(".gitattributes")).unwrap();
+    git(p, &["config", "--unset", "core.fsmonitor"]);
     // Nor into one that moved, when the user likes to see such changes in full.
     let sub = p.join("deep/sub");
     git(&sub, &["config", "--unset", "core.fsmonitor"]);
@@ -1271,4 +1282,35 @@ fn a_repository_below_the_current_folder_is_searched() {
     let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
     assert_eq!(v["changes"][0]["path"], "deep/sub", "{r:?}");
     assert_eq!(v["changes"][1]["path"], "top.rs", "{r:?}");
+}
+
+#[test]
+fn a_search_counts_what_it_leaves_out_and_takes_one_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    for f in ["src", "src/vendor/deep", "node_modules", "keys/out"] {
+        fs::create_dir_all(p.join(f)).unwrap();
+    }
+    for f in [
+        "src/a.rs",
+        "src/a.min.js",
+        "src/vendor/deep/b.rs",
+        "node_modules/c.js",
+        "keys/out/d.rs",
+    ] {
+        fs::write(p.join(f), "needle\n").unwrap();
+    }
+    fs::write(p.join(".gitignore"), "node_modules/\n").unwrap();
+    let run = |args: &[&str]| {
+        let r = cli(p).args(args).output().unwrap();
+        let text = |b| String::from_utf8(b).unwrap();
+        (r.status.code(), text(r.stdout), text(r.stderr))
+    };
+    // The project itself ignores node_modules, private names stay unnamed.
+    let r = run(&["search-many", "needle"]);
+    let want = "src/a.rs:1:needle\n.:0:skipped (1 built, 1 tool folder)\n";
+    assert_eq!(r, (Some(0), want.to_owned(), String::new()));
+    let r = run(&["search-many", "--root", "src", "--root", "keys", "needle"]);
+    assert_eq!((r.0, r.1.as_str()), (Some(2), ""));
+    assert!(r.2.contains("usage") || r.2.contains("--root"), "{r:?}");
 }

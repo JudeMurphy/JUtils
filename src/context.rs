@@ -150,15 +150,16 @@ fn run(tool: &str, args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         .map(|s| s.to_str().ok_or_else(usage))
         .collect::<io::Result<Vec<_>>>()?;
     let mut args = words.as_slice();
-    let mut root = ".";
+    let mut root = None;
     let mut git = None;
     let mut full = false;
     let many = tool == "search-many";
     while let Some((arg, rest)) = args.split_first() {
         match *arg {
-            "--root" => {
+            // A second root would replace the first one in silence.
+            "--root" if root.is_none() => {
                 let (value, more) = rest.split_first().ok_or_else(usage)?;
-                root = value;
+                root = Some(value);
                 args = more;
             }
             "--full" if !many => {
@@ -186,6 +187,7 @@ fn run(tool: &str, args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
             _ => break,
         }
     }
+    let root = root.map_or(".", |root: &&str| root);
     let impact = tool == "impact" || git.is_some();
     if impact && git.is_none() {
         git = Some(Git::new("/usr/bin/git".into()))
