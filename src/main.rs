@@ -73,7 +73,7 @@ mod recursive {
     use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::{Condvar, Mutex};
     const FILE_LIMIT: usize = 2 << 20;
@@ -91,6 +91,7 @@ mod recursive {
         needle: Finder<'a>,
         list: bool,
         numbered: bool,
+        destination: Option<&'a fs::Metadata>,
     }
 
     // BSD grep visits each directory in readdir order, descending immediately.
@@ -130,6 +131,12 @@ mod recursive {
                 .open(path)
                 .ok()?;
             let meta = f.metadata().ok()?;
+            if self
+                .destination
+                .is_some_and(|dst| dst.dev() == meta.dev() && dst.ino() == meta.ino())
+            {
+                return None;
+            }
             if !meta.is_file() || meta.len() > 64 << 20 {
                 return None;
             }
@@ -223,7 +230,52 @@ mod recursive {
         }
     }
 
-    pub(super) fn run(args: &[&str], out: &mut impl Write) -> crate::files::Outcome {
+    pub(super) fn redirected(
+        args: &[&str],
+        fd: std::os::fd::BorrowedFd<'_>,
+        out: &mut impl Write,
+    ) -> crate::files::Outcome {
+        use std::os::fd::AsRawFd;
+        // On macOS /dev/fd can report a different device than the actual file.
+        let dst = fs::File::from(fd.try_clone_to_owned().ok()?)
+            .metadata()
+            .ok()?;
+        let mut limit = std::mem::MaybeUninit::uninit();
+        // SAFETY: getrlimit initializes the limit on success.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) != 0
+                || limit.assume_init().rlim_cur != libc::RLIM_INFINITY
+            {
+                return None;
+            }
+        }
+        // Keep stdout untouched until every input has been checked for aliases.
+        let mut bytes = Vec::new();
+        let status = run(args, &mut bytes, Some(&dst))?.ok()?;
+        if !bytes.is_empty() {
+            let mut stats = std::mem::MaybeUninit::uninit();
+            // SAFETY: fstatfs initializes stats on success without moving the shared offset.
+            let stats = unsafe {
+                if libc::fstatfs(fd.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+                    return None;
+                }
+                stats.assume_init()
+            };
+            // Leave low-space and partial writes to BSD grep's buffered diagnostics.
+            if stats.f_bavail.saturating_mul(u64::from(stats.f_bsize))
+                < bytes.len() as u64 + FILE_LIMIT as u64
+            {
+                return None;
+            }
+        }
+        Some(out.write_all(&bytes).map(|_| status))
+    }
+
+    pub(super) fn run(
+        args: &[&str],
+        out: &mut impl Write,
+        destination: Option<&fs::Metadata>,
+    ) -> crate::files::Outcome {
         let (flags, suffix, pattern, root) = match args {
             [flags, pattern, root] => (*flags, "", *pattern, *root),
             [flags, include, pattern, root] => {
@@ -268,6 +320,7 @@ mod recursive {
             needle: Finder::new(pattern),
             list: flags.contains('l'),
             numbered: flags.contains('n'),
+            destination,
         };
         // Limit contention on small trees. Large scans can amortize two more readers.
         let jobs = paths
@@ -275,10 +328,17 @@ mod recursive {
             .div_ceil(64)
             .clamp(1, if paths.len() >= 1024 { 6 } else { 4 });
         let mut status = 1;
+        let mut staged = 0;
         let mut emit = |i: usize, result: Option<Vec<u8>>| -> crate::files::Outcome {
             match result {
                 Some(bytes) if bytes.is_empty() => {}
                 Some(bytes) => {
+                    if destination.is_some() {
+                        staged += bytes.len();
+                        if staged > FILE_LIMIT {
+                            return None;
+                        }
+                    }
                     if status == 1 {
                         status = 0;
                     }
@@ -286,7 +346,7 @@ mod recursive {
                         return Some(Err(e));
                     }
                 }
-                None if status == 1 => return None,
+                None if status == 1 || destination.is_some() => return None,
                 None => {
                     // A prefix is already visible. Only delegate this file, never replay the tree.
                     let child = std::process::Command::new("/usr/bin/grep")
@@ -409,7 +469,7 @@ fn grep_or_native(
     out: &mut impl Write,
 ) -> Result<io::Result<u8>, Box<Command>> {
     #[cfg(target_os = "macos")]
-    if c && let Some(result) = recursive::run(args, out) {
+    if c && let Some(result) = recursive::run(args, out, None) {
         return Ok(result);
     }
     let mut original = None;
@@ -618,17 +678,26 @@ fn main() -> ExitCode {
     }
     let fast = writable && standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
-    let result = match (tool, parsed.as_deref()) {
-        // BSD grep's buffered write errors depend on output size. Resetting
-        // SIGPIPE's disposition above still leaves a blocked pipe returning EPIPE.
-        #[cfg(target_os = "macos")]
-        ("grep", Some([flags, ..]))
-            if flags.starts_with("-r")
-                && (recursive::sigpipe_blocked()
-                    || std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file())) =>
-        {
+    #[cfg(target_os = "macos")]
+    if let ("grep", Some(a @ [flags, ..])) = (tool, parsed.as_deref())
+        && flags.starts_with("-r")
+    {
+        use std::os::fd::AsFd;
+        // Restoring SIGPIPE's disposition does not unblock an inherited mask.
+        if !fast || !c || recursive::sigpipe_blocked() {
             return native();
         }
+        let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
+            return native();
+        };
+        if dst.is_file() {
+            return match recursive::redirected(a, io::stdout().as_fd(), &mut out) {
+                Some(result) => finish(tool, result, &mut out),
+                None => native(),
+            };
+        }
+    }
+    let result = match (tool, parsed.as_deref()) {
         ("grep", Some(a)) if fast => match grep_or_native(a, c, &mut out) {
             Ok(result) => Some(result),
             Err(mut cmd) => return execute(&mut cmd),
@@ -797,4 +866,32 @@ fn recursive_output_precedes_the_end_of_the_read_window() {
         )
         .as_bytes()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_redirect_checks_the_open_file_before_emitting_a_prefix() {
+    use std::{fs, os::fd::AsFd};
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let first = tree.join("first");
+    fs::write(&first, b"hit\n").unwrap();
+    let dst = root.join("out");
+    let file = fs::File::create(&dst).unwrap();
+    let args = ["-rnF", "hit", tree.to_str().unwrap()];
+    let mut bytes = Vec::new();
+    let run = |out: &mut Vec<u8>| recursive::redirected(&args, file.as_fd(), out);
+    assert_eq!(run(&mut bytes).unwrap().unwrap(), 0);
+    assert_eq!(bytes, format!("{}:1:hit\n", first.display()).as_bytes());
+    bytes.clear();
+    fs::hard_link(&dst, tree.join("alias")).unwrap();
+    assert!(run(&mut bytes).is_none());
+    assert!(bytes.is_empty());
+    fs::remove_file(tree.join("alias")).unwrap();
+    fs::rename(&dst, tree.join("destination")).unwrap();
+    assert!(run(&mut bytes).is_none());
+    assert!(bytes.is_empty());
 }

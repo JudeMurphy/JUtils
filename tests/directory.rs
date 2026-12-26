@@ -295,3 +295,46 @@ fn recursive_closed_pipe_matches_with_or_without_contention() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_writers_preserve_append_and_shared_offsets() {
+    use std::io::{Seek, SeekFrom};
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("a"), b"hit\n").unwrap();
+    let dst = root.join("out");
+    for append in [false, true] {
+        fs::write(&dst, b"start\n").unwrap();
+        let mut shared = fs::OpenOptions::new().write(true).open(&dst).unwrap();
+        shared.seek(SeekFrom::End(0)).unwrap();
+        let children = [0, 1].map(|_| {
+            let file = if append {
+                fs::OpenOptions::new().append(true).open(&dst).unwrap()
+            } else {
+                shared.try_clone().unwrap()
+            };
+            Command::new(env!("CARGO_BIN_EXE_jutils"))
+                .current_dir(&root)
+                .env("LC_ALL", "C")
+                .args(["grep", "-rnF", "hit", "a"])
+                .stderr(Stdio::piped())
+                .stdout(file)
+                .spawn()
+                .unwrap()
+        });
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        }
+        let expected = b"start\na:1:hit\na:1:hit\n";
+        assert_eq!(fs::read(&dst).unwrap(), expected);
+        if !append {
+            assert_eq!(shared.stream_position().unwrap(), expected.len() as u64);
+        }
+    }
+}
