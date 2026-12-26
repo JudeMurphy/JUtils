@@ -27,6 +27,9 @@ Some commands exist only here. Each one replaces several calls:
 # Many reads in one call: files, Git, ripgrep, with filters after ::
 jutils batch git diff --stat ::: rg -nF TODO src ::: cat run.log :: rg '^FAIL' :: tail -n 8
 
+# Run a test: failures, last lines and time, with the exit code of the test
+jutils run npm test
+
 # Wait for a job and see the end of its log
 jutils wait --timeout 600000 --tail 20 text run.log 'EXIT'
 
@@ -58,7 +61,8 @@ Use JUtils for read-only file work, always with LC_ALL=C in front.
 - One read: jutils grep -nF text file
 - Several reads: one call, jutils batch <read> ::: <read> ::: <read>
 - Part of a large log: jutils pipe cat -n file :: sed -n 40,60p
-- Failed test run: jutils failures run.log
+- Test or build: jutils run <command>, never a pipe to tail
+- Log of an earlier run: jutils failures run.log
 - Waiting for a job: jutils wait --timeout 600000 --tail 20 text run.log 'EXIT'
 Use the normal tool when JUtils refuses a command.
 ```
@@ -75,6 +79,7 @@ Speed is one half, measured [below](#how-it-compares). The other half is work th
 |**One read fails**|The rest still runs, the failed read is named, its exit code comes back|In Bash, `a; b` returns only the last code and `a && b` stops|
 |**A hit with its function**|`grep --block`|ripgrep and GNU grep: a fixed number of lines|
 |**A symbol, its callers and tests**|`understand`|None|
+|**Run a test, short answer**|`run` keeps the full log and the exit code|`npm test \| tail` returns the code of `tail`|
 |**Only the failures of a test run**|`failures` for five test runners|None|
 |**Wait for a line in a log**|`wait`, then shows the end of the log|GNU `tail` waits for a process, not for text|
 |**Replace one exact text**|`replace` refuses if it occurs twice|GNU `sed -i` changes every matching line|
@@ -209,6 +214,7 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 - macOS head reads the first line faster, by about 2 ms.
 - Unsupported forms may call the system utility. A batch only reads: it takes `git status`, `diff`, `log`, `show` and `rev-parse`, but no scripts and no commands that write.
 - In a batch, uncommitted changes inside a Git submodule are left out without a message. A changed file that needs a clean filter, such as Git LFS, is an error. Use plain Git for both.
+- `jutils run` starts one program without a shell. For pipes, `&&` or variables, run a script.
 - `jutils failures` can miss a crash message it does not know. The exit status of the test runner decides.
 - `jutils replace` writes files. Each old text must match exactly once. [Read the safety limits](docs/guide.md#replace-exact-text-with-the-standalone-cli) before editing.
 
