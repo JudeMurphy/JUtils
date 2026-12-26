@@ -1260,4 +1260,15 @@ fn a_repository_below_the_current_folder_is_searched() {
         assert_eq!(r.0, Some(0), "{r:?}");
         assert!(!p.join("hook.ran").exists(), "{root}");
     }
+    // Nor into one that moved, when the user likes to see such changes in full.
+    let sub = p.join("deep/sub");
+    git(&sub, &["config", "--unset", "core.fsmonitor"]);
+    git(&sub, &["commit", "-qam", "y"]);
+    git(&sub, &["config", "diff.external", hook.to_str().unwrap()]);
+    git(p, &["config", "diff.submodule", "diff"]);
+    let r = run(&["impact", "--root", "."]);
+    assert!(!p.join("hook.ran").exists());
+    let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
+    assert_eq!(v["changes"][0]["path"], "deep/sub", "{r:?}");
+    assert_eq!(v["changes"][1]["path"], "top.rs", "{r:?}");
 }

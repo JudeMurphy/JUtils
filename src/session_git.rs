@@ -132,6 +132,7 @@ impl Git {
                 "--no-renames",
                 // Looking for changes inside a submodule would run its programs.
                 "--ignore-submodules=dirty",
+                "--submodule=short",
                 "--unified=0",
                 "--inter-hunk-context=0",
                 "--patch",
