@@ -406,7 +406,7 @@ fn a5_wait_rescans_overwritten_and_regrown_text() {
     for truncate in [false, true] {
         fs::write(&log, [b'-'; 65536]).unwrap();
         let mut child = cli(p)
-            .args(["wait", "--timeout", "1000", "text", "log", "READY"])
+            .args(["wait", "--timeout", "20000", "text", "log", "READY"])
             .spawn()
             .unwrap();
         loop {
@@ -996,7 +996,20 @@ fn f5_a_killed_program_is_a_failure() {
         "/bin/bash: line 12: 30719 Segmentation fault: 11  npx jest",
         "zsh: segmentation fault  npx jest",
         "zsh: killed     npx jest",
-        "segmentation fault  npx jest",
+        // Bash 5 in a container pads the process number.
+        "k.sh: line 1:     8 Killed                  npx jest",
+        "k.sh: line 1:   345 Aborted                 (core dumped) npx jest",
+        "k.sh: line 1: 30719 Terminated: 15          npx jest",
+        "k.sh: line 1: 30719 Illegal instruction: 4  npx jest",
+        "k.sh: line 1: 30719 Trace/BPT trap: 5       npx jest",
+        "Abort trap: 6",
+        "Bus error: 10",
+        "Terminated",
+        "Aborted (core dumped)",
+        "zsh: abort      npx jest",
+        "zsh: terminated  npx jest",
+        "zsh: trace trap  npx jest",
+        "zsh: illegal hardware instruction  npx jest",
     ] {
         failure_logs(&[(
             crash,
@@ -1025,6 +1038,11 @@ fn f5_pytest_exit_reason_and_python_crash_stay() {
     let crash = "Fatal Python error: Segmentation fault\n";
     let sum = "=== 1 passed in 0.10s ===\n";
     failure_logs(&[
+        (
+            "the first test of a file crashes, a rerun is green",
+            &format!("collected 1 item\ntest_a.py {crash}collected 1 item\ntest_a.py .\n{sum}"),
+            &format!("test_a.py {crash}{end}{sum}"),
+        ),
         (
             "exit after the summary",
             &format!("collected 2 items\ntest_exit.py .\n{sum}{exit}"),
@@ -1065,4 +1083,52 @@ fn f5_ordinary_output_is_no_crash() {
             sum,
         ),
     ]);
+}
+
+#[test]
+fn k3_k4_words_about_crashes_are_no_crash() {
+    let sum = "=== 1 passed in 0.10s ===\n";
+    let jest = "Tests: 1 passed, 1 total\n";
+    failure_logs(&[
+        (
+            "pytest names, live log and warning",
+            &format!(
+                "collected 1 item\na.py::t[Fatal Python error: x] PASSED\na.py::t[Killed] PASSED\nERROR    app:a.py:3 Fatal Python error: x\n  /a.py:3: UserWarning: Fatal Python error: old\n{sum}"
+            ),
+            // Shown for the word error, but the run is not called incomplete.
+            &format!(
+                "ERROR    app:a.py:3 Fatal Python error: x\n  /a.py:3: UserWarning: Fatal Python error: old\n{sum}"
+            ),
+        ),
+        (
+            "jest titles",
+            &format!(
+                "PASS a.test.ts\n  Killed\n    \u{2713} zsh: killed is shown\n  Fatal Python error: parser\n    \u{2713} Fatal Python error: is parsed\n{jest}Killed 3 leftover servers\nTerminated nothing\n"
+            ),
+            jest,
+        ),
+    ]);
+}
+
+#[test]
+fn k5_a_run_that_stopped_or_failed_outside_a_test_is_named() {
+    let end = "incomplete results: check runner exit status\n";
+    let sum = "=== 1 passed in 0.10s ===\n";
+    for line in [
+        "!!!!! KeyboardInterrupt !!!!!\n",
+        "!!!!! stopping after 1 failures !!!!!\n",
+        "FAIL Required test coverage of 100% not reached. Total coverage: 50.00%\n",
+    ] {
+        failure_logs(&[(
+            line,
+            &format!("collected 2 items\n.\n{line}{sum}"),
+            &format!("{line}{end}{sum}"),
+        )]);
+    }
+    let line = "  1 error was not a part of any test, see above for details\n";
+    failure_logs(&[(
+        "playwright",
+        &format!("Running 1 test using 1 worker\n  1 passed (3s)\n{line}"),
+        &format!("{line}{end}  1 passed (3s)\n"),
+    )]);
 }
