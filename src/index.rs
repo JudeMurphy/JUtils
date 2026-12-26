@@ -1,5 +1,6 @@
 //! Session-local, physical repository reads. The cache is private to one worker.
 use crate::symbols;
+pub(crate) mod project;
 use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
 use std::{
     ffi::OsStr,
@@ -32,6 +33,7 @@ struct Tree {
     root: PathBuf,
     dirs: Vec<(PathBuf, Metadata)>,
     files: Vec<Document>,
+
     automaton: Option<(Vec<String>, aho_corasick::AhoCorasick)>,
     terms: Vec<Finder<'static>>,
     watch: Option<Watch>,
@@ -77,6 +79,8 @@ pub fn validate_root(root: &str) -> io::Result<()> {
 pub struct Sources<'a> {
     inputs: Vec<symbols::Source<'a>>,
     stats: serde_json::Value,
+    pub(crate) lexical:
+        std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Sources<'_> {
@@ -87,7 +91,19 @@ impl Sources<'_> {
         full: bool,
     ) -> io::Result<serde_json::Value> {
         let mut answer = symbols::query(&self.inputs, text, changes, full)?;
+        answer["literal_lines"] = self
+            .lexical
+            .get(text.trim())
+            .cloned()
+            .unwrap_or_default()
+            .into();
         answer["index"] = self.stats.clone();
+        if ["literal_only", "skipped"]
+            .iter()
+            .any(|key| self.stats[*key].as_array().is_some_and(|v| !v.is_empty()))
+        {
+            answer["truncated"] = true.into();
+        }
         self.stats["parsed"] = 0.into();
         Ok(answer)
     }
@@ -125,58 +141,7 @@ impl Index {
         Ok(tree)
     }
 
-    // The guard and all borrowed source bytes live only for this read set.
-    pub fn with_sources<T>(
-        &self,
-        root: &str,
-        run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let mut tree = self.tree(root, true)?;
-        tree.verify(None, 1)?;
-        let mut remaining = 32usize << 20;
-        for s in tree.files.iter().filter_map(|d| d.symbols.as_ref()) {
-            remaining = remaining.saturating_sub(s.weight());
-        }
-        let mut parsed = 0;
-        let mut inputs = Vec::with_capacity(tree.files.len());
-        let mut binary = 0;
-        for doc in &mut tree.files {
-            if doc.binary {
-                binary += 1;
-                continue;
-            }
-            let path = doc
-                .path
-                .to_str()
-                .ok_or_else(|| io::Error::other("non UTF-8 source path"))?;
-            if doc.symbols.is_none() {
-                let s = symbols::parse(path, &doc.data)
-                    .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
-                remaining = remaining.checked_sub(s.weight()).ok_or_else(|| {
-                    io::Error::other("symbol cache exceeds 32 MiB, select a narrower directory")
-                })?;
-                doc.symbols = Some(Box::new(s));
-                parsed += 1;
-            }
-            let symbols = doc.symbols.as_deref().unwrap();
-
-            inputs.push(symbols::Source {
-                path,
-                data: &doc.data,
-                symbols,
-            });
-        }
-        let stats = serde_json::json!({"sources":inputs.len(),"parsed":parsed,"binary_skipped":binary,"root":root,"excluded_dirs":EXCLUDED});
-        run(&mut Sources { inputs, stats })
-    }
-
-    pub(crate) fn many(
-        &self,
-        root: &str,
-        keys: &[&str],
-        out: &mut impl Write,
-        workers: usize,
-    ) -> io::Result<u8> {
+    fn check_terms(keys: &[&str]) -> io::Result<()> {
         if keys.is_empty()
             || keys.len() > 512
             || keys
@@ -188,6 +153,26 @@ impl Index {
                 "expected 1..512 nonempty single-line literals, up to 4096 bytes each and 64 KiB total",
             ));
         }
+        Ok(())
+    }
+    pub(crate) fn project_many(
+        &self,
+        root: &str,
+        keys: &[&str],
+        out: &mut impl Write,
+    ) -> io::Result<u8> {
+        Self::check_terms(keys)?;
+        project::many(root, keys, out)
+    }
+
+    pub(crate) fn many(
+        &self,
+        root: &str,
+        keys: &[&str],
+        out: &mut impl Write,
+        workers: usize,
+    ) -> io::Result<u8> {
+        Self::check_terms(keys)?;
         let mut tree = self.tree(root, false)?;
         tree.verify(Some(&Finder::new("")), workers)?;
         if tree

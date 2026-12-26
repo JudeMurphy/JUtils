@@ -69,7 +69,10 @@ fn understand(args: &Value, session: &Session, buf: &mut Buffer) -> Result<Value
         if query.contains('\0') {
             return Err("expected a query without NUL");
         }
-        let (text, failed) = match session.understand(root, query, full, false) {
+        let (text, failed) = match session
+            .understand(root, query, full, false)
+            .and_then(crate::context::bounded)
+        {
             Ok(v) => (v.to_string(), false),
             Err(e) => (e.to_string(), true),
         };
@@ -96,6 +99,30 @@ fn understand(args: &Value, session: &Session, buf: &mut Buffer) -> Result<Value
     session.execute_reads(&commands, buf).map(rows_result)
 }
 
+fn valid(args: &Value, key: &str) -> bool {
+    args.as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "root" || k == key))
+        && args.get("root").is_none_or(Value::is_string)
+}
+fn search(args: &Value, session: &Session, buf: &mut Buffer) -> Result<Value, &'static str> {
+    let terms = args["terms"]
+        .as_array()
+        .ok_or("expected terms")?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("expected strings")?;
+    buf.0.clear();
+    Ok(
+        match session
+            .index
+            .project_many(args["root"].as_str().unwrap_or("."), &terms, buf)
+        {
+            Ok(_) => text_result(String::from_utf8_lossy(&buf.0).into_owned(), false),
+            Err(e) => text_result(e.to_string(), true),
+        },
+    )
+}
 impl Server {
     pub fn handle(&mut self, req: &Value, session: &Session, buf: &mut Buffer) -> Option<Value> {
         let id = &req["id"];
@@ -125,10 +152,43 @@ impl Server {
             }
             "ping" => json!({}),
             _ if !self.ready => return Some(error(id, -32600, "initialize first")),
-            "tools/list" => json!({"tools":[tool(),context_tool()]}),
+            "tools/list" => {
+                let mut tools = vec![
+                    tool(),
+                    context_tool(),
+                    json!({"name":"jutils_search_many","description":"Search a project for any literal","inputSchema":{"type":"object","properties":{"root":{"type":"string"},"terms":{"type":"array","items":{"type":"string"}}},"required":["terms"],"additionalProperties":false}}),
+                ];
+                if session.trusted_mcp {
+                    tools.push(json!({"name":"jutils_impact","description":"Impact of changes in the trusted checkout","inputSchema":{"type":"object","properties":{"root":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}}));
+                }
+                json!({"tools":tools})
+            }
             "tools/call" => {
                 let args = &params["arguments"];
                 let result = match params["name"].as_str() {
+                    Some("jutils_search_many") if valid(args, "terms") => {
+                        search(args, session, buf)
+                    }
+                    Some("jutils_impact")
+                        if session.trusted_mcp
+                            && valid(args, "query")
+                            && args.get("query").is_none_or(Value::is_string) =>
+                    {
+                        Ok(
+                            match session
+                                .understand(
+                                    args["root"].as_str().unwrap_or("."),
+                                    args["query"].as_str().unwrap_or(""),
+                                    false,
+                                    true,
+                                )
+                                .and_then(crate::context::bounded)
+                            {
+                                Ok(v) => text_result(v.to_string(), false),
+                                Err(e) => text_result(e.to_string(), true),
+                            },
+                        )
+                    }
                     Some("jutils_understand") => understand(args, session, buf),
                     Some("jutils_read") if args.as_object().is_some_and(|o| o.len() == 1) => {
                         session.reads(&args["reads"], buf).map(rows_result)

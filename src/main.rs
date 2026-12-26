@@ -30,7 +30,7 @@ use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
-       jutils impact --git /path/to/git [--root DIR] [--full] [QUERY]
+       jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils replace FILE [--all] [--files OLD NEW ...]

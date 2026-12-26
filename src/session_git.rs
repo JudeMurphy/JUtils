@@ -10,6 +10,20 @@ use std::{
     thread,
 };
 
+pub(crate) const EXCLUSIONS: &[&str] = &[
+    ":(exclude,icase).env*",
+    ":(exclude,icase).tabl_runtime_env*",
+    ":(exclude,icase)*.key",
+    ":(exclude,icase)*.pem",
+    ":(exclude,icase)*.p12",
+    ":(exclude,icase)*.p8",
+    ":(exclude,icase)*.pfx",
+    ":(exclude,icase)*.jks",
+    ":(exclude,icase)*.keystore",
+    ":(exclude,icase,glob)**/keys/**",
+    ":(exclude,icase)id_rsa",
+    ":(exclude,icase)id_ed25519",
+];
 pub struct Git {
     path: PathBuf,
     status: Mutex<Option<Vec<u8>>>,
@@ -87,7 +101,10 @@ impl Git {
 
     fn inspect(&self, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
         let mut cmd = self.command();
-        cmd.arg("--literal-pathspecs").args(args);
+        let (root, opts) = args.split_last().unwrap();
+        cmd.args(opts)
+            .arg(format!(":(literal){root}"))
+            .args(EXCLUSIONS);
         let (exit, out, err) = Self::capture(cmd, Vec::new())?;
         warnings.push_str(std::str::from_utf8(&err).map_err(io::Error::other)?);
         if !exit.success() {

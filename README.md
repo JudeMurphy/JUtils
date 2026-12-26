@@ -31,7 +31,7 @@ Use JUtils for read-only file work, always with LC_ALL=C in front.
 Use the normal tool when JUtils refuses a command.
 ```
 
-The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_read` for grouped reads and `jutils_understand` to find a symbol, its callers and likely tests. It cannot change files, run Git or open a shell. There is also a [skill](.agents/skills/jutils/SKILL.md) for Codex and Claude Code.
+The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_read` for grouped reads and `jutils_understand` to find a symbol, its callers and likely tests. It also offers `jutils_search_many` and, for a trusted checkout launched with `--mcp --trusted-git`, `jutils_impact`. It cannot edit files or open a shell. There is also a [skill](.agents/skills/jutils/SKILL.md) for Codex and Claude Code.
 
 ## How it compares
 

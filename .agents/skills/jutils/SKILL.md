@@ -80,3 +80,5 @@ Standalone calls can delegate to native tools and execute side effects. Keep Git
 With captured output use `LC_ALL=C ~/.local/bin/jutils batch grep -nE '^Error|failed' log ::: sed -n '1,3p;7p' log ::: shasum -a 256 log ::: head -6 log ::: tail -1 log ::: wc -l log other ::: ls -t src`. Each read also works in the agent and `jutils_read` with physical in-root paths. A nonzero status stops the CLI batch. Use standalone commands for complex EREs, long listings or paths that need native fallback.
 
 Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD NEW` separately. The original text must match exactly once unless `--all` follows FILE. Never send a replacement to batch, the agent or MCP. See [CLI details](references/cli.md).
+
+Project queries respect .gitignore. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. Search-many reports oversized inputs at line zero. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
