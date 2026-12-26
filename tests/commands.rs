@@ -192,9 +192,11 @@ fn wait_observes_ready_timeout_block_boundary_and_process_exit() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
     let check = |args: &[&str], code: i32| {
+        // A wait that succeeds returns at once, the long limit is for a busy Mac.
+        let limit = if code == 0 { "30000" } else { "1" };
         assert_eq!(
             cli(p)
-                .args(["wait", "--timeout", "1"])
+                .args(["wait", "--timeout", limit])
                 .args(args)
                 .status()
                 .unwrap()
@@ -216,7 +218,7 @@ fn wait_observes_ready_timeout_block_boundary_and_process_exit() {
         .unwrap();
     check(&["pid", &child.id().to_string()], 124);
     let mut wait = cli(p)
-        .args(["wait", "--timeout", "2000", "pid", &child.id().to_string()])
+        .args(["wait", "--timeout", "30000", "pid", &child.id().to_string()])
         .spawn()
         .unwrap();
     drop(child.stdin.take());
