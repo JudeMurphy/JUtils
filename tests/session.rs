@@ -846,3 +846,58 @@ fn directory_watches_do_not_exhaust_small_descriptor_tables() {
         assert_eq!(result[1]["status"], 0);
     }
 }
+
+#[test]
+fn shared_reads_never_expose_replace_or_paths_outside_root() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("empty"), "").unwrap();
+    symlink("..", tmp.path().join("escape")).unwrap();
+    let reads = json!([
+        ["grep", "-nE", "^fir|ext$", "test file"],
+        ["grep", "-F", "-e", "first", "-e", "next", "test file"],
+        ["shasum", "-a", "256", "empty"],
+        ["sed", "-n", "2p;1,2p", "test file"],
+        ["head", "-1", "test file"],
+        ["tail", "-1", "test file"],
+        ["wc", "-l", "empty", "test file"],
+        ["ls", "-t", "."],
+        ["ls", "-t", "escape/."],
+        ["wc", "-l", "test file", "../test file"],
+        ["shasum", "-a", "256", "../empty"],
+        ["replace", "test file", "--files", "test file", "empty"]
+    ]);
+    let mut worker = Client::new(tmp.path(), &[]);
+    let expected = worker.read(reads.clone());
+    assert_eq!(expected[0]["out"], "1:first\n2:next\n");
+    assert_eq!(expected[1]["out"], "first\nnext\n");
+    assert_eq!(
+        expected[2]["out"],
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty\n"
+    );
+    assert_eq!(expected[3]["out"], "first\nnext\nnext\n");
+    assert_eq!(expected[4]["out"], "first\n");
+    assert_eq!(expected[5]["out"], "next\n");
+    assert_eq!(
+        expected[6]["out"],
+        "       0 empty\n       2 test file\n       2 total\n"
+    );
+    assert_eq!(expected[7]["status"], 0);
+    for row in &expected.as_array().unwrap()[8..] {
+        assert_eq!(row["status"], 2);
+    }
+    let mut mcp = Client::new(tmp.path(), &["--mcp"]);
+    let request = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":42,"method":method,"params":params});
+    mcp.send(request("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})));
+    mcp.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let answer = mcp.send(request(
+        "tools/call",
+        json!({"name":"jutils_read","arguments":{"reads":reads}}),
+    ));
+    let rows: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rows, expected);
+    assert_eq!(
+        fs::read(tmp.path().join("test file")).unwrap(),
+        b"first\nnext\n"
+    );
+}

@@ -83,6 +83,12 @@ fn one(
     if tool == "shasum" {
         return sha256::run(cwd, args, out)?.ok();
     }
+    if tool == "wc"
+        && let ["-l", names @ ..] = args
+        && names.len() > 1
+    {
+        return files::line_totals(cwd, names, out)?.ok();
+    }
     if tool == "ls" {
         let (flags, name) = match args {
             [] => (&[][..], "."),

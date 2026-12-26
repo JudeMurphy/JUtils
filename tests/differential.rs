@@ -1747,3 +1747,27 @@ fn replace_is_exact_atomic_and_cli_only() {
         0o751
     );
 }
+
+#[test]
+fn short_reads_and_totals_in_batch() {
+    let mut c = Case::new();
+    c.put(b"one\r\ntwo\nthree");
+    let root = c.dir.path();
+    fs::write(root.join("second"), b"\n").unwrap();
+    for args in [
+        &["head", "-2", "in"][..],
+        &["tail", "-1", "in"],
+        &["wc", "-l", "in", "second", "in"],
+        &["ls", "-t", "."],
+    ] {
+        same(
+            args,
+            c.j(&[&["batch"][..], args].concat()),
+            c.invoke(args, true, false),
+        );
+    }
+    c.compare(&["wc", "-l", "in", "missing"]);
+    c.locale = "en_US.UTF-8";
+    c.fast_on_file(&["tail", "-2"]);
+    c.fast_on_file(&["head", "-1"]);
+}

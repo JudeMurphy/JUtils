@@ -92,16 +92,19 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 "LSCOLORS",
                 "LS_COLORS",
                 "BLOCKSIZE",
+                "LS_SAMESORT",
             ]
             .iter()
             .all(|k| env::var_os(k).is_none()) =>
         {
             let (flags, path) = match args {
                 [] => ("", "."),
-                [flag @ ("-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1")] => (*flag, "."),
+                [flag @ ("-t" | "-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1")] => {
+                    (*flag, ".")
+                }
                 [path] => ("", *path),
                 [
-                    flag @ ("-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1"),
+                    flag @ ("-t" | "-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1"),
                     path,
                 ] => (*flag, *path),
                 _ => return None,
@@ -161,6 +164,9 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             )
         }
         ("cat", [path]) => Some(io::copy(&mut regular(path)?, out).map(|_| 0)),
+        ("wc", ["-l", names @ ..]) if names.len() > 1 => {
+            line_totals(std::path::Path::new(""), names, out)
+        }
         ("wc", [path]) if c && !path.starts_with('-') => {
             Some(count(regular(path)?, "-lwc", Some(path), out))
         }
@@ -170,6 +176,19 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         }
         ("wc", ["-l"]) if fs::metadata("/dev/fd/0").ok()?.is_file() => {
             Some(count(io::stdin().lock(), "-l", None, out))
+        }
+        ("head" | "tail", [short, path]) => {
+            let n = short.strip_prefix('-')?;
+            if n.starts_with('0') {
+                return None;
+            }
+            Some(lines(
+                &mut regular(path)?,
+                tool == "tail",
+                1,
+                number(n)?,
+                out,
+            ))
         }
         ("head" | "tail", [path]) => Some(lines(&mut regular(path)?, tool == "tail", 1, 10, out)),
         // BSD tail interprets a leading zero as octal.
@@ -421,6 +440,32 @@ pub(crate) fn word_counts<const AWK: bool>(buf: &[u8], prev_space: &mut bool) ->
         *prev_space = space;
     }
     (words, lines)
+}
+
+pub(crate) fn line_totals(cwd: &std::path::Path, names: &[&str], out: &mut impl Write) -> Outcome {
+    let mut lines = Vec::with_capacity(names.len());
+    let mut total = 0u64;
+    for &name in names {
+        if name.starts_with(['-', '+']) || name.is_empty() {
+            return None;
+        }
+        let f = regular(cwd.join(name).to_str()?)?;
+        let mut n = 0u64;
+        blocks(f, |buf| {
+            n += memchr_iter(b'\n', buf).count() as u64;
+            Ok(())
+        })
+        .ok()?;
+        total += n;
+        lines.push(n);
+    }
+    Some((|| {
+        for (n, name) in lines.into_iter().zip(names) {
+            writeln!(out, " {n:7} {name}")?;
+        }
+        writeln!(out, " {total:7} total")?;
+        Ok(0)
+    })())
 }
 
 pub(crate) fn file_count(file: File, flag: &str, path: &str, out: &mut impl Write) -> Outcome {
@@ -716,11 +761,27 @@ impl Walk<'_> {
 
 fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
     let ls = flags.is_some();
+    let timed = flags == Some("-t");
+    let mut times = Vec::<(i64, i64)>::new();
+    if crate::SESSION
+        && std::path::Path::new(path).components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if timed || crate::SESSION {
+        return None;
+    }
     // BSD ls enables -A by default for the superuser.
     let hidden = flags.is_none_or(|f| f.contains(['a', 'A']) || unsafe { libc::geteuid() == 0 });
     if path.starts_with(['-', '!', '('])
         || path.ends_with('/')
-        || !fs::symlink_metadata(path).ok()?.is_dir()
+        || (!crate::SESSION && !fs::symlink_metadata(path).ok()?.is_dir())
     {
         return None;
     }
@@ -754,8 +815,23 @@ fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
     // the next readdir, and d_namlen excludes the terminating NUL.
     #[cfg(target_os = "macos")]
     unsafe {
-        let dir = std::ffi::CString::new(path).ok()?;
-        let stream = libc::opendir(dir.as_ptr());
+        let stream = if crate::SESSION {
+            use std::os::fd::AsRawFd;
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+                .open(path)
+                .ok()?;
+            // fdopendir takes ownership only on success.
+            let ptr = libc::fdopendir(dir.as_raw_fd());
+            if !ptr.is_null() {
+                std::mem::forget(dir);
+            }
+            ptr
+        } else {
+            let dir = std::ffi::CString::new(path).ok()?;
+            libc::opendir(dir.as_ptr())
+        };
         if stream.is_null() {
             return None;
         }
@@ -770,6 +846,19 @@ fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
             let name = std::slice::from_raw_parts(raw_name, (*entry).d_namlen as usize);
             if name == b"." || name == b".." || (!hidden && name.starts_with(b".")) {
                 continue;
+            }
+            if timed {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstatat(
+                    libc::dirfd(stream),
+                    raw_name.cast(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) != 0
+                {
+                    break false;
+                }
+                times.push((st.st_mtime, st.st_mtime_nsec));
             }
             if !ls {
                 match (*entry).d_type {
@@ -805,7 +894,13 @@ fn directory(path: &str, flags: Option<&str>, out: &mut impl Write) -> Outcome {
             return None;
         }
     }
-    if ls {
+    if timed {
+        let mut rows: Vec<_> = times.into_iter().zip(names).collect();
+        rows.sort_unstable_by_key(|(time, range)| {
+            (std::cmp::Reverse(*time), &bytes[range.clone()])
+        });
+        names = rows.into_iter().map(|(_, range)| range).collect();
+    } else if ls {
         names.sort_unstable_by_key(|a| std::ffi::OsStr::from_bytes(&bytes[a.clone()]));
     }
     Some((|| {

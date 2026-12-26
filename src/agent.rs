@@ -128,7 +128,7 @@ impl Session {
             "index" => Some(self.index.run(args, out)),
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
-            | "shasum" | "wc" | "sort" | "uniq" | "basename" | "dirname" => {
+            | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename" | "dirname" => {
                 files::run(tool, args, true, out)
             }
             _ => None,
