@@ -350,3 +350,47 @@ fn a3_only_generation_headers_hide_source_and_skips_are_named() {
     assert_eq!(v["literal_lines"], serde_json::json!({"a.rs":[2]}));
     assert_eq!(v["index"]["skipped"], serde_json::json!(["b.rs"]));
 }
+
+#[test]
+fn a4_worker_preserves_descriptor_data() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let data: String = (3..64)
+        .map(|n| format!("/dev/fd/{n}\n/dev/fd/{n}:text\n==> /dev/fd/{n} <==\n"))
+        .collect();
+    for name in ["a", "b"] {
+        fs::write(p.join(name), &data).unwrap();
+    }
+    let reads = [
+        ["grep", "-h", "fd", "a", "b"],
+        ["grep", "-H", "fd", "a", "b"],
+        ["grep", "-hl", "fd", "a", "b"],
+        ["head", "-n", "200", "a", "b"],
+        ["tail", "-n", "200", "a", "b"],
+    ];
+    fs::write(
+        p.join("request"),
+        serde_json::json!({"id":1,"reads":reads}).to_string() + "\n",
+    )
+    .unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_jutils-agent"))
+        .current_dir(p)
+        .env_remove("COMMAND_MODE")
+        .args(["--root", "."])
+        .stdin(fs::File::open(p.join("request")).unwrap())
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    for (i, argv) in reads.iter().enumerate() {
+        let native = Command::new(format!("/usr/bin/{}", argv[0]))
+            .current_dir(p)
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert_eq!(v["results"][i]["status"], 0);
+        assert!(
+            v["results"][i]["out"].as_str().unwrap().as_bytes() == native.stdout,
+            "{argv:?}"
+        );
+    }
+}

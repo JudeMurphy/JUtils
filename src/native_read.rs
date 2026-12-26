@@ -6,7 +6,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn operands(tool: &str, args: &[&str]) -> Option<usize> {
+fn operands(tool: &str, args: &[&str]) -> Option<(usize, bool)> {
+    let (mut hide, mut force, mut list) = (false, false, false);
     let mut n = 0;
     let mut pattern = false;
     while let Some(&word) = args.get(n) {
@@ -39,6 +40,9 @@ fn operands(tool: &str, args: &[&str]) -> Option<usize> {
                 let mut chars = flags.chars();
                 while let Some(ch) = chars.next() {
                     if "aEFGHIiLlnqsvwxcobhu".contains(ch) {
+                        hide |= ch == 'h';
+                        force |= ch == 'H';
+                        list |= matches!(ch, 'l' | 'L');
                         continue;
                     }
                     if "ABCm".contains(ch) {
@@ -114,7 +118,7 @@ fn operands(tool: &str, args: &[&str]) -> Option<usize> {
     {
         return None;
     }
-    Some(n)
+    Some((n, list || !hide && (force || paths.len() > 1)))
 }
 
 pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
@@ -128,7 +132,7 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
         "ls" => "/bin/ls",
         _ => return None,
     };
-    let n = operands(tool, args)?;
+    let (n, labels) = operands(tool, args)?;
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null()).env_remove("GREP_OPTIONS");
     if !crate::SESSION {
@@ -176,7 +180,23 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 }
             });
         }
-        return Some(capture(cmd, &[], tool, args, n, out));
+        return Some(capture(cmd, &[], tool, false, out));
+    }
+    // Data can look exactly like a BSD header. Frame each input ourselves.
+    if matches!(tool, "head" | "tail") && args.len() - n > 1 {
+        let mut one = args[..n].to_vec();
+        for (i, path) in args[n..].iter().enumerate() {
+            if let Err(e) = writeln!(out, "{}==> {path} <==", if i == 0 { "" } else { "\n" }) {
+                return Some(Err(e));
+            }
+            one.push(path);
+            match run(tool, &one, out)? {
+                Ok(0) => (),
+                other => return Some(other),
+            }
+            one.pop();
+        }
+        return Some(Ok(0));
     }
     let mut files = Vec::new();
     let mut aliases = Vec::new();
@@ -203,14 +223,13 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             Ok(())
         });
     }
-    Some(capture(cmd, &aliases, tool, args, n, out))
+    Some(capture(cmd, &aliases, tool, labels, out))
 }
 fn capture(
     mut cmd: Command,
     aliases: &[(String, &str)],
     tool: &str,
-    args: &[&str],
-    n: usize,
+    labels: bool,
     out: &mut impl Write,
 ) -> io::Result<u8> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
@@ -229,28 +248,13 @@ fn capture(
     for line in buf.split_inclusive(|&c| c == b'\n') {
         let start = match tool {
             "wc" => line.iter().position(|&b| b == b'/'),
-            "grep"
-                if args[n..].len() > 1
-                    || args[..n]
-                        .iter()
-                        .any(|s| s.starts_with('-') && s.contains('H')) =>
-            {
-                Some(0)
-            }
-            "grep"
-                if args[..n]
-                    .iter()
-                    .any(|s| s.starts_with('-') && (s.contains('l') || s.contains('L'))) =>
-            {
-                Some(0)
-            }
-            "head" | "tail" if line.starts_with(b"==> ") && aliases.len() > 1 => Some(4),
+            "grep" if labels => Some(0),
             _ => None,
         };
         if let Some(i) = start
             && let Some((alias, name)) = aliases.iter().find(|(a, _)| {
                 line[i..].starts_with(a.as_bytes())
-                    && !line.get(i + a.len()).is_some_and(u8::is_ascii_digit)
+                    && matches!(line.get(i + a.len()), None | Some(b':' | b'-' | b'\n'))
             })
         {
             out.write_all(&line[..i])?;
