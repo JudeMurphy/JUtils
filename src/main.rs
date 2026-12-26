@@ -812,17 +812,7 @@ fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
             }
         }
         ("sed", [script]) => {
-            let (from, to) = script
-                .strip_prefix("s/")?
-                .strip_suffix("/g")?
-                .split_once('/')?;
-            if from.is_empty()
-                || from.len() > 128
-                || !records::literal(from)
-                || !records::literal(to)
-            {
-                return None;
-            }
+            records::substitution(script)?;
         }
         ("head" | "tail", [short]) => {
             files::number(short.strip_prefix('-')?)?;
@@ -872,7 +862,9 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             files::run(tool, argv, c, out)
         };
         #[cfg(target_os = "macos")]
-        let result = result.or_else(|| descriptor_stage(tool, argv));
+        let result = result
+            .or_else(|| records::batch_text(tool, argv, out))
+            .or_else(|| descriptor_stage(tool, argv));
         let Some(status) = result else {
             eprintln!(
                 "jutils: batch stage {} unavailable, run this command separately",

@@ -187,13 +187,7 @@ pub(crate) fn run_retaining_grep(
             search.collect(regular(path)?, Finder::new(needle), mode, tool, out)
         }
         ("sed", [script, path]) => {
-            let (from, to) = script
-                .strip_prefix("s/")?
-                .strip_suffix("/g")?
-                .split_once('/')?;
-            if from.is_empty() || from.len() > 128 || !literal(from) || !literal(to) {
-                return None;
-            }
+            let (from, to) = substitution(script)?;
             let data = text(regular(path)?)?;
             Some(substitute(&data, from, to, out))
         }
@@ -1190,6 +1184,54 @@ impl Search {
         }
         Ok(u8::from(matches == 0 && !matches!(mode, Mode::Wc)))
     }
+}
+
+pub(crate) fn substitution(script: &str) -> Option<(&str, &str)> {
+    let (from, to) = script
+        .strip_prefix("s/")?
+        .strip_suffix("/g")?
+        .split_once('/')?;
+    (!from.is_empty() && from.len() <= 128 && literal(from) && literal(to)).then_some((from, to))
+}
+
+// Only admit operations whose boundaries are identical on valid UTF-8.
+// Consume the validated bytes themselves, never reopen a checked pathname.
+#[cfg(target_os = "macos")]
+pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
+    let (&path, opts) = args.split_last()?;
+    let replacement = match (tool, opts) {
+        ("grep", ["-c", "^" | "."]) if env::var_os("GREP_OPTIONS").is_none() => None,
+        ("awk", ["END {print NR}" | "END { print NR }" | "END{print NR}"])
+            if !path.contains('=') =>
+        {
+            None
+        }
+        ("sed", [script]) => Some(substitution(script)?),
+        _ => return None,
+    };
+    if !utf8_locale() {
+        return None;
+    }
+    // SAFETY: the empty name resolves the environment in a private locale.
+    // Never change the process locale or accept an unrecognized UTF-8 suffix.
+    unsafe {
+        let locale = libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut());
+        if locale.is_null() {
+            return None;
+        }
+        libc::freelocale(locale);
+    }
+    let data = text(regular(path)?)?;
+    std::str::from_utf8(&data).ok()?;
+    if let Some((from, to)) = replacement {
+        return Some(substitute(&data, from, to, out));
+    }
+    let rows = if opts == ["-c", "."] {
+        Rows::Nonempty
+    } else {
+        Rows::All
+    };
+    record_count(tool, &data[..], rows, out)
 }
 
 fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Result<u8> {

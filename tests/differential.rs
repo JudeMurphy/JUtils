@@ -806,6 +806,47 @@ fn separate_fixed_flags_in_batch() {
 }
 
 #[test]
+fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
+    let mut c = Case::new();
+    let stages = [
+        &["grep", "-c", "^"][..],
+        &["grep", "-c", "."],
+        &["awk", "END {print NR}"],
+        &["sed", "s/hit/found/g"],
+    ];
+    let mut data = vec![b'x'; (128 << 10) - 1];
+    data.extend_from_slice("😀\r\n\nhit文hit\nhit".as_bytes());
+    c.put(&data);
+    for locale in ["C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        for stage in stages {
+            c.fast_on_file(stage);
+        }
+    }
+    for tail in [b"\xff".as_slice(), b"\xf0\x9f", b"\0"] {
+        c.put([&data[..], tail].concat());
+        for stage in stages {
+            expect(c.j(&[&["batch"], stage, &["in"]].concat()), 2, b"");
+        }
+    }
+    c.put("\n\n");
+    expect(
+        c.j(&["batch", "grep", "-c", ".", "in", ":::", "cat", "in"]),
+        1,
+        b"0\n",
+    );
+    let mut cmd = c.command(&c.bin);
+    cmd.args(["batch", "awk", "END {print NR}", "in"])
+        .env_remove("LC_ALL")
+        .env("LANG", "en_US.UTF-8");
+    expect(run(&mut cmd), 0, b"2\n");
+    for locale in ["en_US.ISO8859-1", "unknown.UTF-8"] {
+        expect(run(cmd.env("LC_CTYPE", locale)), 2, b"");
+    }
+    expect(run(cmd.env("LC_ALL", "en_US.UTF-8")), 0, b"2\n");
+}
+
+#[test]
 fn utf8_searches_match_native_without_normalization() {
     let mut c = Case::new();
     // Split a scalar at the block boundary, then leave the last line unterminated.
