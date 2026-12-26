@@ -489,3 +489,49 @@ fn n1_unread_files_share_one_closing_line() {
         assert_eq!(r.status.code(), Some(code));
     }
 }
+
+#[test]
+fn n4_worker_refused_counts_print_no_header() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for name in ["a", "b"] {
+        fs::write(p.join(name), "1\n2\n3\n4\n").unwrap();
+    }
+    let reads = [
+        ["head", "-n", "0", "a", "b"],
+        ["head", "-n", "-3", "a", "b"],
+        ["head", "-c", "0", "a", "b"],
+        ["head", "-n", "2", "a", "b"],
+        ["tail", "-n", "0", "a", "b"],
+        ["tail", "-n", "-3", "a", "b"],
+    ];
+    fs::write(
+        p.join("request"),
+        serde_json::json!({"id":1,"reads":reads}).to_string() + "\n",
+    )
+    .unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_jutils-agent"))
+        .current_dir(p)
+        .env_remove("COMMAND_MODE")
+        .args(["--root", "."])
+        .stdin(fs::File::open(p.join("request")).unwrap())
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    for (i, argv) in reads.iter().enumerate() {
+        let native = Command::new(format!("/usr/bin/{}", argv[0]))
+            .current_dir(p)
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        let got = &v["results"][i];
+        assert_eq!(
+            (got["status"].as_i64(), got["out"].as_str().unwrap().as_bytes()),
+            (
+                native.status.code().map(i64::from),
+                native.stdout.as_slice()
+            ),
+            "{argv:?}"
+        );
+    }
+}

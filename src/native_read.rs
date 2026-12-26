@@ -186,15 +186,20 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     if matches!(tool, "head" | "tail") && args.len() - n > 1 {
         let mut one = args[..n].to_vec();
         for (i, path) in args[n..].iter().enumerate() {
-            if let Err(e) = writeln!(out, "{}==> {path} <==", if i == 0 { "" } else { "\n" }) {
-                return Some(Err(e));
-            }
             one.push(path);
-            match run(tool, &one, out)? {
+            // A refused count prints nothing, so the header waits for the status.
+            let mut body = Vec::new();
+            match run(tool, &one, &mut body)? {
                 Ok(0) => (),
                 other => return Some(other),
             }
             one.pop();
+            let gap = if i == 0 { "" } else { "\n" };
+            if let Err(e) =
+                writeln!(out, "{gap}==> {path} <==").and_then(|_| out.write_all(&body))
+            {
+                return Some(Err(e));
+            }
         }
         return Some(Ok(0));
     }
