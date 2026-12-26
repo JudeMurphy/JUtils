@@ -179,7 +179,10 @@ pub(crate) fn run_retaining_grep(
                 "=" => Mode::Index,
                 _ => return None,
             };
-            let mut search = Search::default();
+            let mut search = Search {
+                validate_utf8: !c,
+                ..Search::default()
+            };
             let needle = search.literal(needle)?;
             if needle.len() > 128 {
                 return None;
@@ -1220,6 +1223,9 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
             if !path.contains('=') =>
         {
             None
+        }
+        ("sed", ["-n", script]) if script.starts_with('/') && verified_utf8_locale() => {
+            return run(tool, args, out, None, false);
         }
         ("sed", [script]) => Some(substitution(script)?),
         _ => return None,

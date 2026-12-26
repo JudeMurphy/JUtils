@@ -780,6 +780,10 @@ fn main() -> ExitCode {
             Ok(result) => Some(result),
             Err(mut cmd) => return execute(&mut cmd),
         },
+        #[cfg(target_os = "macos")]
+        ("sed", Some(a)) if fast && !c => {
+            files::run(tool, a, c, &mut out).or_else(|| records::batch_text(tool, a, &mut out))
+        }
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
