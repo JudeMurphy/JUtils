@@ -104,6 +104,7 @@ mod recursive {
 
     struct Search<'a> {
         needle: Finder<'a>,
+        prefix: bool,
         utf8: bool,
         list: bool,
         numbered: bool,
@@ -161,7 +162,8 @@ mod recursive {
             }
             let n = meta.len() as usize;
             // In a UTF-8 locale validate the entire file before even a list hit.
-            if self.utf8 && n > FILE_LIMIT {
+            // Prefix matching also needs the true start of every line.
+            if (self.utf8 || self.prefix) && n > FILE_LIMIT {
                 return None;
             }
             let size = n.min(FILE_LIMIT);
@@ -211,7 +213,11 @@ mod recursive {
                     partial = true;
                     continue;
                 }
-                while let Some(hit) = self.needle.find(rest) {
+                while let Some(hit) = self
+                    .needle
+                    .find_iter(rest)
+                    .find(|&i| !self.prefix || i == 0 || rest[i - 1] == b'\n')
+                {
                     if self.list {
                         out.extend_from_slice(path);
                         out.push(b'\n');
@@ -324,14 +330,18 @@ mod recursive {
             }
             _ => return None,
         };
+        let fixed = flags.ends_with('F');
+        let prefix = !fixed && pattern.starts_with('^');
+        let text = if prefix { &pattern[1..] } else { pattern };
         if !matches!(flags, "-rnF" | "-rn" | "-rlF" | "-rl" | "-r" | "-rF")
-            || (utf8 && !flags.ends_with('F'))
+            || (utf8 && !fixed && !prefix)
+            || (prefix && (text.is_empty() || !crate::records::literal(text)))
             || pattern.is_empty()
             || pattern.len() > 256
             || !pattern.is_ascii()
             || pattern.starts_with('-')
             || pattern.contains('\n')
-            || (!flags.ends_with('F') && pattern.contains(['\\', '.', '[', '*', '^', '$']))
+            || (!fixed && text.contains(['\\', '.', '[', '*', '^', '$']))
             || root.starts_with('-')
             || std::env::var_os("GREP_OPTIONS").is_some()
         {
@@ -355,7 +365,8 @@ mod recursive {
             return None;
         }
         let search = Search {
-            needle: Finder::new(pattern),
+            needle: Finder::new(text),
+            prefix,
             utf8,
             list: flags.contains('l'),
             numbered: flags.contains('n'),
@@ -759,10 +770,7 @@ fn main() -> ExitCode {
     {
         use std::os::fd::AsFd;
         // Restoring SIGPIPE's disposition does not unblock an inherited mask.
-        if !fast
-            || recursive::sigpipe_blocked()
-            || (!c && (!flags.ends_with('F') || !records::verified_utf8_locale()))
-        {
+        if !fast || recursive::sigpipe_blocked() || (!c && !records::verified_utf8_locale()) {
             return native();
         }
         let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
@@ -999,6 +1007,26 @@ fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
 
 #[cfg(all(test, target_os = "macos"))]
 static RECURSIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_prefix_skips_midline_hits_without_losing_line_numbers() {
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("a");
+    std::fs::write(&file, "πhit\nhit1\nno hit\n^hit\nhit2").unwrap();
+    for utf8 in [false, true] {
+        let mut out = Vec::new();
+        let args = ["-rn", "^hit", root.to_str().unwrap()];
+        let result = recursive::run(&args, &mut out, None, utf8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, 0);
+        let path = file.display();
+        assert_eq!(out, format!("{path}:2:hit1\n{path}:5:hit2\n").as_bytes());
+    }
+}
 
 #[cfg(target_os = "macos")]
 #[test]
