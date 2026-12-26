@@ -78,6 +78,8 @@ def cases(root):
                 names.append(relative + "\n")
     yield "folder", "".join(sorted(matches)).encode(), {
         "JUtils": "jutils search-many --root tree fail | sort",
+        # An extra line, not in the table: the same search without ignore rules.
+        "JUtils grep": "jutils grep -rnF fail tree | sort",
         "macOS": "grep -rnF fail tree | sort",
         "GNU": "ggrep -rnF fail tree | sort",
         "rg": "rg --hidden --no-ignore -nF fail tree | sort",
@@ -140,7 +142,8 @@ def main():
         "utc": datetime.now(timezone.utc).isoformat(),
         "machine": sp.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "macOS": platform.mac_ver()[0], "python": platform.python_version(),
-        "revision": args.revision, "rounds": args.rounds, "versions": {},
+        "revision": args.revision, "rounds": args.rounds,
+        "load_average": [round(n, 1) for n in os.getloadavg()], "versions": {},
         "sha256": {}, "tasks": {},
     }
     for name, path in tools.items():

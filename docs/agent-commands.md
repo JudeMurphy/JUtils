@@ -56,7 +56,7 @@ LC_ALL=C jutils batch stat -f '%N %z %m' src/main.rs src/files.rs ::: \
   dirname src/main.rs ::: basename -s .rs src/main.rs src/files.rs
 ```
 
-**A batch stops at the first nonzero status** and joins stdout without separators. A grep miss returns 1. An unavailable stage returns 2. Preserve earlier results and retry only the affected read. Standalone commands can run native tools with their usual side effects. Respect approvals for every operation.
+**A batch runs every stage** and joins stdout without separators. It names a miss, a missing file or an unavailable stage on stderr and returns the first nonzero status at the end. A grep miss returns 1. An unavailable stage returns 2. Retry only the affected read. Standalone commands can run native tools with their usual side effects. Respect approvals for every operation.
 
 `LC_ALL=C jutils pipe grep -aF ERROR build.log :: wc -l` treats binary data as text and succeeds on zero matches. Check stderr. To propagate search failures, use `pipefail` and pass the path as data.
 

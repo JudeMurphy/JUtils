@@ -12,7 +12,7 @@ description: Use JUtils on macOS to trace one or more symbols, identify candidat
 | Locate definitions, callers or candidate tests | Use `jutils_understand` for one or several symbols in the same source tree. For a single CLI query use `jutils understand --root src parse_config`. |
 | Many literals, one result per matching line | Send `["index","many","src","warning","error"]` as one read or run `jutils search-many --root src -- warning error`. Up to 512 terms. |
 | Independent reads, separate outputs or repeated inspection after edits | Use the approved `jutils_read` tool if exposed. A host with persistent pipes can reuse `jutils-agent` instead. |
-| Several short reads that should stop on failure | `jutils batch` with `:::` between commands. Output is concatenated without separators. |
+| Several short reads in one call | `jutils batch` with `:::` between commands. Every stage runs. Output is concatenated without separators. |
 | Numbered excerpts or literal search followed by a count | `jutils pipe` with `::` between supported stages. |
 | A single file, path check, transformation or diff | `jutils TOOL ARGS...` or the project's required utility. Use shell builtins for a single `pwd`, `cd` or existence check. |
 | Shell control flow, redirection or individual pipeline statuses | Use JBash if adopted or the specified interpreter. Use JTerm for a requested visible session. |
@@ -71,7 +71,7 @@ jutils pipe nl -ba src/main.rs :: sed -n 40,60p
 jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 ```
 
-Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. For unsupported locale and binary grep shapes, batch delegates approved forms to native grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A batch runs every stage, also after a grep miss, a diff difference, a missing file or an unavailable stage. Stderr names each such stage and the first non-zero status is returned at the end. Use `&&` between separate calls when a later read must not run. A stage may also be `git [-C DIR] status|diff|log|show|rev-parse` or an `rg` search, and any read may end in filters after `::`, for example `jutils batch git log -9 --oneline :: cut -c1-80 ::: cat run.log :: rg '^FAIL' :: tail -n 8`. Filters are head, tail, cut, grep, rg, wc, sort, uniq, tr, nl, cat, rev and `sed -n` ranges. The last non-zero status of a pipeline counts. Repository settings cannot start a program there: signature checks, text conversion, external diffs and changes inside submodules are off, and a changed file that needs a clean filter such as Git LFS is an error. Use plain Git for those. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
+Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. For unsupported locale and binary grep shapes, batch delegates approved forms to native grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A batch runs every stage, also after a grep miss, a diff difference, a missing file or an unavailable stage. Stderr names each such stage and the first non-zero status is returned at the end. Use `&&` between separate calls when a later read must not run. A stage may also be `git [-C DIR] status|diff|log|show|rev-parse` or an `rg` search, and any read may end in filters after `::`, for example `jutils batch git log -9 --oneline :: cut -c1-80 ::: cat run.log :: rg '^FAIL' :: tail -n 8`. Filters are head, tail, cut, grep, rg, wc, sort, uniq, tr, nl, cat, rev and `sed -n` ranges. The last non-zero status of a pipeline counts. Repository settings cannot start a program there: signature checks, text conversion, external diffs are off. Uncommitted changes inside a Git submodule are left out of status and diff without a message. A changed file that needs a clean filter such as Git LFS is an error. Use plain Git for those. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
 Standalone calls can delegate to native tools and execute side effects. Keep writes and other Git commands outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
 
@@ -79,11 +79,11 @@ Standalone calls can delegate to native tools and execute side effects. Keep wri
 
 With captured output use `LC_ALL=C ~/.local/bin/jutils batch grep -nE '^Error|failed' log ::: sed -n '1,3p;7p' log ::: shasum -a 256 log ::: head -6 log ::: tail -1 log ::: wc -l log other ::: ls -t src`. Each read also works in the agent and `jutils_read` with physical in-root paths. A nonzero status does not stop the CLI batch, the first one is returned at the end. Use standalone commands for complex EREs, long listings or paths that need native fallback.
 
-Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD NEW` separately. The original text must match exactly once unless `--all` follows FILE. Never send a replacement to batch, the agent or MCP. See [CLI details](references/cli.md).
+Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD_FILE NEW_FILE` separately. The original text must match exactly once unless `--all` follows FILE. Never send a replacement to batch, the agent or MCP. See [CLI details](references/cli.md).
 
-Project queries respect .gitignore. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. Search-many reports oversized inputs at line zero. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
+Project queries respect .gitignore. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. `search-many` names generated files and files over 2 MiB on line zero and ends with one line zero that counts every skipped file by reason. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
 
-Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Use jutils_read in MCP. The first nonzero CLI stage stops the batch. No writes or shell programs.
+Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Use jutils_read in MCP. Every CLI stage runs. No writes or shell programs.
 
 Use `jutils replace < edits.json` for multiple files. Input example
 `[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
@@ -93,7 +93,7 @@ In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porce
 
 On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rescans text on changes, including rewrites and rotation. CLI only.
 
-Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.
+Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Error lines that a test printed are left out once the summary of that runner follows. `incomplete results` means the log has no summary or a crash was found. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.
 
 ## Save a second call
 
