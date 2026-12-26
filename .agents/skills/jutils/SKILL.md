@@ -71,7 +71,7 @@ jutils pipe nl -ba src/main.rs :: sed -n 40,60p
 jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 ```
 
-Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. In UTF-8 locales a batch refuses invalid text, NUL bytes and case-insensitive grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
+Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. For unsupported locale and binary grep shapes, batch delegates approved forms to native grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
 Standalone calls can delegate to native tools and execute side effects. Keep Git and writes outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
 
@@ -92,3 +92,5 @@ Each old value must appear exactly once in the original and spans cannot overlap
 In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porcelain v2 status, staged and unstaged diffs. Use the indicated Git command to expand shortened patches. Untracked files appear by name. MCP exposes `jutils_changes` with an optional relative root only on a trusted Git server.
 
 On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rereads only the overlap on append. CLI only.
+
+Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.

@@ -1,0 +1,250 @@
+//! Extract runner diagnostics from a local text log in one pass.
+use crate::{files, index::project::private};
+use std::{
+    collections::BTreeSet,
+    io::{self, BufRead, BufReader},
+};
+
+fn clean(bytes: &[u8]) -> String {
+    let mut result = Vec::new();
+    let mut chars = bytes.iter().copied().peekable();
+    while let Some(c) = chars.next() {
+        if c == 27 && chars.peek() == Some(&b'[') {
+            chars.next();
+            for b in chars.by_ref() {
+                if (64..=126).contains(&b) {
+                    break;
+                }
+            }
+        } else if c >= 32 || c == 9 {
+            result.push(c)
+        }
+    }
+    String::from_utf8_lossy(&result).trim_end().to_owned()
+}
+fn counted(s: &str, suffix: &str) -> bool {
+    s.split_once(' ')
+        .is_some_and(|(n, rest)| n.parse::<usize>().is_ok() && rest.starts_with(suffix))
+}
+fn python_case(s: &str) -> bool {
+    (s.starts_with("FAILED ") || s.starts_with("ERROR ")) && (s.contains("::") || s.contains(".py"))
+}
+fn playwright_case(s: &str) -> bool {
+    s.split_once(") ").is_some_and(|(n, case)| {
+        n.parse::<u32>().is_ok()
+            && (case.starts_with('[')
+                || case.contains(" › ")
+                || case.contains(".spec.")
+                || case.contains(".test."))
+    })
+}
+#[derive(Default)]
+struct Report {
+    formats: BTreeSet<&'static str>,
+    details: String,
+    summaries: String,
+    block: Option<&'static str>,
+    heading: String,
+}
+impl Report {
+    fn line(&mut self, line: &str) {
+        let s = line.trim();
+        if s.is_empty() {
+            return;
+        }
+        if matches!(s, "● Console" | "● Console output" | "● Console Output")
+            || s.starts_with("console.")
+            || s.contains("Captured log")
+            || s.contains("Captured stdout")
+            || s.contains("Captured stderr")
+        {
+            self.block = None;
+            return;
+        }
+        let stripped = s.trim_matches('=').trim();
+        let mut header = false;
+        let mut summary = false;
+        let format = if s.starts_with("FAIL ") || s == "FAIL" || s.starts_with("● ") {
+            header = true;
+            "jest"
+        } else if s.starts_with("Test Suites:")
+            || s.starts_with("Tests:")
+            || s.starts_with("Snapshots:")
+            || s.starts_with("Time:") && self.formats.contains("jest")
+        {
+            summary = true;
+            "jest"
+        } else if python_case(s) || s.starts_with("E   ") || s.starts_with("E\t") {
+            header = true;
+            "pytest"
+        } else if s.contains("test session starts")
+            || s.contains("short test summary info")
+            || matches!(stripped, "FAILURES" | "ERRORS")
+            || s.starts_with("collected ") && s.contains(" items")
+        {
+            self.block = None;
+            self.formats.insert("pytest");
+            return;
+        } else if s.starts_with("___") && s.ends_with("___") {
+            self.heading = line.to_owned();
+            self.block = None;
+            return;
+        } else if (stripped.contains(" in ") || s.starts_with('='))
+            && [
+                " failed",
+                " passed",
+                " error",
+                " skipped",
+                " deselected",
+                " no tests ran",
+            ]
+            .iter()
+            .any(|w| stripped.contains(w))
+            && stripped.starts_with(|c: char| c.is_ascii_digit())
+        {
+            summary = true;
+            if self.formats.contains("playwright") && !self.formats.contains("pytest") {
+                "playwright"
+            } else {
+                "pytest"
+            }
+        } else if playwright_case(s)
+            || s.starts_with('[')
+                && s.contains(" › ")
+                && !s.contains("Running ")
+                && self.formats.contains("playwright")
+                && !s.starts_with("[1/")
+                && !s.split(']').next().unwrap_or("").contains('/')
+        {
+            header = true;
+            "playwright"
+        } else if s.starts_with("Running ")
+            && (s.contains(" tests using ") || s.contains(" test using "))
+        {
+            self.block = None;
+            self.formats.insert("playwright");
+            return;
+        } else if [
+            "failed",
+            "passed",
+            "skipped",
+            "flaky",
+            "did not run",
+            "interrupted",
+            "timed out",
+        ]
+        .iter()
+        .any(|w| counted(s, w))
+        {
+            summary = true;
+            "playwright"
+        } else if s.starts_with("test ") && s.ends_with("... FAILED")
+            || s.starts_with("---- ") && s.ends_with(" stdout ----")
+            || s.starts_with("thread '") && s.contains("panicked at")
+        {
+            header = true;
+            "cargo"
+        } else if s.starts_with("test result: ") || s.starts_with("error: test failed") {
+            summary = true;
+            "cargo"
+        } else if s.contains(" > ") && s.ends_with(" FAILED") {
+            header = true;
+            "gradle"
+        } else if s.starts_with("BUILD FAILED")
+            || s.starts_with("BUILD SUCCESSFUL")
+            || s.contains(" tests completed")
+            || s.contains(" test completed")
+        {
+            summary = true;
+            "gradle"
+        } else if s.starts_with("PASS ")
+            || s.starts_with("test ") && s.ends_with("... ok")
+            || s.ends_with(" PASSED")
+            || s.ends_with(" SKIPPED")
+            || s.starts_with("> Task ")
+            || s.starts_with("Running ")
+            || s.starts_with("Ran all test")
+            || s.starts_with("failures:")
+            || s.starts_with("Summary of all failing tests")
+            || s.starts_with("Captured ")
+            || s.starts_with("---")
+            || s.starts_with("===")
+            || s.starts_with("console.")
+            || s.contains("Captured stdout")
+            || s.contains("Captured stderr")
+        {
+            self.block = None;
+            return;
+        } else if self.block.is_some()
+            && (line.starts_with(char::is_whitespace)
+                || s.starts_with("Error:")
+                || s.starts_with("AssertionError")
+                || s.starts_with("Caused by:")
+                || s.starts_with("assertion ")
+                || s.starts_with("left:")
+                || s.starts_with("right:")
+                || s.starts_with("note:"))
+        {
+            self.block.unwrap()
+        } else {
+            return;
+        };
+        self.formats.insert(format);
+        if summary {
+            self.block = None;
+            self.summaries.push_str(line);
+            self.summaries.push('\n');
+        } else {
+            if header {
+                self.block = Some(format);
+            }
+            if format == "pytest" && !self.heading.is_empty() {
+                self.details.push_str(&std::mem::take(&mut self.heading));
+                self.details.push('\n');
+            }
+            self.details.push_str(line);
+            self.details.push('\n');
+        }
+    }
+}
+pub fn command(path: &str) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if private(path) {
+        return Err(io::Error::other("private log path"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular log file"));
+    }
+    parse(file)
+}
+pub(crate) fn extract(path: &str) -> io::Result<String> {
+    if private(path) {
+        return Err(io::Error::other("private log path"));
+    }
+    let file = files::regular(path)
+        .ok_or_else(|| io::Error::other("expected physical relative log file"))?;
+    parse(file)
+}
+fn parse(file: std::fs::File) -> io::Result<String> {
+    let mut report = Report::default();
+    let mut buf = Vec::new();
+    let mut reader = BufReader::new(file);
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        for part in buf.split(|&b| b == b'\r') {
+            report.line(&clean(part))
+        }
+    }
+    if report.formats.is_empty() {
+        return Err(io::Error::other("unknown test log format"));
+    }
+    report.details.push_str(&report.summaries);
+    Ok(report.details)
+}

@@ -926,3 +926,69 @@ fn native_batch_uses_physical_inputs_and_preserves_labels() {
     assert_eq!(rows[5]["status"], 0);
     assert!(!tmp.path().join("bad").exists());
 }
+
+#[test]
+fn dedicated_mcp_tools_keep_edits_out_of_the_server() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("tests.log"),
+        "test bad ... FAILED\ntest result: FAILED.\n",
+    )
+    .unwrap();
+    fs::write(root.join("module.rs"), "fn entry() {}").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("/usr/bin/git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut c = Client::new(root, &["--mcp", "--trusted-git"]);
+    let req = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    c.send(req("initialize", json!({"protocolVersion":"2025-06-18"})));
+    c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    for (name, args, expected) in [
+        (
+            "jutils_search_many",
+            json!({"terms":["entry"]}),
+            "module.rs:1:",
+        ),
+        ("jutils_changes", json!({}), "branch.oid"),
+        ("jutils_impact", json!({}), "module.rs"),
+        (
+            "jutils_failures",
+            json!({"path":"tests.log"}),
+            "test bad ... FAILED",
+        ),
+    ] {
+        let r = c.send(req("tools/call", json!({"name":name,"arguments":args})));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+    let r = c.send(req(
+        "tools/call",
+        json!({"name":"jutils_replace","arguments":{}}),
+    ));
+    assert_eq!(r["error"]["code"], -32602);
+}

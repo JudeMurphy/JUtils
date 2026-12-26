@@ -36,6 +36,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
        jutils wait [--timeout MS] file PATH | text PATH TEXT | pid PID
+       jutils failures LOG  (Jest, Playwright, pytest, cargo, Gradle)
        jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
@@ -649,6 +650,26 @@ fn main() -> ExitCode {
     let prefix = match tool {
         #[cfg(target_os = "macos")]
         "wait" if !gnu => return wait::command(&args),
+        #[cfg(target_os = "macos")]
+        "failures" | "changes" | "replace" if !gnu && args.len() == 1 && args[0] == "--help" => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(target_os = "macos")]
+        "failures" if !gnu && args.len() == 1 => {
+            return match args[0]
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid log path"))
+                .and_then(jcore::failures::command)
+                .and_then(|s| io::stdout().write_all(s.as_bytes()))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("jutils failures: {e}");
+                    ExitCode::from(2)
+                }
+            };
+        }
         #[cfg(target_os = "macos")]
         "changes" if !gnu && args.is_empty() => {
             return match jcore::changes::summary(".")

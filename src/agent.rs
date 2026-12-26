@@ -1,4 +1,4 @@
-//! One permission domain per stdio session. No socket, shell or native fallback.
+//! One permission domain per stdio session. No socket or shell. Native fallbacks take only validated reads.
 const SESSION: bool = true;
 const EMBEDDED: bool = false;
 mod alternatives;
@@ -7,6 +7,7 @@ pub mod changes;
 pub mod context;
 mod diff;
 mod excerpts;
+pub mod failures;
 mod files;
 mod index;
 mod mcp;

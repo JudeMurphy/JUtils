@@ -223,3 +223,46 @@ fn wait_observes_ready_timeout_block_boundary_and_process_exit() {
     child.wait().unwrap();
     assert!(wait.wait().unwrap().success());
 }
+#[test]
+fn failures_keeps_diagnostics_and_drops_passes() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for (header, diagnostic, summary) in [
+        (
+            "FAIL lib.test.ts",
+            "  ● test name\n    Expected: 1",
+            "Tests: 1 failed, 1 passed, 2 total",
+        ),
+        (
+            "  1) [webkit] › example.spec.ts:1:1 › test",
+            "    Error: failed",
+            "  1 failed",
+        ),
+        (
+            "FAILED tests/test_example.py::test_it",
+            "E   AssertionError: 1",
+            "=== 1 failed in 0.1s ===",
+        ),
+        (
+            "test suite::t ... FAILED",
+            "thread 'suite::t' panicked at foo.rs:1",
+            "test result: FAILED. 0 passed; 1 failed",
+        ),
+        (
+            "Class > method FAILED",
+            "    java.lang.AssertionError",
+            "2 tests completed, 1 failed",
+        ),
+    ] {
+        fs::write(p.join("log"),format!("PASS ignore\n\x1b[31m{header}\x1b[0m\r\n{diagnostic}\ntest unrelated ... ok\n{summary}")).unwrap();
+        let r = cli(p).args(["failures", "log"]).output().unwrap();
+        assert_eq!(
+            String::from_utf8(r.stdout).unwrap(),
+            format!("{header}\n{diagnostic}\n{summary}\n")
+        );
+    }
+    fs::write(p.join("log"), "unknown build\n").unwrap();
+    let r = cli(p).args(["failures", "log"]).output().unwrap();
+    assert_eq!(r.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("unknown"));
+}

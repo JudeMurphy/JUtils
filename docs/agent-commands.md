@@ -25,7 +25,10 @@ JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat REA
 | Locate an implementation | `rg -n -F 'fn run' src` or `rg --files -g '*.rs'` | Use native ripgrep for ignore-aware discovery. Use the project's syntax search, such as `ast-grep`, for code structure. |
 | Include hidden and ignored files | `jutils find src -name '*.rs' -type f` | This skips symlink targets. Omit `-type f` to include matching directories and links. Append `-print0` for NUL delimiters. Use native `find` for pruning or richer globs. |
 | Find a declaration and callers | `jutils understand --root src context_row` | Check [syntax limits](worker.md#code-context) and verify the candidate references. |
-| Search for any literal | `jutils search-many --root src -- TODO FIXME` | Hidden and ignored files are included. Use ripgrep for ignore rules. |
+| Search for any literal | `jutils search-many --root src -- TODO FIXME` | Respects .gitignore. Check line 0 for oversized files. |
+| Inspect a trusted checkout | `jutils changes` | Includes staged and unstaged patches. |
+| Check a test log | `jutils failures tests.log` | Unrecognized input returns 2. Keep logs private. |
+| Wait for output | `jutils wait --timeout 3000 text tests.log finished` | Timeout returns 124. |
 | Suggest checks after edits | `jutils impact --git /usr/bin/git --root src` | Requires a trusted checkout and approved Git. Verify the full suite before shipping. |
 | Search a known file | `jutils batch rg -nF 'fn run' src/files.rs` | This uses one explicit stage with the batch exit and pipe rules. Use ripgrep directly for regexes, configuration, binary detection, multiple files or a consumer that can close the pipe. |
 | Compare files | `jutils diff -q old.rs new.rs` or `jutils diff -u old.rs new.rs` | Status 1 means different. Use a separate call if the next read must still run. Keep repository diffs with Git. |

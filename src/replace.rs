@@ -729,9 +729,10 @@ fn held_writer_changes_bytes_after_last_check() -> io::Result<()> {
 #[test]
 fn randomized_edits_use_original_offsets() -> io::Result<()> {
     let d = tempfile::tempdir()?;
-    let p = d.path().join("a");
     let mut seed = 111u32;
     for i in 0..3000 {
+        // A concurrently forked child may still hold the previous inode until exec.
+        let p = d.path().join(i.to_string());
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let pad = "λ\r\n".repeat((seed % 11) as usize);
         let before = format!("{pad}<a>{pad}<b>{i}");
@@ -746,6 +747,7 @@ fn randomized_edits_use_original_offsets() -> io::Result<()> {
             plan.commit(|| Ok(()))?;
             assert_eq!(std::fs::read_to_string(&p)?, plan.changed);
         }
+        std::fs::remove_file(&p)?;
     }
     Ok(())
 }
