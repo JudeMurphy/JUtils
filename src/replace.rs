@@ -147,10 +147,20 @@ fn apply(
     if spans.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(io::Error::other("overlapping replacements"));
     }
-    if spans
+    // Compare the combined output, since neighboring edits can cancel each other.
+    let mut cursor = 0;
+    let rest = spans
         .iter()
-        .all(|&(start, end, new)| &text[start..end] == new)
-    {
+        .try_fold(text.as_str(), |rest, &(start, end, new)| {
+            let tail = if rest.len() == text.len() - cursor {
+                &text[start..]
+            } else {
+                rest.strip_prefix(&text[cursor..start])?
+            };
+            cursor = end;
+            tail.strip_prefix(new)
+        });
+    if rest.is_some_and(|tail| tail.len() == text.len() - cursor) {
         return Ok(());
     }
     let parent = path
@@ -267,6 +277,7 @@ fn publish(
     }
     let ready = tmp.as_file();
     ready.try_lock()?;
+    let written = ready.metadata()?.modified()?;
     // SAFETY: both descriptors remain open. No data fork is copied.
     if unsafe {
         libc::fcopyfile(
@@ -279,6 +290,8 @@ fn publish(
     {
         return Err(io::Error::last_os_error());
     }
+    // COPYFILE_METADATA also copied the old mtime. Keep the timestamp of the new bytes.
+    ready.set_modified(written)?;
     if !metadata_matches(file, ready)? {
         return Err(io::Error::other("cannot preserve file metadata"));
     }
@@ -481,10 +494,49 @@ fn replace_keeps_file_metadata() -> io::Result<()> {
 }
 
 #[test]
+fn changed_input_rebuilds_make_target() -> io::Result<()> {
+    use std::{
+        fs,
+        process::Command,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input");
+    let new = dir.path().join("new");
+    let derived = dir.path().join("derived");
+    fs::write(
+        dir.path().join("Makefile"),
+        "derived: input\n\tcp input derived\n",
+    )?;
+    fs::write(&input, "before")?;
+    fs::write(&derived, "before")?;
+    fs::write(&new, "edited")?;
+    let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    File::open(&input)?.set_modified(old)?;
+    File::open(&derived)?.set_modified(old + Duration::from_secs(60))?;
+    let args = [
+        "--files".into(),
+        input.clone().into_os_string(),
+        new.into_os_string(),
+    ];
+    apply(&input, false, &args, || Ok(()))?;
+    assert_eq!(fs::read(&input)?, b"edited");
+    let build = Command::new("/usr/bin/make")
+        .current_dir(dir.path())
+        .env_remove("MAKEFLAGS")
+        .arg("derived")
+        .output()?;
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(fs::read(derived)?, b"edited", "{build:?}");
+    Ok(())
+}
+
+#[test]
 fn identical_replacement_keeps_the_original_inode() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("t");
     std::fs::write(&path, "unchanged")?;
+    File::open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
     let before = path.metadata()?;
     let args = [
         "--files".into(),
@@ -493,6 +545,22 @@ fn identical_replacement_keeps_the_original_inode() -> io::Result<()> {
     ];
     apply(&path, false, &args, || Ok(()))?;
     assert_eq!(before.ino(), path.metadata()?.ino());
+    assert_eq!(before.modified()?, path.metadata()?.modified()?);
+
+    // Two adjacent rules can move a byte between matches without changing the file.
+    let mut pair = Vec::new();
+    for (i, word) in ["un", "u", "changed", "nchanged"].iter().enumerate() {
+        if i % 2 == 0 {
+            pair.push("--files".into());
+        }
+        let part = dir.path().join(i.to_string());
+        std::fs::write(&part, word)?;
+        pair.push(part.into_os_string());
+    }
+    apply(&path, false, &pair, || Ok(()))?;
+    let after = path.metadata()?;
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.modified()?, after.modified()?);
     Ok(())
 }
 
