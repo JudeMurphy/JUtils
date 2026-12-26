@@ -114,7 +114,7 @@ J=./target/release/jutils
   ::: head -n 5 src/main.rs ::: wc -l src/main.rs > target/summary.txt
 ```
 
-Use **`::`** between [pipeline stages](#pipeline-grammar) and **`:::`** between [batch commands](#batch-short-reads). A batch joins stdout in order and stops at the first nonzero status. A search with no matches can therefore skip later checks. Use separate calls when every check must run.
+Use **`::`** between [pipeline stages](#pipeline-grammar) and **`:::`** between [batch commands](#batch-short-reads). A batch joins stdout in order and runs every stage. A search with no matches is named on stderr, and the first nonzero status is returned at the end.
 
 Redirect or capture stdout for standalone Rust commands and batches. Keep your usual locale for language-sensitive matching.
 
@@ -246,7 +246,7 @@ Use captured output for the fast paths. The CLI, batch, agent and `jutils_read` 
 | `head -6 log`, `tail -1 log`, `wc -l a b` | Positive short counts without leading zeros. Multiple paths print the BSD total. |
 | `ls -t src` | Byte locale, one physical directory, no color overrides. Use standalone `ls -l` or `ls -ld` for long listings. |
 
-Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, `comm -23 left right` on sorted newline-terminated text. Uncertain forms such as timezone names and unterminated sort input on a 4 KiB boundary delegate or stop a batch. A batch never launches a fallback program.
+Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, `comm -23 left right` on sorted newline-terminated text. Uncertain forms such as timezone names and unterminated sort input on a 4 KiB boundary delegate, or are refused in a batch. A batch never launches a fallback program.
 
 ### Replace exact text with the standalone CLI
 
@@ -258,9 +258,11 @@ The CLI verifies the displaced file against the original input. On a mismatch it
 
 ### Batch short reads
 
-In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. A nonzero status stops the batch, like shell `&&`. For example, a grep with no matches returns 1. Earlier output stays visible. Commands that read stdin advance the same stream.
+In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. Every command runs. One that returns nonzero is named on stderr, and the first nonzero status is returned at the end. For example, a grep with no matches returns 1. Commands that read stdin advance the same stream.
 
-Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An empty stage, an unsupported standalone form, or an unavailable input for that form stops the batch with status 2. Use separate invocations for Git, GNU tools, broader BSD flags or operations that require separate approvals.
+Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An unsupported form or an unavailable input is named on stderr and gives status 2, and later commands still run. An empty stage refuses the whole batch with status 2. Use separate invocations for GNU tools, broader BSD flags or operations that require separate approvals.
+
+Read-only Git commands such as `git status`, `git log` and `git diff` also run in a batch. Settings of the repository cannot start a program there, and `git diff` does not write the index. Uncommitted changes inside a submodule are left out of `status` and `diff` without a message. A changed file that needs a clean filter such as Git LFS is an error. Git is refused when the caller sets `GIT_CONFIG_PARAMETERS`. Use plain Git in those cases.
 
 ### Pipeline grammar
 
