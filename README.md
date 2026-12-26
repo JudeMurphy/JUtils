@@ -67,7 +67,7 @@ The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_re
 
 ## Why it beats the others
 
-Speed is one half, measured [below](#how-it-compares). The other half is work that an agent no longer has to do itself. We ran each case with ripgrep 15.2.0, GNU grep 3.12, GNU sed 4.10, Coreutils 9.13, uutils 0.13.0 and fd 10.5.2.
+Speed is one half, measured [below](#how-it-compares). The other half is work that an agent no longer has to do itself. We checked each case against ripgrep 15.2.0, GNU grep 3.12, GNU sed 4.10, Coreutils 9.13, uutils 0.13.0 and fd 10.5.2.
 
 |You need|JUtils|The others|
 |---|---|---|
