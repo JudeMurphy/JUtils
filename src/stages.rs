@@ -1,5 +1,6 @@
 //! Git reads, ripgrep and filters after `::` for the CLI batch. Exact allowlists only.
 //! Unknown options are refused, so no stage can write a file or start another program.
+//! One exception, as in plain Git: `git diff` may refresh time stamps in `.git/index`.
 use crate::files::{self, Outcome};
 use std::{
     io::{self, Write},
@@ -330,6 +331,10 @@ const LOG_LONG: &[&str] = &[
 ];
 
 fn git(mut args: &[&str]) -> Option<Command> {
+    // Settings from `git -c` of a caller win over the overrides below.
+    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+        return None;
+    }
     let mut dirs = Vec::new();
     while let ["-C", dir, rest @ ..] = args {
         dirs.push(*dir);
