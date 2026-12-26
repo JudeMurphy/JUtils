@@ -81,7 +81,7 @@ With captured output use `LC_ALL=C ~/.local/bin/jutils batch grep -nE '^Error|fa
 
 Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD_FILE NEW_FILE` separately. The original text must match exactly once unless `--all` follows FILE. Never send a replacement to batch, the agent or MCP. See [CLI details](references/cli.md).
 
-Project queries respect .gitignore. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. `search-many` names generated files and files over 2 MiB on line zero and ends with one line zero that counts every skipped file by reason. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
+Project queries respect .gitignore. The root may lie in a repository below the current folder. Repositories below the root are left out and named as skipped. A root without files to read is an error. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. `search-many` names generated files and files over 2 MiB on line zero and ends with one line zero that counts every skipped file by reason. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
 
 Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Use jutils_read in MCP. Every CLI stage runs. No writes or shell programs.
 
