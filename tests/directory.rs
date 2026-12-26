@@ -153,3 +153,79 @@ fn directory_order_across_readdir_buffers() {
         assert_eq!(got, want);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_write_limit_keeps_grep_diagnostics() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("e")).unwrap();
+    for n in [1, 4096] {
+        fs::write(dir.join("e/a"), b"hit\n".repeat(n)).unwrap();
+        let run = |cmd: &mut Command| {
+            cmd.current_dir(dir)
+                .args(["-r", "hit", "e"])
+                .env("LC_ALL", "C")
+                .stdout(fs::File::create(dir.join("out")).unwrap());
+            // SAFETY: only async-signal-safe child setup, no process-wide test changes.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    let limit = libc::rlimit {
+                        rlim_cur: 1,
+                        rlim_max: 1,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let result = cmd.output().unwrap();
+            assert_eq!(result.status.code(), Some(2));
+            assert_eq!(fs::read(dir.join("out")).unwrap(), b"e");
+            result.stderr
+        };
+        assert_eq!(
+            run(Command::new(env!("CARGO_BIN_EXE_jutils")).arg("grep")),
+            run(&mut Command::new("/usr/bin/grep"))
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_sparse_miss_keeps_resident_memory_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::File::create(tmp.path().join("large"))
+        .unwrap()
+        .set_len(40 << 20)
+        .unwrap();
+    let result = Command::new("/usr/bin/time")
+        .args([
+            "-l",
+            env!("CARGO_BIN_EXE_jutils"),
+            "grep",
+            "-rnF",
+            "hit",
+            ".",
+        ])
+        .current_dir(tmp.path())
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let stats = String::from_utf8(result.stderr).unwrap();
+    let rss = stats
+        .lines()
+        .find(|l| l.contains("maximum resident set size"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(rss <= 32 << 20, "resident bytes {rss}");
+}

@@ -75,13 +75,13 @@ mod recursive {
     use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Condvar, Mutex};
+    const FILE_LIMIT: usize = 2 << 20;
 
     struct Search<'a> {
         needle: Finder<'a>,
         list: bool,
         numbered: bool,
-        budget: AtomicUsize,
     }
 
     // BSD grep visits each directory in readdir order, descending immediately.
@@ -125,50 +125,90 @@ mod recursive {
                 return None;
             }
             let n = meta.len() as usize;
-            if buf.len() < n {
-                buf.resize(n, 0);
+            let size = n.min(FILE_LIMIT);
+            if buf.len() < size {
+                buf.resize(size.next_power_of_two(), 0);
             }
-            let data = &mut buf[..n];
-            f.read_exact(data).ok()?;
-            if !crate::diff::unchanged(&f, &meta) {
-                return None;
-            }
+            let data = &mut buf[..size];
             let mut out = Vec::new();
             let path = path.as_os_str().as_encoded_bytes();
-            let mut rest = &data[..];
             let mut number = 0usize;
-            while let Some(hit) = self.needle.find(rest) {
-                if self.list {
+            let mut remaining = n;
+            let mut carry = 0;
+            let mut binary = false;
+            let mut partial = false;
+            'blocks: while remaining > 0 {
+                let take = remaining.min(size - carry);
+                f.read_exact(&mut data[carry..carry + take]).ok()?;
+                if remaining == n {
+                    // BSD grep classifies only the first 32 KiB.
+                    binary = memchr(0, &data[..size.min(32768)]).is_some();
+                }
+                remaining -= take;
+                let len = carry + take;
+                // Keep an incomplete line for the next block. For lines larger
+                // than a block, keep the overlap and delegate only on a hit.
+                let end = if remaining == 0 {
+                    len
+                } else {
+                    memrchr(b'\n', &data[..len]).map_or(0, |i| i + 1)
+                };
+                let mut rest = &data[..end];
+                if end == 0 {
+                    if self.needle.find(&data[..len]).is_some() {
+                        return None;
+                    }
+                    carry = self.needle.needle().len() - 1;
+                    data.copy_within(len - carry..len, 0);
+                    partial = true;
+                    continue;
+                }
+                while let Some(hit) = self.needle.find(rest) {
+                    if self.list {
+                        out.extend_from_slice(path);
+                        out.push(b'\n');
+                        break 'blocks;
+                    }
+                    if binary {
+                        out.extend_from_slice(b"Binary file ");
+                        out.extend_from_slice(path);
+                        out.extend_from_slice(b" matches\n");
+                        break 'blocks;
+                    }
+                    let start = memrchr(b'\n', &rest[..hit]).map_or(0, |i| i + 1);
+                    if partial && start == 0 {
+                        return None;
+                    }
+                    partial = false;
+                    let end = memchr(b'\n', &rest[hit..]).map_or(rest.len(), |i| hit + i);
+                    let needed = path.len() + end - start + 24;
+                    if out.len() + needed > FILE_LIMIT {
+                        return None;
+                    }
+                    if out.capacity() > FILE_LIMIT / 2 && out.len() + needed > out.capacity() {
+                        out.reserve_exact(FILE_LIMIT - out.len());
+                    }
                     out.extend_from_slice(path);
+                    out.push(b':');
+                    if self.numbered {
+                        number += 1 + memchr_iter(b'\n', &rest[..start]).count();
+                        write!(out, "{number}:").ok()?;
+                    }
+                    out.extend_from_slice(&rest[start..end]);
                     out.push(b'\n');
-                    break;
+                    rest = rest.get(end + 1..).unwrap_or_default();
                 }
-                // BSD grep classifies only the first 32 KiB.
-                if out.is_empty() && memchr(0, &data[..n.min(32768)]).is_some() {
-                    out.extend_from_slice(b"Binary file ");
-                    out.extend_from_slice(path);
-                    out.extend_from_slice(b" matches\n");
-                    break;
+                if remaining > 0 {
+                    if self.numbered {
+                        number += memchr_iter(b'\n', rest).count();
+                    }
+                    carry = len - end;
+                    data.copy_within(end..len, 0);
+                    partial = false;
                 }
-                let start = memrchr(b'\n', &rest[..hit]).map_or(0, |i| i + 1);
-                let end = memchr(b'\n', &rest[hit..]).map_or(rest.len(), |i| hit + i);
-                if out.len() + path.len() + end - start + 24 > 32 << 20 {
-                    return None;
-                }
-                out.extend_from_slice(path);
-                out.push(b':');
-                if self.numbered {
-                    number += 1 + memchr_iter(b'\n', &rest[..start]).count();
-                    write!(out, "{number}:").ok()?;
-                }
-                out.extend_from_slice(&rest[start..end]);
-                out.push(b'\n');
-                rest = rest.get(end + 1..).unwrap_or_default();
             }
-            if !out.is_empty() {
-                self.budget
-                    .try_update(Relaxed, Relaxed, |b| b.checked_sub(out.len()))
-                    .ok()?;
+            if !crate::diff::unchanged(&f, &meta) {
+                return None;
             }
             Some(out)
         }
@@ -203,7 +243,11 @@ mod recursive {
         }
         let mut paths = Vec::new();
         let meta = fs::symlink_metadata(root).ok()?;
+        // A nonblocking descriptor lock needs no side file and dies with the process.
+        let admission;
         if meta.is_dir() {
+            admission = fs::File::open(std::env::current_exe().ok()?).ok()?;
+            admission.try_lock().ok()?;
             walk(Path::new(root), suffix, &mut paths, 0)?;
         } else if meta.is_file() && args.len() == 3 {
             // Recursive grep prints the path even for one explicit file.
@@ -215,45 +259,138 @@ mod recursive {
             needle: Finder::new(pattern),
             list: flags.contains('l'),
             numbered: flags.contains('n'),
-            budget: AtomicUsize::new(96 << 20),
         };
-        let next = AtomicUsize::new(0);
+        // Limit contention on small trees. Large scans can amortize two more readers.
+        let jobs = paths
+            .len()
+            .div_ceil(64)
+            .clamp(1, if paths.len() >= 1024 { 6 } else { 4 });
+        let mut status = 1;
+        let mut emit = |i: usize, result: Option<Vec<u8>>| -> crate::files::Outcome {
+            match result {
+                Some(bytes) if bytes.is_empty() => {}
+                Some(bytes) => {
+                    if status == 1 {
+                        status = 0;
+                    }
+                    if let Err(e) = out.write_all(&bytes).and_then(|_| out.flush()) {
+                        return Some(Err(e));
+                    }
+                }
+                None if status == 1 => return None,
+                None => {
+                    // A prefix is already visible. Only delegate this file, never replay the tree.
+                    let child = std::process::Command::new("/usr/bin/grep")
+                        .args([flags, pattern])
+                        .arg(&paths[i])
+                        .status();
+                    match child {
+                        Ok(code) if matches!(code.code(), Some(0 | 1)) => {}
+                        Ok(code)
+                            if std::os::unix::process::ExitStatusExt::signal(&code)
+                                == Some(libc::SIGPIPE) =>
+                        {
+                            // SAFETY: restore grep's pipe termination in the forwarding process.
+                            unsafe {
+                                libc::raise(libc::SIGPIPE);
+                            }
+                            return Some(Ok(2));
+                        }
+                        Ok(_) => status = 2,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+            Some(Ok(status))
+        };
+        if jobs == 1 {
+            let mut buf = Vec::new();
+            let mut code = 1;
+            for (i, path) in paths.iter().enumerate() {
+                match emit(i, search.file(path, &mut buf))? {
+                    Ok(c) => code = c,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            return Some(Ok(code));
+        }
+
+        // Reserve at most one input and one pending output per worker in addition
+        // to the shared byte budget. A slow first file cannot block its own slot.
+        const WINDOW: usize = 128;
+        #[derive(Default)]
+        struct Queue {
+            next: usize,
+            head: usize,
+            bytes: usize,
+            stopped: bool,
+            slots: Vec<Option<Option<Vec<u8>>>>,
+        }
+        impl Queue {
+            fn full(&self) -> bool {
+                self.next - self.head >= WINDOW || self.bytes >= FILE_LIMIT
+            }
+        }
+        let queue = Mutex::new(Queue {
+            slots: vec![None; WINDOW],
+            ..Queue::default()
+        });
+        let space = Condvar::new();
+        let ready = Condvar::new();
         let read = || {
             let mut buf = Vec::new();
-            let mut hits = Vec::new();
+            let mut q = queue.lock().unwrap();
             loop {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= paths.len() {
-                    break;
+                q = space
+                    .wait_while(q, |q| !q.stopped && q.next < paths.len() && q.full())
+                    .unwrap();
+                if q.stopped || q.next >= paths.len() {
+                    return;
                 }
-                let bytes = search.file(&paths[i], &mut buf)?;
-                if !bytes.is_empty() {
-                    hits.push((i, bytes));
+                let i = q.next;
+                q.next += 1;
+                drop(q);
+                let result = search.file(&paths[i], &mut buf);
+                q = queue.lock().unwrap();
+                q.bytes += result.as_ref().map_or(0, Vec::capacity);
+                q.slots[i % WINDOW] = Some(result);
+                if q.head == i {
+                    ready.notify_one();
                 }
             }
-            Some(hits)
         };
-        // Bound both per-process I/O contention and the number of live buffers.
-        let jobs = paths.len().div_ceil(64).clamp(1, 6);
-        let mut hits = std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for _ in 1..jobs {
-                workers.push(std::thread::Builder::new().spawn_scoped(scope, read).ok()?);
-            }
-            let mut hits = read()?;
-            for worker in workers {
-                hits.extend(worker.join().ok()??);
-            }
-            Some(hits)
-        })?;
-        // No output until all readers succeed. A failed scan can still exec grep.
-        hits.sort_unstable_by_key(|(i, _)| *i);
-        let status = u8::from(hits.is_empty());
-        Some(
-            hits.into_iter()
-                .try_for_each(|(_, bytes)| out.write_all(&bytes))
-                .map(|()| status),
-        )
+        std::thread::scope(|scope| {
+            let mut consume = || {
+                for _ in 0..jobs {
+                    std::thread::Builder::new().spawn_scoped(scope, read).ok()?;
+                }
+                let mut code = 1;
+                for i in 0..paths.len() {
+                    let result = {
+                        let mut q = ready
+                            .wait_while(queue.lock().unwrap(), |q| q.slots[i % WINDOW].is_none())
+                            .unwrap();
+                        let result = q.slots[i % WINDOW].take().unwrap();
+                        let full = q.full();
+                        q.bytes -= result.as_ref().map_or(0, Vec::capacity);
+                        q.head += 1;
+                        if full {
+                            space.notify_all();
+                        }
+                        result
+                    };
+                    match emit(i, result)? {
+                        Ok(c) => code = c,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                Some(Ok(code))
+            };
+            let status = consume();
+            queue.lock().unwrap().stopped = true;
+            space.notify_all();
+            status
+        })
     }
 }
 
@@ -473,6 +610,14 @@ fn main() -> ExitCode {
     let fast = writable && standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let result = match (tool, parsed.as_deref()) {
+        // BSD grep reports different errors for short and buffered file writes.
+        #[cfg(target_os = "macos")]
+        ("grep", Some([flags, ..]))
+            if flags.starts_with("-r")
+                && std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file()) =>
+        {
+            return native();
+        }
         ("grep", Some(a)) if fast => match grep_or_native(a, c, &mut out) {
             Ok(result) => Some(result),
             Err(mut cmd) => return execute(&mut cmd),
@@ -540,6 +685,7 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
 #[cfg(target_os = "macos")]
 #[test]
 fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     use std::{fs, os::unix::fs::symlink};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -574,4 +720,70 @@ fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
         assert!(expected.stderr.is_empty());
         assert_eq!(out, expected.stdout);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+static RECURSIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_contention_delegates_without_waiting() {
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["-rnF", "hit", dir.path().to_str().unwrap()];
+    let lock = std::fs::File::open(env::current_exe().unwrap()).unwrap();
+    lock.try_lock().unwrap();
+    assert!(grep_or_native(&args, true, &mut Vec::new()).is_err());
+    drop(lock);
+    assert_eq!(
+        grep_or_native(&args, true, &mut Vec::new())
+            .unwrap()
+            .unwrap(),
+        1
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_output_precedes_the_end_of_the_read_window() {
+    struct Observe {
+        last: std::path::PathBuf,
+        bytes: Vec<u8>,
+    }
+    impl Write for Observe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.bytes.is_empty() {
+                std::fs::write(&self.last, b"hit late\n")?;
+            }
+            self.bytes.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for i in 0..130 {
+        std::fs::File::create(root.join(i.to_string())).unwrap();
+    }
+    let mut entries = std::fs::read_dir(&root).unwrap();
+    let first = entries.next().unwrap().unwrap().path();
+    let last = entries.last().unwrap().unwrap().path();
+    std::fs::write(&first, b"hit first\n").unwrap();
+    let mut out = Observe {
+        last,
+        bytes: Vec::new(),
+    };
+    let args = ["-rnF", "hit", root.to_str().unwrap()];
+    assert_eq!(grep_or_native(&args, true, &mut out).unwrap().unwrap(), 0);
+    assert_eq!(
+        out.bytes,
+        format!(
+            "{}:1:hit first\n{}:1:hit late\n",
+            first.display(),
+            out.last.display()
+        )
+        .as_bytes()
+    );
 }
