@@ -11,23 +11,23 @@ Every number is the median time for the whole command, startup included. Lower i
 
 ### [Read and sort](bench/utility-results.json#L58)
 
-Read 21 lines from a 32 MiB log with or without line numbers, or sort 262,144 paths and keep unique ones.
+Read 21 lines from the middle of a 32 MiB log, with or without line numbers.
 
-| Tool | Numbered lines | Plain lines | Sort paths |
-|---|---:|---:|---:|
-| **JUtils** | **11 ms** | **10 ms** | **8.5 ms** |
-| macOS | 1,109 ms | 58 ms | 51 ms |
-| GNU | 127 ms | 59 ms | 28 ms |
-| uutils | 41 ms | 45 ms | 42 ms |
-
-Count all lines or read only the first one.
-
-| Tool | Count lines | First line |
+| Tool | Numbered lines | Plain lines |
 |---|---:|---:|
-| **JUtils** | **11 ms** | 6.7 ms |
-| macOS | 40 ms | **5.5 ms** |
-| GNU | 15 ms | 6.4 ms |
-| uutils | 18 ms | 13 ms |
+| **JUtils** | **11 ms** | **10 ms** |
+| macOS | 1,109 ms | 58 ms |
+| GNU | 127 ms | 59 ms |
+| uutils | 41 ms | 45 ms |
+
+Sort 262,144 paths and keep unique ones, count all lines or read only the first one.
+
+| Tool | Sort | Count lines | First line |
+|---|---:|---:|---:|
+| **JUtils** | **8.5 ms** | **11 ms** | 6.7 ms |
+| macOS | 51 ms | 40 ms | **5.5 ms** |
+| GNU | 28 ms | 15 ms | 6.4 ms |
+| uutils | 42 ms | 18 ms | 13 ms |
 
 ### [Search text](bench/utility-results.json#L138)
 
