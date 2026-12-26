@@ -304,6 +304,15 @@ enum ReadError {
     Resource(io::Error),
 }
 
+// Retry only when every failure is a resource error. Keep path order among peers.
+fn merge_reads(first: Result<(), ReadError>, next: Result<(), ReadError>) -> Result<(), ReadError> {
+    match (&first, &next) {
+        (Ok(()), _)
+        | (Err(ReadError::Resource(_)), Err(ReadError::Changed | ReadError::Input(_))) => next,
+        _ => first,
+    }
+}
+
 impl From<io::Error> for ReadError {
     fn from(error: io::Error) -> Self {
         Self::Input(error)
@@ -516,15 +525,9 @@ impl Tree {
                 if let Some(e) = injected {
                     result = Err(ReadError::Resource(e));
                 }
-                // Keep path order, but never retry past a detected change in another slice.
                 for job in jobs {
                     let next = job.join().unwrap();
-                    if result.is_ok()
-                        || (matches!(result, Err(ReadError::Resource(_)))
-                            && matches!(next, Err(ReadError::Changed)))
-                    {
-                        result = next;
-                    }
+                    result = merge_reads(result, next);
                 }
                 match result {
                     Ok(()) => Ok(retry),
@@ -829,6 +832,51 @@ mod tests {
     thread_local! {
         pub(super) static ADD_BEFORE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static READER_ERROR: std::cell::Cell<Option<io::Error>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn worker_errors_preserve_input_over_resources_in_both_orders() {
+        use io::ErrorKind::{PermissionDenied, UnexpectedEof};
+        let cases: [fn() -> Result<(), ReadError>; 7] = [
+            || Ok(()),
+            || {
+                Err(ReadError::Resource(io::Error::from_raw_os_error(
+                    libc::EMFILE,
+                )))
+            },
+            || {
+                Err(ReadError::Resource(io::Error::from_raw_os_error(
+                    libc::ENFILE,
+                )))
+            },
+            || Err(ReadError::Resource(io::Error::other(LIMIT))),
+            || Err(ReadError::Changed),
+            || Err(io::Error::from(UnexpectedEof).into()),
+            || Err(io::Error::from(PermissionDenied).into()),
+        ];
+        let describe = |result: Result<(), ReadError>| {
+            result.err().map(|error| {
+                let retry = matches!(error, ReadError::Resource(_));
+                let error = io::Error::from(error);
+                (retry, error.kind(), error.to_string())
+            })
+        };
+        // Success, resource failure, input failure. Keep path order within each group.
+        let priority = [0, 1, 1, 1, 2, 2, 2];
+        for (i, first) in cases.iter().enumerate() {
+            for (j, second) in cases.iter().enumerate() {
+                let expected = if priority[i] >= priority[j] {
+                    first
+                } else {
+                    second
+                };
+                assert_eq!(
+                    describe(merge_reads(first(), second())),
+                    describe(expected()),
+                    "pair {i}, {j}"
+                );
+            }
+        }
     }
 
     #[test]
