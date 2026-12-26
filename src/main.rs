@@ -119,6 +119,28 @@ fn grep_fallback_keeps_the_file_open_across_replacement() {
 }
 
 #[test]
+fn parallel_retry_over_half_budget_keeps_grep_write_error() {
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(libc::EFBIG))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let half = 16 << 20;
+    let mut text = vec![b'x'; 2 * half + 1];
+    text[..3].copy_from_slice(b"hit");
+    text[half] = b'\n';
+    std::fs::write(file.path(), text).unwrap();
+    let args = ["-nF", "hit", file.path().to_str().unwrap()];
+    let error = grep_or_native(&args, true, &mut Full).unwrap().unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
+}
+
+#[test]
 fn parallel_grep_numbers_across_the_split_and_defers_binary_output() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input");

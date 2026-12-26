@@ -189,7 +189,16 @@ impl Index {
             ));
         }
         let mut tree = self.tree(root, false)?;
-        tree.verify(Some(&Finder::new("")), workers)?;
+        let all = Finder::new("");
+        if let Err(error) = tree.verify(Some(&all), workers) {
+            if workers <= 1 {
+                return Err(error);
+            }
+            // All readers have stopped and verify discarded the partial tree.
+            // Retry once in path order with a fresh budget before emitting bytes.
+            *tree = Tree::load(Path::new(root), false)?;
+            tree.verify(Some(&all), 1)?;
+        }
         if tree
             .automaton
             .as_ref()
@@ -328,6 +337,23 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
         && a.ctime_nsec() == b.ctime_nsec()
 }
 
+// A burst of readers can saturate the filesystem before the one-minute
+// load average moves. Uncontended warm reads measured about 16 µs per file.
+fn spare_capacity(count: usize, elapsed: std::time::Duration, load: f64, cores: usize) -> bool {
+    elapsed <= std::time::Duration::from_micros(24 * count as u64)
+        && (0.0..cores as f64 * 0.75).contains(&load)
+}
+
+fn system_load() -> f64 {
+    let mut load = 0.0;
+    // SAFETY: getloadavg writes at most one double into the supplied slot.
+    if unsafe { libc::getloadavg(&mut load, 1) } == 1 {
+        load
+    } else {
+        -1.0
+    }
+}
+
 impl Tree {
     fn load(root: &Path, source: bool) -> io::Result<Self> {
         let mut tree = Self {
@@ -423,14 +449,36 @@ impl Tree {
     }
 
     fn refresh(&mut self, name: Option<&Finder<'_>>, workers: usize) -> io::Result<()> {
+        #[cfg(test)]
+        if workers > 1
+            && let Some(error) = tests::READER_ERROR.take()
+        {
+            return Err(error);
+        }
         let remaining = AtomicUsize::new(MAX_TEXT);
         // Keep small queries and descriptor-constrained sessions serial. Workers
         // own disjoint slices. Only emit in path order after all checks pass.
-        if workers > 1 && self.files.len() >= 128 && self.watch.is_some() {
-            let chunk = self.files.len().div_ceil(workers);
+        let mut files = &mut self.files[..];
+        let parallel = if workers > 1 && files.len() >= 128 && self.watch.is_some() {
+            // Time the first real reads and retain their results and budget.
+            let (sample, rest) = files.split_at_mut((files.len() / 4).min(256));
+            files = rest;
+            let start = std::time::Instant::now();
+            Self::refresh_files(sample, name, &mut self.scratch, &remaining)?;
+            spare_capacity(
+                sample.len(),
+                start.elapsed(),
+                system_load(),
+                std::thread::available_parallelism().map_or(0, usize::from),
+            )
+        } else {
+            false
+        };
+        if parallel {
+            let chunk = files.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut jobs = Vec::new();
-                let mut groups = self.files.chunks_mut(chunk);
+                let mut groups = files.chunks_mut(chunk);
                 let first = groups.next().unwrap();
                 for files in groups {
                     let budget = &remaining;
@@ -445,7 +493,7 @@ impl Tree {
                 Ok::<_, io::Error>(())
             })?;
         } else {
-            Self::refresh_files(&mut self.files, name, &mut self.scratch, &remaining)?;
+            Self::refresh_files(files, name, &mut self.scratch, &remaining)?;
         }
         if !self.current()? {
             return Err(io::Error::other(CHANGED));
@@ -710,6 +758,67 @@ mod tests {
     fn query(index: &Index, args: &[&str]) -> (u8, Vec<u8>) {
         let mut out = Vec::new();
         (index.run(args, &mut out).unwrap(), out)
+    }
+
+    #[test]
+    fn busy_or_unknown_capacity_keeps_folder_reads_serial() {
+        use std::time::Duration;
+        let warm = Duration::from_micros(128 * 16);
+        assert!(spare_capacity(128, warm, 12.0, 32));
+        assert!(!spare_capacity(128, warm, 24.0, 32));
+        assert!(!spare_capacity(128, warm * 3, 1.0, 32));
+        assert!(!spare_capacity(128, warm, -1.0, 32));
+        assert!(!spare_capacity(128, warm, 0.0, 0));
+    }
+
+    // Inject failures without exhausting process-wide limits or racing the scheduler.
+    thread_local! {
+        pub(super) static READER_ERROR: std::cell::Cell<Option<io::Error>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn retry_reader(errno: i32) {
+        let (tmp, root) = fixture();
+        fs::write(tmp.path().join("a"), b"hit\n").unwrap();
+        READER_ERROR.set(Some(io::Error::from_raw_os_error(errno)));
+        let mut out = Vec::new();
+        assert_eq!(
+            Index::default().many(&root, &["hit"], &mut out, 3).unwrap(),
+            0
+        );
+        assert_eq!(out, format!("{root}/a:1:hit\n").as_bytes());
+        assert!(READER_ERROR.take().is_none());
+    }
+
+    #[test]
+    fn parallel_retry_too_few_descriptors() {
+        retry_reader(libc::EMFILE);
+    }
+
+    #[test]
+    fn parallel_retry_reader_spawn_failure() {
+        retry_reader(libc::EAGAIN);
+    }
+
+    #[test]
+    fn parallel_retry_reports_first_serial_error() {
+        let (tmp, root) = fixture();
+        let path = tmp.path().join("a");
+        fs::write(&path, b"hit\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut out = Vec::new();
+        let index = Index::default();
+        let expected = index
+            .many(&root, &["hit"], &mut out, 1)
+            .map_err(|e| e.to_string());
+        let bytes = std::mem::take(&mut out);
+        READER_ERROR.set(Some(io::Error::other(LIMIT)));
+        assert_eq!(
+            index
+                .many(&root, &["hit"], &mut out, 3)
+                .map_err(|e| e.to_string()),
+            expected
+        );
+        assert_eq!(out, bytes);
     }
 
     #[test]

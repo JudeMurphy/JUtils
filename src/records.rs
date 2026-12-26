@@ -159,9 +159,12 @@ pub(crate) fn run_retaining_grep(
                 && size >= 4 << 20
                 && (matches!(mode, Mode::Count) || (!search.invert && matches!(mode, Mode::Number)))
                 && let Some(split) = middle_record(f, size)
+                && let Some(result) = search.parallel_grep(f, &meta, split, &finder, mode, out)
             {
-                return search.parallel_grep(f, &meta, split, &finder, mode, out);
+                return Some(result);
             }
+            // A rejected split used positional reads and wrote nothing. Retry
+            // from byte zero on the same file with the full serial budget.
             let fits = (128 << 10..MAX_TEXT).contains(&size) && {
                 let rows = size / (needle.len() as u64 + 1) + 1;
                 let prefixes = if matches!(mode, Mode::Number) {
