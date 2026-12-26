@@ -262,7 +262,7 @@ In `batch`, each command opens its named input afresh and shares one output buff
 
 Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An unsupported form or an unavailable input is named on stderr and gives status 2, and later commands still run. An empty stage refuses the whole batch with status 2. Use separate invocations for GNU tools, broader BSD flags or operations that require separate approvals.
 
-Read-only Git commands such as `git status`, `git log` and `git diff` also run in a batch. Settings of the repository cannot start a program there, and `git diff` does not write the index. Uncommitted changes inside a submodule are left out of `status` and `diff` without a message. A changed file that needs a clean filter such as Git LFS is an error. Git is refused when the caller sets `GIT_CONFIG_PARAMETERS`. Use plain Git in those cases.
+Read-only Git commands such as `git status`, `git log` and `git diff` also run in a batch. Settings of the repository cannot start a program there. Like plain Git, `git diff` can refresh time stamps in `.git/index`. Uncommitted changes inside a submodule are left out of `status` and `diff` without a message. A changed file that needs a clean filter such as Git LFS is an error. Git is refused when the caller sets `GIT_CONFIG_PARAMETERS`. Use plain Git in those cases.
 
 ### Pipeline grammar
 

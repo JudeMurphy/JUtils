@@ -324,34 +324,33 @@ fn a_failing_source_is_named_and_later_stages_run() {
 }
 
 #[test]
-fn a_git_diff_stage_leaves_the_index_alone() {
+fn a_touched_file_is_no_difference() {
     let dir = repository();
     let p = dir.path();
-    let file = p.join("f3.txt");
-    let index = || fs::read(p.join(".git/index")).unwrap();
+    git(p, &["reset", "-q", "--hard"]);
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
-    for args in [
-        &["git", "diff"][..],
-        &["git", "diff", "HEAD"],
-        &["git", "status"],
-    ] {
-        // Same content with another time makes plain Git write the index.
-        let f = fs::File::options().write(true).open(&file).unwrap();
-        f.set_modified(old).unwrap();
-        let before = index();
-        assert!(batch(p, args).status.success());
-        assert!(index() == before, "{args:?} wrote the index");
+    for (n, args) in [
+        &["git", "diff", "--name-only"][..],
+        &["git", "diff", "--quiet"],
+        &["git", "diff", "HEAD", "--name-only"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        // Another time each round, because a diff may refresh the index.
+        let f = fs::File::options()
+            .write(true)
+            .open(p.join("f3.txt"))
+            .unwrap();
+        f.set_modified(old + std::time::Duration::from_secs(9 * n as u64))
+            .unwrap();
+        let r = batch(p, args);
+        assert_eq!(
+            (r.status.code(), &r.stdout[..]),
+            (Some(0), &b""[..]),
+            "{args:?}"
+        );
     }
-    git(p, &["diff"]);
-    let refreshed = index();
-    let f = fs::File::options().write(true).open(&file).unwrap();
-    f.set_modified(old - std::time::Duration::from_secs(9))
-        .unwrap();
-    git(p, &["diff"]);
-    assert!(
-        index() != refreshed,
-        "plain Git no longer writes, the test proves nothing"
-    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Git reads, ripgrep and filters after `::` for the CLI batch. Exact allowlists only.
 //! Unknown options are refused, so no stage can write a file or start another program.
+//! One exception, as in plain Git: `git diff` may refresh time stamps in `.git/index`.
 use crate::files::{self, Outcome};
 use std::{
     io::{self, Write},
@@ -527,8 +528,6 @@ fn override_config(cmd: &mut Command, filters: &[String]) -> Option<()> {
     for (key, value) in [
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
-        // Otherwise diff writes the index when only a time stamp changed.
-        ("diff.autoRefreshIndex", "false"),
         ("log.showSignature", "false"),
         ("log.diffMerges", "separate"),
         ("format.pretty", "medium"),
