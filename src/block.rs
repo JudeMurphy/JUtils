@@ -161,14 +161,17 @@ fn one(
             .filter(|(a, b)| b - a < FUNCTION)
             .unwrap_or((hit.saturating_sub(AROUND).max(1), hit + AROUND));
         let b = b.min(lines.len());
-        match blocks.last_mut() {
-            Some(last) if a <= last.1 + 1 => {
-                last.0 = last.0.min(a);
-                last.1 = last.1.max(b);
-            }
-            _ => blocks.push((a, b)),
-        }
+        blocks.push((a, b));
     }
+    // An outer function can start before the inner ones already found.
+    blocks.sort_unstable();
+    blocks.dedup_by(|next, last| {
+        let joins = next.0 <= last.1 + 1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
     let mut shown = 0;
     for (a, b) in blocks {
         // The last block that fits in part is cut at the limit, its later hits are listed.

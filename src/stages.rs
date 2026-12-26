@@ -330,6 +330,10 @@ const LOG_LONG: &[&str] = &[
 ];
 
 fn git(mut args: &[&str]) -> Option<Command> {
+    // Settings from `git -c` of a caller win over the overrides below.
+    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+        return None;
+    }
     let mut dirs = Vec::new();
     while let ["-C", dir, rest @ ..] = args {
         dirs.push(*dir);
@@ -523,6 +527,8 @@ fn override_config(cmd: &mut Command, filters: &[String]) -> Option<()> {
     for (key, value) in [
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
+        // Otherwise diff writes the index when only a time stamp changed.
+        ("diff.autoRefreshIndex", "false"),
         ("log.showSignature", "false"),
         ("log.diffMerges", "separate"),
         ("format.pretty", "medium"),

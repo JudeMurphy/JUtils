@@ -123,10 +123,17 @@ pub(super) fn run(args: &[OsString]) -> io::Result<()> {
     plan.commit(|| Ok(()))?;
     if show {
         let mut out = io::BufWriter::new(io::stdout().lock());
-        plan.report(&mut out)?;
-        out.flush()?;
+        shown(plan.report(&mut out).and_then(|()| out.flush()))?;
     }
     Ok(())
+}
+
+/// The files are already replaced. A reader that left early is no failure.
+fn shown(result: io::Result<()>) -> io::Result<()> {
+    result.or_else(|e| match e.kind() {
+        io::ErrorKind::BrokenPipe => Ok(()),
+        _ => Err(e),
+    })
 }
 
 #[cfg(test)]
@@ -346,10 +353,12 @@ fn multi() -> io::Result<()> {
         })?;
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
-    for plan in &plans {
-        plan.report(&mut out)?;
-    }
-    out.flush()
+    shown(
+        plans
+            .iter()
+            .try_for_each(|plan| plan.report(&mut out))
+            .and_then(|()| out.flush()),
+    )
 }
 
 fn closest(text: &str, old: &str) -> usize {

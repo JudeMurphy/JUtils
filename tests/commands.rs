@@ -901,3 +901,64 @@ fn grep_block_shows_functions_once_and_caps_the_output() {
     // Same lines as grep itself, also where --block is only the text.
     assert_eq!(run("-c -- --block b.txt").1, "0\n");
 }
+#[test]
+fn grep_block_prints_an_outer_function_after_inner_ones_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let text = "def outer():\n    def one():\n        hit()\n\n\n    x = 1\n    y = 2\n    def two():\n        hit()\n\n\n    z = 3\n    hit()\n";
+    fs::write(p.join("a.py"), text).unwrap();
+    let r = cli(p)
+        .args(["grep", "-nF", "--block", "hit(", "a.py"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(r.stdout).unwrap();
+    let want: String = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mark = if l.contains("hit(") { ':' } else { '-' };
+            format!("a.py{mark}{}{mark}{l}\n", i + 1)
+        })
+        .collect();
+    assert_eq!(out, want);
+}
+#[test]
+fn a_closed_output_pipe_does_not_hide_a_finished_replace_or_wait() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("a"), "old\n").unwrap();
+    let mut child = cli(p)
+        .args(["replace", "a", "--show"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let edits = br#"[{"old":"old","new":"new"}]"#;
+    child.stdin.take().unwrap().write_all(edits).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(fs::read(p.join("a")).unwrap(), b"new\n");
+    fs::write(p.join("log"), "start\n").unwrap();
+    let mut child = cli(p)
+        .args([
+            "wait",
+            "--timeout",
+            "10000",
+            "--tail",
+            "5",
+            "text",
+            "log",
+            "DONE",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut log = fs::File::options()
+        .append(true)
+        .open(p.join("log"))
+        .unwrap();
+    log.write_all(b"DONE\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

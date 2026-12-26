@@ -322,3 +322,61 @@ fn a_failing_source_is_named_and_later_stages_run() {
     assert!(err.contains("cat before :: returned 1"), "{err}");
     assert!(err.contains("batch stage 1 (cat)"), "{err}");
 }
+
+#[test]
+fn a_git_diff_stage_leaves_the_index_alone() {
+    let dir = repository();
+    let p = dir.path();
+    let file = p.join("f3.txt");
+    let index = || fs::read(p.join(".git/index")).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
+    for args in [
+        &["git", "diff"][..],
+        &["git", "diff", "HEAD"],
+        &["git", "status"],
+    ] {
+        // Same content with another time makes plain Git write the index.
+        let f = fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(old).unwrap();
+        let before = index();
+        assert!(batch(p, args).status.success());
+        assert!(index() == before, "{args:?} wrote the index");
+    }
+    git(p, &["diff"]);
+    let refreshed = index();
+    let f = fs::File::options().write(true).open(&file).unwrap();
+    f.set_modified(old - std::time::Duration::from_secs(9))
+        .unwrap();
+    git(p, &["diff"]);
+    assert!(
+        index() != refreshed,
+        "plain Git no longer writes, the test proves nothing"
+    );
+}
+
+#[test]
+fn settings_from_the_caller_cannot_start_a_program() {
+    let dir = repository();
+    let p = dir.path();
+    let evil = p.join(".git/evil.sh");
+    fs::write(
+        &evil,
+        format!("#!/bin/sh\necho x > '{}'\n", p.join("RAN").display()),
+    )
+    .unwrap();
+    fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [["git", "status"], ["git", "diff"]] {
+        let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(p)
+            .env(
+                "GIT_CONFIG_PARAMETERS",
+                format!("'core.fsmonitor'='{}'", evil.display()),
+            )
+            .arg("batch")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!p.join("RAN").exists(), "{args:?} started a program");
+        assert_eq!(r.status.code(), Some(2), "{r:?}");
+    }
+}

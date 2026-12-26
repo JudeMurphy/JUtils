@@ -227,7 +227,9 @@ fn run(args: &[OsString]) -> io::Result<bool> {
             .arg(&args[1])
             .stdin(std::process::Stdio::null())
             .status()?;
-        if !status.success() {
+        // A reader that left early does not change what the wait found.
+        use std::os::unix::process::ExitStatusExt;
+        if !status.success() && status.signal() != Some(libc::SIGPIPE) {
             return Err(io::Error::other(format!("tail {status}")));
         }
     }
