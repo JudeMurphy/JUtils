@@ -11,6 +11,7 @@ mod ps;
 mod records;
 #[cfg(target_os = "macos")]
 mod sha256;
+pub mod stdio;
 mod streams;
 
 use std::{

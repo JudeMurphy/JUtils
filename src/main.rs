@@ -15,9 +15,11 @@ mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
 mod records;
+#[cfg(target_os = "macos")]
 mod replace;
 #[cfg(target_os = "macos")]
 mod sha256;
+mod stdio;
 mod streams;
 
 use std::env;
@@ -49,6 +51,13 @@ fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
 }
 
 fn execute(command: &mut Command) -> ExitCode {
+    // Keep Rust's reserved descriptors valid up to exec, then restore the caller's closures.
+    for fd in 0..=2 {
+        if stdio::inherited_closed(fd) {
+            // SAFETY: this only marks a runtime placeholder for closure on exec.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
     let err = command.exec();
     let program = command.get_program();
     eprintln!("jutils: {}: {err}", program.to_string_lossy());
@@ -115,6 +124,7 @@ fn main() -> ExitCode {
     let tool = name.as_deref().and_then(OsStr::to_str).unwrap_or("");
     let args: Vec<_> = argv.collect();
     let prefix = match tool {
+        #[cfg(target_os = "macos")]
         "replace" if !gnu => {
             return match replace::run(&args) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -212,10 +222,10 @@ fn main() -> ExitCode {
         }
         return native();
     }
-    // Rust stdout suppresses EBADF. Let native commands report their own write errors.
-    // SAFETY: F_GETFL reads descriptor flags without a third argument.
-    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
-    let writable = flags >= 0 && flags & libc::O_ACCMODE != libc::O_RDONLY;
+    let writable = !stdio::inherited_closed(1) && stdio::writable(1);
+    if !matches!(tool, "batch" | "pipe") && (!writable || stdio::inherited_closed(0)) {
+        return native();
+    }
     let fast = writable && standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let result = match (tool, parsed.as_deref()) {

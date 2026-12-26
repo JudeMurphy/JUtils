@@ -316,7 +316,9 @@ Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, 
 
 Run `jutils replace notes.txt --files old.txt new.txt` or `jutils replace notes.txt < edits.json` with a JSON array such as `[{"old":"first","new":"second"}]`. Repeat `--files OLD NEW` for more pairs. All rules match the original UTF-8 text. Missing or ambiguous matches report counts and line numbers with status 1. Place `--all` after the target for all nonoverlapping matches. Links, directories, NUL bytes and overlapping edits are refused. Batch, the embedded library, the agent and MCP cannot invoke this write.
 
-The CLI holds an advisory lock, writes a temporary file beside the original, preserves permission bits, checks identity and timestamps, then renames it. Supply replacement newlines exactly as wanted. Other bytes, including CRLF and a missing last newline, stay intact. Avoid concurrent editors that ignore locks. A change between the final check and rename can still race. The new inode does not preserve hard-link relationships, ownership, ACLs or extended attributes.
+On macOS the CLI refuses multiple hard links. It locks the original and temporary files, copies and checks mode, owner, group, ACL, flags and extended attributes, then exchanges the two names atomically. Identical edits keep the original inode. Supply replacement newlines exactly as wanted. Other bytes, including CRLF and a missing last newline, stay intact.
+
+The CLI verifies the displaced file against the original input. On a mismatch it swaps back and reports failure. If a further save or filesystem error prevents safe recovery, it reports the retained file path. A reader can see the proposed content before rollback. The locks are advisory. Avoid simultaneous edits from tools that ignore them. A writer with the old inode open can still write to that inode after verification and lose its edit when the last descriptor closes.
 
 ### Batch short reads
 

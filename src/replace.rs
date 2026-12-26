@@ -3,7 +3,10 @@ use std::{
     ffi::OsString,
     fs::{File, Metadata, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::Path,
 };
 
@@ -65,11 +68,18 @@ fn rules(mut args: &[OsString]) -> io::Result<Vec<(String, String)>> {
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    same_version(a, b) && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+}
+
+// A swap itself updates ctime.
+fn same_version(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.len() == b.len()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
+        && b.nlink() == 1
+        && a.mode() == b.mode()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
         && a.mtime() == b.mtime()
         && a.mtime_nsec() == b.mtime_nsec()
 }
@@ -91,6 +101,9 @@ fn apply(
     let mut file = open(path)?;
     file.try_lock()?;
     let original = file.metadata()?;
+    if original.nlink() != 1 {
+        return Err(io::Error::other("refusing a file with multiple hard links"));
+    }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     if text.contains('\0') {
@@ -134,6 +147,12 @@ fn apply(
     if spans.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(io::Error::other("overlapping replacements"));
     }
+    if spans
+        .iter()
+        .all(|&(start, end, new)| &text[start..end] == new)
+    {
+        return Ok(());
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -150,15 +169,180 @@ fn apply(
         out.write_all(&text.as_bytes()[cursor..])?;
         out.flush()?;
     }
-    tmp.as_file().set_permissions(original.permissions())?;
-    before_commit()?;
-    // The lock serializes cooperating writers. Detect changes by other editors
-    // up to the final lstat immediately before the same-directory rename.
-    if !same_file(&original, &path.symlink_metadata()?) {
+    publish(path, &file, &original, &text, tmp, before_commit)
+}
+
+// fcopyfile may skip metadata that the caller cannot set. Compare the two
+// descriptors before publication, including the binary ACL, UID, GID and flags.
+fn security(file: &File) -> io::Result<Vec<u32>> {
+    let required = libc::ATTR_CMN_OWNERID
+        | libc::ATTR_CMN_GRPID
+        | libc::ATTR_CMN_ACCESSMASK
+        | libc::ATTR_CMN_FLAGS;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | required | libc::ATTR_CMN_EXTENDED_SECURITY,
+        ..Default::default()
+    };
+    // A Darwin ACL fits in 4 KiB. Reject a truncated result.
+    let mut buf = vec![0u32; 2048];
+    // SAFETY: both buffers are initialized, and the kernel gets the byte capacity.
+    if unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len() * 4,
+            libc::FSOPT_REPORT_FULLSIZE,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let n = (buf[0] as usize).div_ceil(4);
+    if !(6..=buf.len()).contains(&n) || buf[1] & required != required {
+        return Err(io::Error::other("cannot verify access controls"));
+    }
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn xattr(mut get: impl FnMut(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
+    let len = get(std::ptr::null_mut(), 0);
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len as usize)
+        .map_err(io::Error::other)?;
+    bytes.resize(len as usize, 0);
+    if len != 0 && get(bytes.as_mut_ptr(), bytes.len()) != len {
+        return Err(io::Error::other("extended attribute changed or unreadable"));
+    }
+    Ok(bytes)
+}
+
+fn metadata_matches(a: &File, b: &File) -> io::Result<bool> {
+    if security(a)? != security(b)? {
+        return Ok(false);
+    }
+    // SAFETY: xattr supplies either a null size query or an exact-length buffer.
+    let names = |f: &File| xattr(|p, n| unsafe { libc::flistxattr(f.as_raw_fd(), p.cast(), n, 0) });
+    let list = names(a)?;
+    if list.len() != names(b)?.len() {
+        return Ok(false);
+    }
+    for item in list.split_inclusive(|&byte| byte == 0) {
+        let key = std::ffi::CStr::from_bytes_with_nul(item).map_err(io::Error::other)?;
+        // SAFETY: key is NUL terminated and the destination is sized by xattr.
+        let value = |f: &File| {
+            xattr(|p, n| unsafe { libc::fgetxattr(f.as_raw_fd(), key.as_ptr(), p.cast(), n, 0, 0) })
+        };
+        if value(a)? != value(b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn publish(
+    path: &Path,
+    file: &File,
+    original: &Metadata,
+    text: &str,
+    mut tmp: tempfile::NamedTempFile,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::fs::FileExt;
+    // Do not copy a flag that would keep us from exchanging or removing the temporary file.
+    if original.st_flags()
+        & (libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND)
+        != 0
+    {
+        return Err(io::Error::other(
+            "refusing an immutable or append-only file",
+        ));
+    }
+    let ready = tmp.as_file();
+    ready.try_lock()?;
+    // SAFETY: both descriptors remain open. No data fork is copied.
+    if unsafe {
+        libc::fcopyfile(
+            file.as_raw_fd(),
+            ready.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_METADATA,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if !metadata_matches(file, ready)? {
+        return Err(io::Error::other("cannot preserve file metadata"));
+    }
+    let candidate = ready.metadata()?;
+    let dest = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    let temp = std::ffi::CString::new(tmp.path().as_os_str().as_encoded_bytes())?;
+    let swap = || {
+        // SAFETY: both C strings remain valid through this atomic exchange.
+        if unsafe { libc::renamex_np(temp.as_ptr(), dest.as_ptr(), libc::RENAME_SWAP) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    if !same_file(original, &path.symlink_metadata()?) {
         return Err(io::Error::other("input changed during replacement"));
     }
-    tmp.persist(path)?;
-    Ok(())
+    before_commit()?;
+    swap()?;
+    // From now on the scratch name can hold someone else's save. Never let
+    // a failed check, failed rollback or an unwinding destructor remove it.
+    tmp.disable_cleanup(true);
+    let retained = || {
+        io::Error::other(format!(
+            "input changed during replacement, recover displaced file at {}",
+            tmp.path().display()
+        ))
+    };
+    let unchanged = || -> io::Result<bool> {
+        let displaced = tmp.path().symlink_metadata()?;
+        if !same_version(original, &displaced) {
+            return Ok(false);
+        }
+        const BLOCK: usize = 8192;
+        let mut bytes = [0; BLOCK];
+        for (i, chunk) in text.as_bytes().chunks(BLOCK).enumerate() {
+            file.read_exact_at(&mut bytes[..chunk.len()], (i * BLOCK) as u64)?;
+            if &bytes[..chunk.len()] != chunk {
+                return Ok(false);
+            }
+        }
+        Ok(metadata_matches(file, tmp.as_file())?
+            && same_file(&displaced, &tmp.path().symlink_metadata()?))
+    };
+    let matched = unchanged().unwrap_or(false);
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| same_version(&candidate, &m))
+    {
+        return Err(retained());
+    }
+    if !matched {
+        swap().map_err(|_| retained())?;
+        if !tmp
+            .path()
+            .symlink_metadata()
+            .is_ok_and(|m| same_version(&candidate, &m))
+        {
+            return Err(retained());
+        }
+        tmp.close()?;
+        return Err(io::Error::other("input changed during replacement"));
+    }
+    tmp.close()
 }
 
 #[test]
@@ -174,19 +358,168 @@ fn changed_target_is_never_overwritten() {
         path.clone().into_os_string(),
         new.clone().into_os_string(),
     ];
-    for swap in [false, true] {
-        let result = apply(&path, false, &args, || {
-            if swap {
-                fs::rename(&new, &path)
-            } else {
-                fs::write(&path, "edited")
-            }
-        });
-        assert!(result.unwrap_err().to_string().contains("changed"));
+    let result = apply(&path, false, &args, || fs::rename(&new, &path));
+    assert!(result.unwrap_err().to_string().contains("changed"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn replace_refuses_hard_links() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("t");
+    let alias = dir.path().join("alias");
+    let new = dir.path().join("new");
+    fs::write(&target, "before").unwrap();
+    fs::write(&new, "after").unwrap();
+    fs::hard_link(&target, &alias).unwrap();
+    let args = [
+        "--files".into(),
+        alias.clone().into_os_string(),
+        new.into_os_string(),
+    ];
+    assert!(apply(&target, false, &args, || Ok(())).is_err());
+    assert_eq!(
+        target.metadata().unwrap().ino(),
+        alias.metadata().unwrap().ino()
+    );
+    assert_eq!(fs::read(target).unwrap(), b"before");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replace_keeps_file_metadata() -> io::Result<()> {
+    use std::{
+        fs,
+        os::{fd::AsRawFd, macos::fs::MetadataExt as _, unix::fs::PermissionsExt},
+        process::Command,
+    };
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("t");
+    let new = dir.path().join("new");
+    fs::write(&target, "before")?;
+    fs::write(&new, "after")?;
+    let source = File::open(&target)?;
+    let fd = source.as_raw_fd();
+    let mut groups = [0; 64];
+    // SAFETY: buffers are valid for the specified lengths and fd stays open.
+    unsafe {
+        let n = libc::getgroups(groups.len() as _, groups.as_mut_ptr());
+        if n > 0
+            && let Some(&gid) = groups[..n as usize]
+                .iter()
+                .find(|&&id| id != libc::getegid())
+        {
+            assert_eq!(libc::fchown(fd, u32::MAX, gid), 0);
+        }
+        assert_eq!(libc::fchflags(fd, libc::UF_NODUMP), 0);
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            if swap { "new" } else { "edited" }
+            libc::fsetxattr(
+                fd,
+                c"com.tabl.test".as_ptr(),
+                b"sample".as_ptr().cast(),
+                6,
+                0,
+                0
+            ),
+            0
         );
     }
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    source.set_permissions(fs::Permissions::from_mode(0o751))?;
+    assert!(
+        Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&target)
+            .status()?
+            .success()
+    );
+    let acl = || {
+        let out = Command::new("/bin/ls")
+            .arg("-le")
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+            .splitn(2, |&b| b == b'\n')
+            .nth(1)
+            .unwrap()
+            .to_vec()
+    };
+    let before_acl = acl();
+    assert!(!before_acl.is_empty());
+    let fields = |m: Metadata| (m.uid(), m.gid(), m.mode(), m.st_flags());
+    let before = fields(source.metadata()?);
+    let args = [
+        "--files".into(),
+        target.clone().into_os_string(),
+        new.into_os_string(),
+    ];
+    apply(&target, false, &args, || Ok(()))?;
+    let result = File::open(&target)?;
+    assert_eq!(fs::read(&target)?, b"after");
+    assert_eq!(fields(result.metadata()?), before);
+    assert_eq!(acl(), before_acl);
+    let mut attr = [0; 6];
+    // SAFETY: the destination holds six bytes and the file remains open.
+    assert_eq!(
+        unsafe {
+            libc::fgetxattr(
+                result.as_raw_fd(),
+                c"com.tabl.test".as_ptr(),
+                attr.as_mut_ptr().cast(),
+                attr.len(),
+                0,
+                0,
+            )
+        },
+        6
+    );
+    assert_eq!(&attr, b"sample");
+    Ok(())
+}
+
+#[test]
+fn identical_replacement_keeps_the_original_inode() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t");
+    std::fs::write(&path, "unchanged")?;
+    let before = path.metadata()?;
+    let args = [
+        "--files".into(),
+        path.clone().into_os_string(),
+        path.clone().into_os_string(),
+    ];
+    apply(&path, false, &args, || Ok(()))?;
+    assert_eq!(before.ino(), path.metadata()?.ino());
+    Ok(())
+}
+
+#[test]
+fn held_writer_changes_bytes_after_last_check() -> io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("target");
+    let new = dir.path().join("new");
+    fs::write(&new, "replacement")?;
+    let args = [
+        "--files".into(),
+        path.clone().into_os_string(),
+        new.into_os_string(),
+    ];
+    for value in [b"edited".as_slice(), b"new"] {
+        fs::write(&path, "old")?;
+        let writer = OpenOptions::new().write(true).open(&path)?;
+        let saved = writer.metadata()?.modified()?;
+        let result = apply(&path, false, &args, || {
+            writer.write_all_at(value, 0)?;
+            writer.set_modified(saved)
+        });
+        assert!(result.unwrap_err().to_string().contains("changed"));
+        assert_eq!(fs::read(&path)?, value);
+        assert_eq!(path.metadata()?.ino(), writer.metadata()?.ino());
+    }
+    Ok(())
 }

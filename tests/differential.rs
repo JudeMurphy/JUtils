@@ -1827,3 +1827,49 @@ fn sort_delegates_unterminated_block_boundary() {
     c.compare(&["sort", "-r", "in"]);
     expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
 }
+
+#[test]
+fn closed_standard_descriptors_match_native() {
+    let c = Case::new();
+    c.put(b"a\nz\n");
+    fs::write(c.dir.path().join("second"), b"a\nb\n").unwrap();
+    for args in [
+        &["date", "-u", "+%F"][..],
+        &["comm", "in", "second"],
+        &["sort", "in"],
+        &["grep", "-nE", "a|z", "in"],
+        &["cut", "-b1-3", "in"],
+        &["tr", "-d", "a"],
+    ] {
+        let fd = if args[0] == "tr" { 0 } else { 1 };
+        let capture = |cmd: &mut Command| {
+            // SAFETY: close only the selected descriptor in the child before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::close(fd);
+                    Ok(())
+                });
+            }
+            cmd.output().unwrap()
+        };
+        let expected = capture(c.command(args[0]).args(&args[1..]));
+        assert!(!expected.status.success());
+        same(args, capture(c.command(&c.bin).args(args)), expected);
+    }
+}
+
+#[test]
+fn date_closed_stdout_stops_errexit() {
+    let c = Case::new();
+    let invoke = |exe: &OsStr, tool: &[&str]| {
+        c.command("/bin/sh")
+            .args(["-c", r#"set -e; "$@" -u +%F >&-; echo continued >&2"#, "sh"])
+            .arg(exe)
+            .args(tool)
+            .output()
+            .unwrap()
+    };
+    let expected = invoke(OsStr::new("/bin/date"), &[]);
+    assert_eq!(expected.status.code(), Some(1));
+    same(&["date"], invoke(c.bin.as_os_str(), &["date"]), expected);
+}
