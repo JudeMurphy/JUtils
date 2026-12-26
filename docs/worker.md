@@ -42,7 +42,7 @@ A client should only enable this integration if the worker process runs with the
 
 ## Native runner protocol
 
-Start `dist/jutils-agent` with private stdin and stdout pipes and keep stderr separate. Set its working directory or use `--root DIR`. It uses bytewise C semantics and requires `COMMAND_MODE` to be unset. Write one JSON object per line. Flush after each request and drain replies while writing. Closing stdin ends the session. Requests run in order.
+Start `dist/jutils-agent` with private stdin and stdout pipes and keep stderr separate. Set its working directory or use `--root DIR`. It uses bytewise C semantics and requires `COMMAND_MODE` to be unset or `unix2003`. Write one JSON object per line. Flush after each request and drain replies while writing. Closing stdin ends the session. Requests run in order.
 
 ```sh
 ./dist/jutils-agent <<'READS'

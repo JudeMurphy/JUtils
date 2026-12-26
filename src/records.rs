@@ -731,7 +731,7 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
             return None;
         }
         let nl = args[0] == "nl";
-        if env::var_os("COMMAND_MODE").is_none()
+        if crate::files::standard_mode()
             && let Some(file) = regular(path)
             && let Some(selected) = select_lines(file, start, end, nl)
         {
@@ -746,7 +746,7 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         ["cat", p, "::", "grep", "-aF", n] => (*n, *p, Mode::Print),
         _ => return None,
     };
-    if env::var_os("COMMAND_MODE").is_none()
+    if crate::files::standard_mode()
         && let Some(finder) = pattern(needle)
         && let Some(mut file) = regular(path)
     {

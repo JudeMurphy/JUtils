@@ -2,7 +2,7 @@
 
 Use [JUtils](../.agents/skills/jutils/SKILL.md) for supported file reads, [JBash](https://github.com/JudeMurphy/JBash/blob/main/.agents/skills/jbash/SKILL.md) for shell logic and [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/.agents/skills/jterm/SKILL.md) for streamed background jobs or a requested visible session.
 
-After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code. These examples assume trusted binaries on PATH, captured stdout, UTF-8 arguments and unset `COMMAND_MODE`. JUtils automatically selects compatible fast paths. Use `LC_ALL=C` only for byte semantics. Preserve the locale for language-sensitive work.
+After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code. These examples assume trusted binaries on PATH, captured stdout, UTF-8 arguments and `COMMAND_MODE` unset or `unix2003`. JUtils automatically selects compatible fast paths. Use `LC_ALL=C` only for byte semantics. Preserve the locale for language-sensitive work.
 
 ## Choose a runner
 

@@ -137,7 +137,7 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     cmd.stdin(Stdio::null()).env_remove("GREP_OPTIONS");
     if !crate::SESSION {
         if args[n..].iter().any(|p| {
-            std::fs::metadata(p).map_or(true, |m| {
+            std::fs::metadata(p).map_or(false, |m| {
                 files::on_devfs(&m) != Some(false) || (!m.is_file() && tool != "ls")
             })
         }) {

@@ -666,3 +666,79 @@ fn n4_worker_refused_counts_print_no_header() {
         );
     }
 }
+
+fn batch_of(root: &std::path::Path, stages: &[&str]) -> std::process::Output {
+    let mut c = cli(root);
+    c.env_remove("COMMAND_MODE").arg("batch");
+    c.args(stages.join(" ::: ").split_whitespace());
+    c.output().unwrap()
+}
+#[test]
+fn batch_runs_every_stage_after_a_miss_or_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("a"), "one\ntwo\n").unwrap();
+    // failing stage, its exit code, a word its message must contain
+    for (bad, code, word) in [
+        ("grep -nF zzz a", 1, "(grep)"),
+        ("cat gone", 1, "gone"),
+        ("sed -n 1,2p gone", 1, "gone"),
+        ("grep -nE o|t gone", 2, "gone"),
+        ("tee x", 2, "(tee) unavailable"),
+    ] {
+        for at in 0..3 {
+            let mut stages = vec!["head -n 1 a", "tail -n 1 a"];
+            stages.insert(at, bad);
+            let r = batch_of(p, &stages);
+            let err = String::from_utf8(r.stderr).unwrap();
+            assert_eq!(r.stdout, b"one\ntwo\n", "{bad} at {at}: {err}");
+            assert_eq!(r.status.code(), Some(code), "{bad} at {at}: {err}");
+            assert!(err.contains(word), "{bad} at {at}: {err}");
+            assert!(err.contains(&format!("batch stage {} ", at + 1)), "{err}");
+        }
+    }
+    // The first non-zero code wins.
+    let r = batch_of(p, &["grep -nF zzz a", "tee x", "cat a"]);
+    assert_eq!(
+        (r.status.code(), &r.stdout[..]),
+        (Some(1), &b"one\ntwo\n"[..])
+    );
+    assert!(!p.join("x").exists());
+    assert!(batch_of(p, &["cat a", "wc -l a"]).stderr.is_empty());
+}
+#[test]
+fn unix2003_command_mode_is_the_default_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("a"), "one\n\ttwo\n").unwrap();
+    for args in [
+        "batch grep -nF two a ::: ls -l a ::: wc -lc a",
+        "pipe cat -n a :: sed -n 1,2p",
+        "pipe grep -aF two a :: wc -l",
+    ] {
+        let run = |mode: Option<&str>| {
+            let mut c = cli(p);
+            c.env_remove("COMMAND_MODE").args(args.split(' '));
+            if let Some(m) = mode {
+                c.env("COMMAND_MODE", m);
+            }
+            let r = c.output().unwrap();
+            (r.status.code(), r.stdout, r.stderr)
+        };
+        let unset = run(None);
+        assert_eq!(unset.0, Some(0), "{args}");
+        assert_eq!(run(Some("unix2003")), unset, "{args}");
+        if args.starts_with("batch") {
+            assert_eq!(run(Some("legacy")).0, Some(2), "{args}");
+        }
+    }
+    for (mode, ok) in [("unix2003", true), ("legacy", false)] {
+        let r = Command::new(env!("CARGO_BIN_EXE_jutils-agent"))
+            .current_dir(p)
+            .env("COMMAND_MODE", mode)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(r.status.success(), ok, "{mode}: {:?}", r.stderr);
+    }
+}

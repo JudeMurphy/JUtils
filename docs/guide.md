@@ -120,7 +120,7 @@ Redirect or capture stdout for standalone Rust commands and batches. Keep your u
 
 ### Compare two versions
 
-Use `diff -q` for an equality check or `diff -u` for a patch. A difference returns 1 and stops a batch. Run the comparison separately when later reads must happen either way.
+Use `diff -q` for an equality check or `diff -u` for a patch. A difference returns 1. A batch still runs its later reads and returns the first non-zero status at the end.
 
 ```sh
 J=./target/release/jutils
@@ -163,7 +163,7 @@ A literal grep that encounters binary data or invalid text after opening a file 
 
 **Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes most nonliteral regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The prefix also works for `diff`, `cp`, `mkdir` and `rm`. Neither `ps` nor `rg` has a GNU mode. `jutils rg` uses ripgrep on PATH for fallback. A missing executable returns 127.
 
-The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. JUtils selects compatible operations automatically. Paths, supported find and process queries, numbered excerpts, byte cuts, line ranges, copies, byte and line counts, and case-sensitive literal searches work in UTF-8 locales. Fixed-string grep matches valid UTF-8 bytes without normalization. For example, `grep -n -F 'café' notes` and `grep -nF 'café' notes` use the same search. In UTF-8 locales invalid text, NUL bytes and case folding go to native grep or stop a batch before printing that stage. Other optimized operations require C or POSIX semantics. Use `LC_ALL=C` only when byte semantics are appropriate. Standalone commands retain native fallback and batches stop on unsupported stages.
+The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset or `unix2003`. JUtils selects compatible operations automatically. Paths, supported find and process queries, numbered excerpts, byte cuts, line ranges, copies, byte and line counts, and case-sensitive literal searches work in UTF-8 locales. Fixed-string grep matches valid UTF-8 bytes without normalization. For example, `grep -n -F 'café' notes` and `grep -nF 'café' notes` use the same search. In UTF-8 locales invalid text, NUL bytes and case folding go to native grep or stop a batch before printing that stage. Other optimized operations require C or POSIX semantics. Use `LC_ALL=C` only when byte semantics are appropriate. Standalone commands retain native fallback and batches stop on unsupported stages.
 
 On macOS, regular-file batches also accept `grep -c '^'`, `grep -c '.'`, `awk 'END {print NR}'` and literal substitutions such as `sed 's/hit/found/g'` in validated UTF-8 locales. Standalone commands use the same UTF-8 checks for sed substitutions and `awk 'END {print NR}'`. Standalone and batch commands also accept literal sed filters with p or = and literal awk filters that print records, line numbers or counts. Field projections still use the original locale rules. Counts and filters validate complete records as they stream. Substitution validates the entire input up to 32 MiB. Unsupported text or locales keep the usual batch refusal.
 

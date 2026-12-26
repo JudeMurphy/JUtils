@@ -8,6 +8,11 @@ use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
 };
 
+/// macOS tools behave the same with COMMAND_MODE unset or unix2003. Many apps set the latter.
+pub(crate) fn standard_mode() -> bool {
+    std::env::var_os("COMMAND_MODE").is_none_or(|v| v == "unix2003")
+}
+
 pub type Outcome = Option<io::Result<u8>>;
 const BLOCK: usize = 128 * 1024;
 

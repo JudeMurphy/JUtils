@@ -49,7 +49,7 @@ Send one tool call with independent reads that may share an approval and a view 
 
 ## Use a persistent worker only when the runner supports it
 
-Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset. Send one JSON line, flush, read the matching `id` and inspect `results`. Keep stderr separate. Close stdin and wait when done.
+Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset or `unix2003`. Send one JSON line, flush, read the matching `id` and inspect `results`. Keep stderr separate. Close stdin and wait when done.
 
 ```json
 {"id":1,"reads":[["grep","-Fc","fn ","src/main.rs"],["head","-n","5","src/main.rs"]]}
@@ -71,13 +71,13 @@ jutils pipe nl -ba src/main.rs :: sed -n 40,60p
 jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 ```
 
-Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. For unsupported locale and binary grep shapes, batch delegates approved forms to native grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
+Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. For unsupported locale and binary grep shapes, batch delegates approved forms to native grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A batch runs every stage, also after a grep miss, a diff difference, a missing file or an unavailable stage. Stderr names each such stage and the first non-zero status is returned at the end. Use `&&` between separate calls when a later read must not run. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
 Standalone calls can delegate to native tools and execute side effects. Keep Git and writes outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
 
 ## Group supported reads
 
-With captured output use `LC_ALL=C ~/.local/bin/jutils batch grep -nE '^Error|failed' log ::: sed -n '1,3p;7p' log ::: shasum -a 256 log ::: head -6 log ::: tail -1 log ::: wc -l log other ::: ls -t src`. Each read also works in the agent and `jutils_read` with physical in-root paths. A nonzero status stops the CLI batch. Use standalone commands for complex EREs, long listings or paths that need native fallback.
+With captured output use `LC_ALL=C ~/.local/bin/jutils batch grep -nE '^Error|failed' log ::: sed -n '1,3p;7p' log ::: shasum -a 256 log ::: head -6 log ::: tail -1 log ::: wc -l log other ::: ls -t src`. Each read also works in the agent and `jutils_read` with physical in-root paths. A nonzero status does not stop the CLI batch, the first one is returned at the end. Use standalone commands for complex EREs, long listings or paths that need native fallback.
 
 Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD NEW` separately. The original text must match exactly once unless `--all` follows FILE. Never send a replacement to batch, the agent or MCP. See [CLI details](references/cli.md).
 

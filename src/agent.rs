@@ -397,8 +397,8 @@ fn start() -> io::Result<()> {
     if let Some(path) = root {
         env::set_current_dir(path)?;
     }
-    if env::var_os("COMMAND_MODE").is_some() {
-        return Err(io::Error::other("COMMAND_MODE must be unset"));
+    if !files::standard_mode() {
+        return Err(io::Error::other("COMMAND_MODE must be unset or unix2003"));
     }
     let mut session = Session::new(jobs, git);
     session.trusted_mcp = trusted;

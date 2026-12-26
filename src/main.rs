@@ -795,7 +795,7 @@ fn main() -> ExitCode {
             .all(|key| env::var_os(key).is_none_or(|v| v.is_empty() || v == "C" || v == "POSIX")),
     };
     let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
-    let standard = env::var_os("COMMAND_MODE").is_none();
+    let standard = files::standard_mode();
     // Keep file mutations out of read-only batches, including all fallback routes.
     if matches!(tool, "cp" | "mkdir" | "rm") {
         if c && standard
@@ -849,7 +849,7 @@ fn main() -> ExitCode {
         Some(r) => finish(tool, r, &mut out),
         None if tool == "batch" => {
             eprintln!(
-                "jutils: batch requires UTF-8 arguments, non-terminal output and unset COMMAND_MODE"
+                "jutils: batch requires UTF-8 arguments, non-terminal output and COMMAND_MODE unset or unix2003"
             );
             ExitCode::from(2)
         }
@@ -984,6 +984,7 @@ fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
 
 // Each stage opens its inputs afresh. Never pass a batch operand to a shell.
 fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
+    let mut first = None;
     for (i, stage) in args.split(|s| *s == ":::").enumerate() {
         let Some((tool, argv)) = stage.split_first() else {
             eprintln!("jutils: empty batch stage {}", i + 1);
@@ -1001,17 +1002,26 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             .or_else(|| native_read::run(tool, argv, out));
         let Some(status) = result else {
             eprintln!(
-                "jutils: batch stage {} unavailable, run this command separately",
+                "jutils: batch stage {} ({tool}) unavailable, run this command separately",
                 i + 1
             );
-            return ExitCode::from(2);
+            first.get_or_insert(ExitCode::from(2));
+            continue;
         };
         let code = finish(tool, status, out);
         if code != ExitCode::SUCCESS {
-            return code;
+            // The output itself is broken, more stages cannot help.
+            if out.flush().is_err() {
+                return code;
+            }
+            // A single stage keeps the exact stderr of its tool.
+            if args.contains(&":::") {
+                eprintln!("jutils: batch stage {} ({tool}) returned non-zero", i + 1);
+            }
+            first.get_or_insert(code);
         }
     }
-    ExitCode::SUCCESS
+    first.unwrap_or(ExitCode::SUCCESS)
 }
 
 #[cfg(target_os = "macos")]
