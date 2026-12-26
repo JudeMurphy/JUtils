@@ -1,0 +1,242 @@
+//! The arguments of a recursive grep. None leaves the search to macOS grep.
+use crate::lines::{Lines, Syntax};
+use memchr::memmem::Finder;
+use std::ffi::{CStr, CString};
+
+pub(crate) enum Matcher<'a> {
+    /// Fixed text, `true` only at the start of a line.
+    Text(Finder<'a>, bool),
+    Lines(Lines),
+}
+
+impl Matcher<'_> {
+    /// A place in the first matching line. `rows` starts with a line.
+    #[inline]
+    pub(crate) fn find(&self, rows: &[u8]) -> Option<usize> {
+        match self {
+            Self::Text(needle, false) => needle.find(rows),
+            Self::Text(needle, true) => needle
+                .find_iter(rows)
+                .find(|&i| i == 0 || rows[i - 1] == b'\n'),
+            Self::Lines(lines) => lines.find(rows),
+        }
+    }
+
+    /// Fixed text that is nowhere in the bytes cannot match, whatever they decode to.
+    pub(crate) fn absent(&self, bytes: &[u8]) -> bool {
+        matches!(self, Self::Text(needle, _) if needle.find(bytes).is_none())
+    }
+}
+
+pub(crate) struct Request<'a> {
+    pub(crate) matcher: Matcher<'a>,
+    pub(crate) roots: Vec<&'a str>,
+    pub(crate) list: bool,
+    pub(crate) numbered: bool,
+    pub(crate) names: bool,
+    /// `-I` passes over binary files.
+    pub(crate) text_only: bool,
+    /// Options and patterns for one file in macOS grep.
+    pub(crate) single: Vec<&'a str>,
+    files: Vec<(CString, bool)>,
+    folders: Vec<CString>,
+}
+
+/// Option letters that take a value.
+const VALUED: &str = "ABCDdefm";
+
+/// The words of a grep command: option letters with their values, then the operands.
+type Words<'a> = (Vec<(char, &'a str)>, Vec<&'a str>, Vec<&'a str>);
+fn words<'a>(args: &[&'a str]) -> Option<Words<'a>> {
+    let (mut short, mut long, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rest = args.iter().copied();
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            plain.extend(rest);
+            break;
+        }
+        if word.starts_with("--") {
+            long.push(word);
+        } else if let Some(flags) = word.strip_prefix('-').filter(|f| !f.is_empty()) {
+            if !plain.is_empty() && std::env::var_os("POSIXLY_CORRECT").is_some() {
+                return None;
+            }
+            for (i, c) in flags.char_indices() {
+                if VALUED.contains(c) {
+                    let value = &flags[i + 1..];
+                    let value = if value.is_empty() {
+                        rest.next()?
+                    } else {
+                        value
+                    };
+                    short.push((c, value));
+                    break;
+                }
+                short.push((c, ""));
+            }
+        } else {
+            plain.push(word);
+        }
+    }
+    Some((short, long, plain))
+}
+
+pub(crate) fn recursive(args: &[&str]) -> bool {
+    words(args).is_some_and(|(short, ..)| short.iter().any(|(c, _)| matches!(c, 'r' | 'R')))
+}
+
+impl<'a> Request<'a> {
+    pub(crate) fn new(args: &[&'a str], utf8: bool) -> Option<Self> {
+        let (short, long, mut roots) = words(args)?;
+        let given = |c| short.iter().any(|&(flag, _)| flag == c);
+        if !(given('r') || given('R'))
+            || short.iter().any(|(c, _)| !"rRnlhHEFGiIxse".contains(*c))
+            || given('h') && given('H')
+            || std::env::var_os("GREP_OPTIONS").is_some()
+        {
+            return None;
+        }
+        let (mut files, mut folders) = (Vec::new(), Vec::new());
+        for word in long {
+            let (name, value) = word.split_once('=')?;
+            // Without a locale of its own this process matches names byte by byte.
+            if !value.is_ascii() || utf8 && value.contains(['?', '[']) {
+                return None;
+            }
+            match name {
+                "--include" | "--exclude" => {
+                    files.push((CString::new(value).ok()?, name == "--include"));
+                }
+                "--exclude-dir" => folders.push(CString::new(value).ok()?),
+                "--color" if value == "never" => {}
+                _ => return None,
+            }
+        }
+        let syntax = short
+            .iter()
+            .rev()
+            .find_map(|(c, _)| match c {
+                'E' => Some(Syntax::Extended),
+                'F' => Some(Syntax::Fixed),
+                'G' => Some(Syntax::Basic),
+                _ => None,
+            })
+            .unwrap_or(Syntax::Basic);
+        let mut patterns: Vec<&str> = short
+            .iter()
+            .filter_map(|&(c, value)| (c == 'e').then_some(value))
+            .collect();
+        if patterns.is_empty() {
+            if roots.is_empty() {
+                return None;
+            }
+            patterns.push(roots.remove(0));
+        }
+        if roots.is_empty()
+            || roots.iter().any(|root| {
+                root.is_empty()
+                    || root.starts_with('-')
+                    || root.ends_with('/') && !folders.is_empty()
+            })
+            || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096
+        {
+            return None;
+        }
+        let matcher = Self::matcher(&patterns, syntax, given('i'), given('x'), utf8)?;
+        let mut single = vec![if given('h') { "-h" } else { "-H" }];
+        for (c, word) in [
+            ('n', "-n"),
+            ('l', "-l"),
+            ('i', "-i"),
+            ('I', "-I"),
+            ('x', "-x"),
+            ('s', "-s"),
+        ] {
+            single.extend(given(c).then_some(word));
+        }
+        single.push(match syntax {
+            Syntax::Extended => "-E",
+            Syntax::Fixed => "-F",
+            Syntax::Basic => "-G",
+        });
+        single.extend(patterns.iter().flat_map(|&p| ["-e", p]));
+        single.push("--");
+        Some(Self {
+            matcher,
+            roots,
+            list: given('l'),
+            numbered: given('n'),
+            names: !given('h'),
+            text_only: given('I'),
+            single,
+            files,
+            folders,
+        })
+    }
+
+    fn matcher(
+        patterns: &[&'a str],
+        syntax: Syntax,
+        fold: bool,
+        whole: bool,
+        utf8: bool,
+    ) -> Option<Matcher<'a>> {
+        if let &[pattern] = patterns
+            && !fold
+            && !whole
+        {
+            let prefix = syntax != Syntax::Fixed && pattern.starts_with('^');
+            let text = if prefix { &pattern[1..] } else { pattern };
+            // In UTF-8 a regular expression also judges bytes that are no text.
+            if (syntax == Syntax::Fixed || crate::records::literal(text))
+                && (!utf8 || syntax == Syntax::Fixed || prefix)
+                && pattern.is_ascii()
+                && !text.is_empty()
+                && !text.contains(['\n', '\0'])
+            {
+                return Some(Matcher::Text(Finder::new(text), prefix));
+            }
+        }
+        if utf8 {
+            return None;
+        }
+        Lines::new(patterns, syntax, fold, whole).map(Matcher::Lines)
+    }
+
+    /// The last rule that fits decides, as in macOS grep.
+    pub(crate) fn wants_file(&self, path: &[u8]) -> bool {
+        if self.files.is_empty() {
+            return true;
+        }
+        let Ok(path) = CString::new(path) else {
+            return false;
+        };
+        let bytes = path.to_bytes_with_nul();
+        let name = memchr::memrchr(b'/', bytes).map_or(0, |i| i + 1);
+        let name = CStr::from_bytes_with_nul(&bytes[name..]).unwrap_or(&path);
+        self.files
+            .iter()
+            .rev()
+            .find(|(rule, _)| fits(rule, &path) || fits(rule, name))
+            .map_or(!self.files.iter().any(|&(_, include)| include), |r| r.1)
+    }
+
+    pub(crate) fn wants_folder(&self, path: &[u8]) -> bool {
+        if self.folders.is_empty() {
+            return true;
+        }
+        let name = memchr::memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
+        let (Ok(path), Ok(name)) = (CString::new(path), CString::new(name)) else {
+            return false;
+        };
+        !self
+            .folders
+            .iter()
+            .any(|rule| fits(rule, &path) || fits(rule, &name))
+    }
+}
+
+fn fits(rule: &CStr, name: &CStr) -> bool {
+    // SAFETY: both strings end with NUL and stay alive for the call.
+    unsafe { libc::fnmatch(rule.as_ptr(), name.as_ptr(), 0) == 0 }
+}

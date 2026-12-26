@@ -81,6 +81,15 @@ const SOURCES: &[&str] = &[
     "cat gone",
     "grep -nE FAIL[12] f2.txt",
     "grep -c :: f2.txt",
+    "grep -rn FAIL1 src",
+    "grep -rnE FAIL1|staged --include=*.txt --exclude-dir=.git .",
+    "grep -rl staged f1.txt src",
+    "grep -rn zzz src",
+    "grep -Rh -m 1 FAIL src f2.txt",
+    "grep -n FAIL1 -A 1 f2.txt",
+    "grep FAIL1 -B1 f2.txt gone -c",
+    "stat -f %z:%N f2.txt src",
+    "stat -f%z f2.txt",
     "sed -n 1,5p f3.txt",
     "tail -n 3 f4.txt",
     "ls",
@@ -285,6 +294,12 @@ fn writers_and_program_options_are_refused() {
         "rg -z x src",
         "rg -f src/a.rs x",
         "rg -e --pre=cat src",
+        "grep -rnf f2.txt src",
+        "grep x -f f2.txt src",
+        "grep -rn --null x src",
+        "grep -rn --color=always x src",
+        "grep -rn x",
+        "stat -c %s f2.txt",
         "cat f1.txt :: tee out",
         "cat f1.txt :: sort -o out",
         "cat f1.txt :: sort -rout",
@@ -308,6 +323,31 @@ fn writers_and_program_options_are_refused() {
         assert!(err.contains("unavailable"), "{line} {err}");
         assert!(r.stdout.is_empty(), "{line}");
         assert!(!p.join("out").exists() && !p.join("ut").exists(), "{line}");
+    }
+}
+
+/// `JUTILS_CASES` stages cannot cover this: a file as output takes another path.
+#[test]
+fn a_tree_search_keeps_its_place_in_a_file() {
+    let dir = repository();
+    let out = tempfile::NamedTempFile::new().unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for flags in ["-rn", "-rnF", "-rnE"] {
+            let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+                .current_dir(dir.path())
+                .env("LC_ALL", locale)
+                .args(["batch", "wc", "-l", "f1.txt", ":::", "grep", flags])
+                .args(["FAIL1", "src", ":::", "wc", "-l", "f1.txt"])
+                .stdout(fs::File::create(out.path()).unwrap())
+                .status()
+                .unwrap();
+            assert!(r.success(), "{locale} {flags} {r:?}");
+            let got = fs::read_to_string(out.path()).unwrap();
+            assert_eq!(
+                got, "       1 f1.txt\nsrc/a.rs:2:line FAIL1\n       1 f1.txt\n",
+                "{locale} {flags}"
+            );
+        }
     }
 }
 

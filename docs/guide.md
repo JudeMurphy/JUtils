@@ -167,7 +167,8 @@ The Rust paths below normally expect one regular file or directory, non-terminal
 
 On macOS, regular-file batches also accept `grep -c '^'`, `grep -c '.'`, `awk 'END {print NR}'` and literal substitutions such as `sed 's/hit/found/g'` in validated UTF-8 locales. Standalone commands use the same UTF-8 checks for sed substitutions and `awk 'END {print NR}'`. Standalone and batch commands also accept literal sed filters with p or = and literal awk filters that print records, line numbers or counts. Field projections still use the original locale rules. Counts and filters validate complete records as they stream. Substitution validates the entire input up to 32 MiB. Unsupported text or locales keep the usual batch refusal.
 
-Recursive `grep -rF`, `-rnF` and `-rlF` with an ASCII literal use up to four readers below 1,024 files and up to six on larger trees. They preserve directory order. In verified UTF-8 locales, the scanner validates every file before publishing any output, including filename-only results. A file over 2 MiB, malformed text, a NUL, or an uncertain path sends that file or the entire search to BSD grep. Results stay private up to 16 MiB. Beyond that they stream once no later path is the output file. Earlier results are never replayed.
+Recursive grep uses up to four readers below 1,024 files and up to six on larger trees, and keeps the directory order of macOS grep. With C semantics it takes basic, extended and fixed patterns, `-i`, `-x`, `-h`, `-l`, `-I`, several `-e`, several files and folders, and `--include`, `--exclude` and `--exclude-dir`, in any order. Back references, `-o`, `-c`, `-v`, `-w` and context lines go to macOS grep. In UTF-8 locales it takes one ASCII literal, with `-F` or after `^`. While another JUtils process searches a tree, one reader has to do. Unlike `search-many`, it reads every file, also those that Git ignores.
+ In verified UTF-8 locales, the scanner validates every file before publishing any output, including filename-only results. A file over 2 MiB, malformed text, a NUL, or an uncertain path sends that file or the entire search to BSD grep. Results stay private up to 16 MiB. Beyond that they stream once no later path is the output file. Earlier results are never replayed.
 
 When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
 
@@ -263,6 +264,8 @@ The CLI verifies the displaced file against the original input. On a mismatch it
 ### Batch short reads
 
 In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. Every command runs. One that returns nonzero is named on stderr, and the first nonzero status is returned at the end. For example, a grep with no matches returns 1. Commands that read stdin advance the same stream.
+
+Batch accepts recursive grep, also in forms that macOS grep has to answer. `grep` takes its options before or after the pattern, and `stat -f FORMAT` works too.
 
 Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An unsupported form or an unavailable input is named on stderr and gives status 2, and later commands still run. An empty stage refuses the whole batch with status 2. Use separate invocations for GNU tools, broader BSD flags or operations that require separate approvals.
 

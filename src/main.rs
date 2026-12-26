@@ -11,6 +11,8 @@ mod alternatives;
 mod collate;
 mod diff;
 mod files;
+#[cfg(target_os = "macos")]
+mod lines;
 mod mutations;
 mod native_read;
 mod paths;
@@ -27,6 +29,8 @@ mod sorted;
 mod stages;
 mod stdio;
 mod streams;
+#[cfg(target_os = "macos")]
+mod tree;
 #[cfg(target_os = "macos")]
 mod wait;
 
@@ -86,7 +90,8 @@ fn execute(command: &mut Command) -> ExitCode {
 
 #[cfg(target_os = "macos")]
 mod recursive {
-    use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
+    use crate::tree::{Matcher, Request};
+    use memchr::{memchr, memchr_iter, memrchr};
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -121,16 +126,14 @@ mod recursive {
     }
 
     struct Search<'a> {
-        needle: Finder<'a>,
-        prefix: bool,
+        request: &'a Request<'a>,
         utf8: bool,
         list: bool,
-        numbered: bool,
         destination: Option<&'a fs::Metadata>,
     }
 
     // BSD grep visits each directory in readdir order, descending immediately.
-    fn walk(root: &Path, suffix: &str, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
+    fn walk(root: &Path, only: &Request, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
         if depth > 128 {
             return None;
         }
@@ -141,14 +144,13 @@ mod recursive {
                 if crate::files::on_devfs(&entry.metadata().ok()?)? {
                     return None;
                 }
-                walk(&entry.path(), suffix, paths, depth + 1)?;
+                let path = entry.path();
+                if only.wants_folder(path.as_os_str().as_encoded_bytes()) {
+                    walk(&path, only, paths, depth + 1)?;
+                }
             } else if kind.is_file() {
                 let path = entry.path();
-                if path
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .ends_with(suffix.as_bytes())
-                {
+                if only.wants_file(path.as_os_str().as_encoded_bytes()) {
                     if paths.len() == 100_000 {
                         return None;
                     }
@@ -180,8 +182,14 @@ mod recursive {
             }
             let n = meta.len() as usize;
             // In a UTF-8 locale validate the entire file before even a list hit.
-            // Prefix matching also needs the true start of every line.
-            if (self.utf8 || self.prefix) && n > FILE_LIMIT {
+            // Other patterns than plain text also need the true start of every line.
+            let needle = match &self.request.matcher {
+                Matcher::Text(needle, false) => Some(needle),
+                _ => None,
+            };
+            if (self.utf8 || matches!(self.request.matcher, Matcher::Text(_, true)))
+                && n > FILE_LIMIT
+            {
                 return None;
             }
             let size = n.min(FILE_LIMIT);
@@ -204,13 +212,16 @@ mod recursive {
                         && (memchr(0, data).is_some() || std::str::from_utf8(data).is_err())
                     {
                         // Absent ASCII bytes cannot match, whatever the rest decodes to.
-                        if self.needle.find(data).is_none() {
+                        if self.request.matcher.absent(data) {
                             break 'blocks;
                         }
                         return None;
                     }
                     // BSD grep classifies only the first 32 KiB.
                     binary = memchr(0, &data[..size.min(32768)]).is_some();
+                    if binary && self.request.text_only {
+                        break 'blocks;
+                    }
                 }
                 remaining -= take;
                 let len = carry + take;
@@ -223,19 +234,16 @@ mod recursive {
                 };
                 let mut rest = &data[..end];
                 if end == 0 {
-                    if self.needle.find(&data[..len]).is_some() {
+                    let needle = needle?;
+                    if needle.find(&data[..len]).is_some() {
                         return None;
                     }
-                    carry = self.needle.needle().len() - 1;
+                    carry = needle.needle().len() - 1;
                     data.copy_within(len - carry..len, 0);
                     partial = true;
                     continue;
                 }
-                while let Some(hit) = self
-                    .needle
-                    .find_iter(rest)
-                    .find(|&i| !self.prefix || i == 0 || rest[i - 1] == b'\n')
-                {
+                while let Some(hit) = self.request.matcher.find(rest) {
                     if self.list {
                         out.extend_from_slice(path);
                         out.push(b'\n');
@@ -260,9 +268,11 @@ mod recursive {
                     if out.capacity() > FILE_LIMIT / 2 && out.len() + needed > out.capacity() {
                         out.reserve_exact(FILE_LIMIT - out.len());
                     }
-                    out.extend_from_slice(path);
-                    out.push(b':');
-                    if self.numbered {
+                    if self.request.names {
+                        out.extend_from_slice(path);
+                        out.push(b':');
+                    }
+                    if self.request.numbered {
                         number += 1 + memchr_iter(b'\n', &rest[..start]).count();
                         write!(out, "{number}:").ok()?;
                     }
@@ -271,7 +281,7 @@ mod recursive {
                     rest = rest.get(end + 1..).unwrap_or_default();
                 }
                 if remaining > 0 {
-                    if self.numbered {
+                    if self.request.numbered {
                         number += memchr_iter(b'\n', rest).count();
                     }
                     carry = len - end;
@@ -337,68 +347,58 @@ mod recursive {
         destination: Option<(&fs::Metadata, &dyn Fn(u64) -> bool)>,
         utf8: bool,
     ) -> crate::files::Outcome {
-        let (flags, suffix, pattern, root) = match args {
-            [flags, pattern, root] => (*flags, "", *pattern, *root),
-            [flags, include, pattern, root] => {
-                let suffix = include.strip_prefix("--include=*")?;
-                if !suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                {
-                    return None;
-                }
-                (*flags, suffix, *pattern, *root)
-            }
-            _ => return None,
-        };
-        let fixed = flags.ends_with('F');
-        let prefix = !fixed && pattern.starts_with('^');
-        let text = if prefix { &pattern[1..] } else { pattern };
-        if !matches!(flags, "-rnF" | "-rn" | "-rlF" | "-rl" | "-r" | "-rF")
-            || (utf8 && !fixed && !prefix)
-            || (prefix && (text.is_empty() || !crate::records::literal(text)))
-            || pattern.is_empty()
-            || pattern.len() > 256
-            || !pattern.is_ascii()
-            || pattern.starts_with('-')
-            || pattern.contains('\n')
-            || (!fixed && text.contains(['\\', '.', '[', '*', '^', '$']))
-            || root.starts_with('-')
-            || std::env::var_os("GREP_OPTIONS").is_some()
-        {
-            return None;
-        }
+        let request = Request::new(args, utf8)?;
         let mut paths = Vec::new();
-        let meta = fs::symlink_metadata(root).ok()?;
-        if crate::files::on_devfs(&meta)? {
-            return None;
-        }
         // A nonblocking descriptor lock needs no side file and dies with the process.
-        let admission;
-        if meta.is_dir() {
-            admission = fs::File::open(std::env::current_exe().ok()?).ok()?;
-            admission.try_lock().ok()?;
-            walk(Path::new(root), suffix, &mut paths, 0)?;
-        } else if meta.is_file() && args.len() == 3 {
-            // Recursive grep prints the path even for one explicit file.
-            paths.push(PathBuf::from(root));
-        } else {
-            return None;
+        let mut admission = None;
+        for root in &request.roots {
+            let meta = fs::symlink_metadata(root).ok()?;
+            if crate::files::on_devfs(&meta)? {
+                return None;
+            }
+            if meta.is_dir() {
+                if admission.is_none() {
+                    admission = Some(fs::File::open(std::env::current_exe().ok()?).ok()?);
+                }
+                if request.wants_folder(root.as_bytes()) {
+                    walk(Path::new(root), &request, &mut paths, 0)?;
+                }
+            } else if !meta.is_file() {
+                return None;
+            } else if request.wants_file(root.as_bytes()) {
+                // Recursive grep prints the path even for one explicit file.
+                paths.push(PathBuf::from(root));
+            }
         }
         // The whole UTF-8 file is validated before the first hit. On the
         // verified null device only the per-file status needs to be retained.
         let discard = utf8 && destination.is_some_and(|(dst, _)| super::is_dev_null(dst));
         let search = Search {
-            needle: Finder::new(text),
-            prefix,
+            request: &request,
             utf8,
-            list: discard || flags.contains('l'),
-            numbered: flags.contains('n'),
+            list: discard || request.list,
             destination: destination.map(|(dst, _)| dst),
         };
         // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
-        let single = flags.replace('r', "H");
-        let jobs = readers(paths.len());
+        let grep = |path: &PathBuf| {
+            let mut cmd = std::process::Command::new("/usr/bin/grep");
+            cmd.args(&request.single).arg(path);
+            cmd
+        };
+        // This file can go to native grep on its own, with its answer held back.
+        let apart = |path: &PathBuf| {
+            fs::symlink_metadata(path).is_ok_and(|m| {
+                m.len() <= 64 << 20
+                    && destination.is_none_or(|(dst, _)| {
+                        discard || (m.dev(), m.ino()) != (dst.dev(), dst.ino())
+                    })
+            })
+        };
+        // While another process searches a tree with several readers, one has to do here.
+        let alone = admission
+            .as_ref()
+            .is_none_or(|lock: &fs::File| lock.try_lock().is_ok());
+        let jobs = if alone { readers(paths.len()) } else { 1 };
         let mut status = 1;
         // UTF-8 results and files stay private until every path is safe.
         let mut private = utf8 || destination.is_some();
@@ -417,13 +417,9 @@ mod recursive {
                         }
                         staged.extend_from_slice(&bytes);
                     }
-                    None if private && utf8 && (destination.is_none() || discard) => {
+                    None if (private || status == 1) && apart(&paths[i]) => {
                         // One image or large file must not send the whole tree to native grep.
-                        let child = std::process::Command::new("/usr/bin/grep")
-                            .args([&single, pattern])
-                            .arg(&paths[i])
-                            .output()
-                            .ok()?;
+                        let child = grep(&paths[i]).output().ok()?;
                         if !child.stderr.is_empty() {
                             return None;
                         }
@@ -431,6 +427,9 @@ mod recursive {
                             Some(0) => status = 0,
                             Some(1) => {}
                             _ => return None,
+                        }
+                        if !private {
+                            return Some(out.write_all(&child.stdout).map(|()| status));
                         }
                         staged.extend_from_slice(&child.stdout);
                     }
@@ -440,10 +439,7 @@ mod recursive {
                             return Some(Err(e));
                         }
                         // A prefix is already visible. Only delegate this file, never replay the tree.
-                        let child = std::process::Command::new("/usr/bin/grep")
-                            .args([&single, pattern])
-                            .arg(&paths[i])
-                            .status();
+                        let child = grep(&paths[i]).status();
                         match child {
                             Ok(code) if matches!(code.code(), Some(0 | 1)) => {}
                             Ok(code)
@@ -596,7 +592,7 @@ fn grep_or_native(
         if let Some(result) = recursive::run(args, out, None, false) {
             return Ok(result);
         }
-    } else if args.first().is_some_and(|flag| flag.starts_with("-r")) {
+    } else if tree::recursive(args) {
         if let Some(result) = recursive::run(args, out, None, true) {
             return Ok(result);
         }
@@ -901,8 +897,8 @@ fn main() -> ExitCode {
     let fast = writable && standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     #[cfg(target_os = "macos")]
-    if let ("grep", Some(a @ [flags, ..])) = (tool, parsed.as_deref())
-        && flags.starts_with("-r")
+    if let ("grep", Some(a)) = (tool, parsed.as_deref())
+        && tree::recursive(a)
     {
         use std::os::fd::AsFd;
         // Restoring SIGPIPE's disposition does not unblock an inherited mask.
@@ -1077,6 +1073,29 @@ fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
     }))
 }
 
+/// The fast search of a tree. None leaves the stage to macOS grep.
+#[cfg(target_os = "macos")]
+fn recursive_stage(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> files::Outcome {
+    use std::os::fd::AsFd;
+    if tool != "grep"
+        || !tree::recursive(args)
+        || !files::standard_mode()
+        || recursive::sigpipe_blocked()
+        || (!c && !records::verified_utf8_locale())
+    {
+        return None;
+    }
+    let dst = std::fs::metadata("/dev/fd/1").ok()?;
+    if dst.is_file() || (!c && is_dev_null(&dst)) {
+        // The check for free space counts only what this search writes.
+        if let Err(e) = out.flush() {
+            return Some(Err(e));
+        }
+        return recursive::redirected(args, !c, io::stdout().as_fd(), out);
+    }
+    recursive::run(args, out, None, !c)
+}
+
 // Each stage opens its inputs afresh. Never pass a batch operand to a shell.
 fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
     let mut first = None;
@@ -1103,6 +1122,7 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             result
                 .or_else(|| records::batch_text(tool, argv, out))
                 .or_else(|| descriptor_stage(tool, argv))
+                .or_else(|| recursive_stage(tool, argv, c, out))
                 .or_else(|| native_read::run(tool, argv, out))
                 .or_else(|| match *tool {
                     "git" | "rg" => stages::run(stage, out),
@@ -1200,21 +1220,92 @@ fn recursive_prefix_skips_midline_hits_without_losing_line_numbers() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn recursive_contention_delegates_without_waiting() {
+fn recursive_contention_leaves_one_reader_without_waiting() {
     let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
+    for i in 0..200 {
+        std::fs::write(dir.path().join(i.to_string()), "hit\n").unwrap();
+    }
     let args = ["-rnF", "hit", dir.path().to_str().unwrap()];
+    let search = || {
+        let mut out = Vec::new();
+        let code = grep_or_native(&args, true, false, &mut out)
+            .unwrap()
+            .unwrap();
+        (code, out)
+    };
     let lock = std::fs::File::open(env::current_exe().unwrap()).unwrap();
-    lock.try_lock().unwrap();
-    assert!(grep_or_native(&args, true, false, &mut Vec::new()).is_err());
+    lock.lock().unwrap();
+    let busy = search();
     // Closing is not enough while another test forks with a copy of the descriptor.
     lock.unlock().unwrap();
-    assert_eq!(
-        grep_or_native(&args, true, false, &mut Vec::new())
-            .unwrap()
-            .unwrap(),
-        1
+    assert_eq!(busy.1.len(), search().1.len());
+    assert_eq!(busy, search());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for (name, data) in [
+        ("src/main.ts", "import \"./main.css\"\nfoo(1)\n\nend"),
+        ("src/a.test.ts", "Foo bar\nfoo_bar\n  foo\n"),
+        ("src/node_modules/x.ts", "foo(2)\nmain.css\n"),
+        ("lib/b.py", "def foo():\n\tx = 9$\nmainXcss\n"),
+        ("lib/image", "\0foo end\n"),
+        ("one.md", "foo\nbar|foo\n"),
+    ] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+    let root = root.to_str().unwrap();
+    let (src, lib, one) = (
+        format!("{root}/src"),
+        format!("{root}/lib"),
+        format!("{root}/one.md"),
     );
+    for line in [
+        "-rnE main\\.css|base\\.css SRC LIB",
+        "-rnE main.css --include=*.ts --include=*.py ROOT",
+        "-rnE foo\\( SRC --exclude-dir=node_modules",
+        "-rn foo\\|9\\$ ROOT",
+        "-rnE \\bfoo\\b ROOT",
+        "-rlE ^(import|def)[[:space:]] ROOT",
+        "-rhE end$|^$ ROOT",
+        "-rniF foo SRC LIB ONE",
+        "-rnx foo ROOT",
+        "-rInE foo ROOT",
+        "-n foo -r --exclude=*.test.ts SRC ONE",
+        "-rl foo --exclude=a.* --include=*.ts SRC",
+        "-rnF -e foo( -e bar| ROOT",
+        "-RnE zzz+ ROOT",
+        "-rnE foo ONE --include=*.md",
+    ] {
+        let words = line
+            .replace("SRC", &src)
+            .replace("LIB", &lib)
+            .replace("ONE", &one)
+            .replace("ROOT", root);
+        let args: Vec<_> = words.split(' ').collect();
+        let want = Command::new("/usr/bin/grep")
+            .args(&args)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let mut out = Vec::new();
+        let code = recursive::run(&args, &mut out, None, false)
+            .unwrap_or_else(|| panic!("{line} went to native grep"))
+            .unwrap();
+        assert_eq!(
+            (Some(i32::from(code)), String::from_utf8_lossy(&out)),
+            (want.status.code(), String::from_utf8_lossy(&want.stdout)),
+            "{line}"
+        );
+        assert!(want.stderr.is_empty(), "{line}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1352,7 +1443,9 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
             .args(args)
             .output()
             .unwrap();
-        let code = grep_or_native(&args, false, false, &mut out).unwrap().unwrap();
+        let code = grep_or_native(&args, false, false, &mut out)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (Some(i32::from(code)), &out),
             (want.status.code(), &want.stdout)
