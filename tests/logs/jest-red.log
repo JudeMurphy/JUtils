@@ -1,0 +1,30 @@
+  [2m[31mconsole.error[39m[22m
+[31m    Error: only noise[39m
+[2m[22m
+[2m    > 1 | test("adds",()=>{console.error("Error: only noise");expect(1+1).toBe(3)})[22m
+[2m        |                          ^[22m
+[2m      2 | test("fine",()=>{})[22m
+[2m      3 |[22m
+[2m[22m
+[2m      [2mat Object.<anonymous> ([22m[2m[0m[36mred.test.js[39m[0m[2m:1:26)[22m[2m[22m
+
+[0m[7m[1m[31m FAIL [39m[22m[27m[0m [2m./[22m[1mred.test.js[22m
+[1m[31m  [1m● [22m[1madds[39m[22m
+
+    [2mexpect([22m[31mreceived[39m[2m).[22mtoBe[2m([22m[32mexpected[39m[2m) // Object.is equality[22m
+
+    Expected: [32m3[39m
+    Received: [31m2[39m
+
+[2m    > 1 | test("adds",()=>{console.error("Error: only noise");expect(1+1).toBe(3)})[22m
+[2m        |                                                                 ^[22m
+[2m      2 | test("fine",()=>{})[22m
+[2m      3 |[22m
+
+[2m      [2mat Object.<anonymous> ([22m[2m[0m[36mred.test.js[39m[0m[2m:1:65)[22m[2m[22m
+
+[1mTest Suites: [22m[1m[31m1 failed[39m[22m, 1 total
+[1mTests:       [22m[1m[31m1 failed[39m[22m, [1m[32m1 passed[39m[22m, 2 total
+[1mSnapshots:   [22m0 total
+[1mTime:[22m        0.101 s
+[2mRan all test suites[22m[2m matching [22mred[2m.[22m

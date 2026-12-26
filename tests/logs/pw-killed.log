@@ -1,0 +1,14 @@
+
+Running 2 tests using 1 worker
+
+  ✘  1 killed.pw.js:1:49 › dies (0ms)
+  ✓  2 killed.pw.js:1:104 › fine (0ms)
+
+
+  1) killed.pw.js:1:49 › dies ──────────────────────────────────────────────────────────────────────
+
+    Error: worker process exited unexpectedly (code=null, signal=SIGKILL)
+
+  1 failed
+    killed.pw.js:1:49 › dies ───────────────────────────────────────────────────────────────────────
+  1 passed (643ms)

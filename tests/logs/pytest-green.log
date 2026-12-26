@@ -1,0 +1,9 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.13.18, pytest-9.2.0, pluggy-1.7.0
+rootdir: /work/y
+configfile: pytest.ini
+collected 1 item
+
+test_green.py .                                                          [100%]
+
+============================== 1 passed in 0.02s ===============================
