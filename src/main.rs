@@ -1038,7 +1038,8 @@ fn recursive_contention_delegates_without_waiting() {
     let lock = std::fs::File::open(env::current_exe().unwrap()).unwrap();
     lock.try_lock().unwrap();
     assert!(grep_or_native(&args, true, &mut Vec::new()).is_err());
-    drop(lock);
+    // Closing is not enough while another test forks with a copy of the descriptor.
+    lock.unlock().unwrap();
     assert_eq!(
         grep_or_native(&args, true, &mut Vec::new())
             .unwrap()
