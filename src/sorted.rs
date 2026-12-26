@@ -73,7 +73,6 @@ pub(crate) fn sort(
     // BSD sort can treat an unterminated final block differently at a 4 KiB boundary.
     if !crate::diff::unchanged(file, meta)
         || (data.len().is_multiple_of(4096) && !data.ends_with(b"\n"))
-        || collator.is_some_and(|collator| !collator.certain(&data))
     {
         return None;
     }
@@ -85,15 +84,35 @@ pub(crate) fn sort(
         parts.push(&rest[..end]);
         rest = &rest[end..];
     }
-    // strcoll needs a NUL after every line.
-    let terminated: Vec<u8> = match collator {
-        Some(_) => data
-            .iter()
-            .map(|&b| if b == b'\n' { 0 } else { b })
-            .chain([0])
-            .collect(),
-        None => Vec::new(),
-    };
+    // strcoll needs a NUL after every line. Repeated lines need one key.
+    let mut keys = Vec::new();
+    if let Some(collator) = collator {
+        let checked: Option<Vec<_>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = parts
+                .iter()
+                .map(|part| {
+                    scope.spawn(|| {
+                        let mut keys = Vec::new();
+                        for (row, _) in records::runs(part) {
+                            keys.extend_from_slice(records::body(row));
+                            keys.push(b'\n');
+                        }
+                        let classes = collator.classes(&keys)?;
+                        keys.iter_mut()
+                            .filter(|b| **b == b'\n')
+                            .for_each(|b| *b = 0);
+                        Some((classes, keys))
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let checked = checked?;
+        if (0..2).all(|i| checked.iter().any(|(classes, _)| classes[i])) {
+            return None;
+        }
+        keys.extend(checked.into_iter().map(|(_, keys)| keys));
+    }
     let order = |a: &Row, b: &Row| match collator {
         Some(collator) => collator.compare(a.key, b.key),
         None => a.prefix.cmp(&b.prefix).then_with(|| a.key.cmp(b.key)),
@@ -101,15 +120,19 @@ pub(crate) fn sort(
     let sorted: Option<Vec<Vec<Row>>> = std::thread::scope(|scope| {
         let threads: Vec<_> = parts
             .iter()
-            .map(|part| {
-                scope.spawn(|| {
+            .enumerate()
+            .map(|(i, part)| {
+                let mut keys = keys.get(i).map_or(&[][..], Vec::as_slice);
+                scope.spawn(move || {
                     let mut rows: Vec<_> = records::runs(part)
                         .map(|(row, copies)| {
                             let text = records::body(row);
-                            let at = text.as_ptr() as usize - data.as_ptr() as usize;
-                            let key = match collator {
-                                Some(_) => &terminated[at..=at + text.len()],
-                                None => text,
+                            let key = if collator.is_some() {
+                                let key;
+                                (key, keys) = keys.split_at(text.len() + 1);
+                                key
+                            } else {
+                                text
                             };
                             Row {
                                 prefix: prefix(key),
@@ -156,6 +179,14 @@ pub(crate) fn sort(
         }
         // The parts are sorted already, which this sort recognizes and merges.
         rows.sort_by(|a, b| order(a, b));
+        // Different lines that compare as equal have no agreed order.
+        if collator.is_some()
+            && rows
+                .windows(2)
+                .any(|pair| pair[0].text != pair[1].text && order(pair[0], pair[1]).is_eq())
+        {
+            return None;
+        }
         if unique {
             rows.dedup_by(|a, b| a.key == b.key);
         }
@@ -195,6 +226,25 @@ pub(crate) fn sort(
             .flat_map(|(bytes, n)| std::iter::repeat_n(bytes, *n))
             .try_for_each(|bytes| out.write_all(bytes))
     };
+    if collator.is_some() {
+        let mut staged = Vec::new();
+        regions::ordered(
+            ranges,
+            || (),
+            make,
+            |blocks| {
+                staged.push(blocks);
+                Ok(true)
+            },
+        )?
+        .ok()?;
+        return Some(
+            staged
+                .iter()
+                .try_for_each(|blocks| write(out, blocks))
+                .map(|()| 0),
+        );
+    }
     let done = regions::ordered(
         ranges,
         || (),

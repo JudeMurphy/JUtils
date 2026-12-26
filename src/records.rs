@@ -386,7 +386,7 @@ pub(crate) fn ordered(
             *texts.entry(body(row)).or_default() += n;
         }
         let texts: Vec<_> = texts.into_iter().collect();
-        let mut order = collator.sorted(&texts.iter().map(|(row, _)| *row).collect::<Vec<_>>());
+        let mut order = collator.sorted(&texts.iter().map(|(row, _)| *row).collect::<Vec<_>>())?;
         if reverse {
             order.reverse();
         }

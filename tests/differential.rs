@@ -953,11 +953,31 @@ fn utf8_locales_order_and_split_text_like_native() {
     let odd: Vec<_> = (0..300).map(|i| word(i % 6, &bits)).collect();
     let mut large: Vec<_> = (0..90_000).map(|_| word(9, weighted)).collect();
     large.extend(vec!["Same é".to_string(); 200_000]);
+    // Symbols alone have one order. With tabs, or as ties of each other, they do not.
+    let symbols: Vec<_> = large.iter().map(|row| row.replace('\t', "π")).collect();
+    // macOS sorts each of these before the next one and the last before the first.
+    let circle = ["A ππ", "a \tπ", "aπ "].map(String::from);
+    let circles = [
+        [0, 1, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+        [1, 0, 2],
+        [0, 2, 1],
+    ]
+    .map(|order| order.map(|i| circle[i].clone()));
+    let mut mixed = symbols.clone();
+    mixed.extend(circle.clone());
+    let mut tied = symbols.clone();
+    tied.extend(["1🙂".to_string(), "1π".to_string()]);
     // Different texts with one collation, and a space only wc knows.
     let ties = ["e\u{301}", "é", "e\u{301}", "a\u{a0}b"].map(String::from);
     for locale in ["en_US.UTF-8", "C.UTF-8", "C"] {
         c.locale = locale;
-        for rows in [&small[..], &odd, &large, &ties] {
+        for rows in [&small[..], &odd, &large, &symbols, &mixed, &tied, &ties]
+            .into_iter()
+            .chain(circles.iter().map(|rows| &rows[..]))
+        {
             c.put(rows.join("\n") + "\n");
             for args in [
                 &["sort"][..],

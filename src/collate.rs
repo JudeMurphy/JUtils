@@ -48,22 +48,46 @@ impl Collator {
         })
     }
 
-    /// Whether these lines have one certain order. macOS has no weight for most
-    /// symbols and scripts. Its comparisons then contradict each other, and the
-    /// result depends on the steps of the native sort.
+    /// Whether macOS orders these lines without contradictions. It has no weight
+    /// for most symbols and scripts. Next to tabs their comparisons contradict
+    /// each other, and the result depends on the steps of the native sort.
+    /// Different lines can still compare as equal.
     pub(crate) fn certain(&self, text: &[u8]) -> bool {
+        self.classes(text)
+            .is_some_and(|[wide, space]| !(wide && space))
+    }
+
+    /// Whether the text has characters without a weight, and tabs. Parts of one
+    /// input can be read on their own. None means that the order is not certain.
+    pub(crate) fn classes(&self, text: &[u8]) -> Option<[bool; 2]> {
+        std::str::from_utf8(text).ok()?;
+        let (mut wide, mut space, mut last) = (false, false, 0);
         if self.locale.is_none() {
-            return std::str::from_utf8(text).is_ok();
+            return Some([wide, space]);
         }
-        let mut letter = false;
-        text.iter().all(|&b| {
-            if std::mem::take(&mut letter) {
-                // U+00C0 to U+00FF without the two signs among the letters.
-                return matches!(b, 0x80..=0xbf) && b != 0x97 && b != 0xb7;
+        for part in text.chunks(64) {
+            // Most text is printable ASCII, which needs no closer look.
+            if part.iter().fold(true, |plain, &b| {
+                plain & (b.wrapping_sub(b' ') < 95 || b == b'\n')
+            }) {
+                continue;
             }
-            letter = b == 0xc3;
-            letter || matches!(b, b'\t'..=b'\r' | b' '..=b'~')
-        }) && !letter
+            for &b in part {
+                match b {
+                    b'\n' | b'\r' | b' '..=b'~' => {}
+                    b'\t' | 0xb | 0xc => space = true,
+                    0..=0x7f => return None,
+                    // The control characters from U+0080 to U+009F.
+                    0x80..=0x9f if last == 0xc2 => return None,
+                    // U+00C0 to U+00FF without the two signs among the letters.
+                    0xc3 => {}
+                    0x80..=0xbf if last == 0xc3 && b != 0x97 && b != 0xb7 => {}
+                    _ => wide = true,
+                }
+                last = b;
+            }
+        }
+        Some([wide, space])
     }
 
     /// Compare two texts that each end with their only NUL.
@@ -90,7 +114,8 @@ impl Collator {
     }
 
     /// Sort distinct texts whose order is certain and return their positions.
-    pub(crate) fn sorted(&self, texts: &[&[u8]]) -> Vec<usize> {
+    /// None means that two of them compare as equal.
+    pub(crate) fn sorted(&self, texts: &[&[u8]]) -> Option<Vec<usize>> {
         let texts: Vec<_> = texts
             .iter()
             .map(|text| [text, &b"\0"[..]].concat())
@@ -98,6 +123,9 @@ impl Collator {
         let mut order: Vec<_> = (0..texts.len()).collect();
         order.sort_by(|&a, &b| self.compare(&texts[a], &texts[b]));
         order
+            .windows(2)
+            .all(|pair| self.compare(&texts[pair[0]], &texts[pair[1]]).is_ne())
+            .then_some(order)
     }
 }
 
@@ -117,17 +145,36 @@ fn only_text_with_macos_weights_has_a_certain_order() {
     let collator = Collator {
         locale: Some(Locale(locale)),
     };
-    for text in ["", "a B\tc\r\n", "~ \u{b}\u{c}", "Ünï çé ÿ À"] {
+    for text in [
+        "",
+        "a B\tc\r\n",
+        "~ \u{b}\u{c}",
+        "Ünï\tçé ÿ À",
+        "a—b × π🙂 e\u{301}\r\n",
+    ] {
         assert!(collator.certain(text.as_bytes()), "{text:?}");
     }
     for text in [
-        "π", "🙂", "a—b", "×", "÷", "\u{a0}", "e\u{301}", "\u{1a}", "\u{7f}", "ı",
+        "π\t",
+        "\t🙂",
+        "a\u{b}—b",
+        "\t×",
+        "÷\t",
+        "\u{a0}\t",
+        "\u{1a}",
+        "\u{7f}",
+        "\u{85}",
     ] {
         assert!(!collator.certain(text.as_bytes()), "{text:?}");
     }
-    assert!(
-        !collator.certain(b"\xc3") && !collator.certain(b"\xc3a") && !collator.certain(b"\xe9")
-    );
+    for bytes in [&b"\xc3"[..], b"\xc3a", b"\xe9", b"a\0"] {
+        assert!(!collator.certain(bytes), "{bytes:?}");
+    }
+    let sorted = |texts: &[&str]| {
+        collator.sorted(&texts.iter().map(|text| text.as_bytes()).collect::<Vec<_>>())
+    };
+    assert_eq!(sorted(&["B", "a", "π", "A"]), Some(vec![2, 1, 3, 0]));
+    assert_eq!(sorted(&["π", "a", "🙂"]), None);
     // The reason for the rule: macOS calls the first two texts equal to the third.
     let order = |a: &str, b: &str| collator.compare(a.as_bytes(), b.as_bytes());
     assert_eq!(order("\t\0", "\t\t\0"), Ordering::Less);

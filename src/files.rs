@@ -1050,10 +1050,11 @@ fn directory(
     }
     if let Some(collator) = collator {
         let texts: Vec<_> = names.iter().map(|name| &bytes[name.clone()]).collect();
-        if !texts.iter().all(|name| collator.certain(name)) {
+        // Two names can contradict each other, so judge all of them together.
+        if texts.iter().any(|name| name.contains(&b'\n')) || !collator.certain(&texts.concat()) {
             return None;
         }
-        let mut order = collator.sorted(&texts);
+        let mut order = collator.sorted(&texts)?;
         if timed {
             // A stable sort keeps the collation order of equal times.
             order.sort_by_key(|&i| std::cmp::Reverse(times[i]));
