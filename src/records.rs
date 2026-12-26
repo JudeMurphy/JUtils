@@ -100,6 +100,9 @@ pub(crate) fn run_retaining_grep(
                     | "-i" | "-in" | "-ni" | "-ic" | "-ci" | "-x" | "-nx" | "-xn" | "-xc"
                     | "-cx" | "-Fx" | "-xF" | "-Fxn" | "-Fnx" | "-Fxc" | "-Fcx"),
                 ] => *flag,
+                _ if snapshot.is_none() && (c || crate::EMBEDDED || utf8_locale()) => {
+                    return crate::alternatives::run(args, out, c, original);
+                }
                 _ => return None,
             };
             let ignore_case = flag.contains('i');
@@ -480,7 +483,7 @@ fn text(mut f: File) -> Option<Vec<u8>> {
     read_text(&mut f)
 }
 
-fn read_text(f: &mut File) -> Option<Vec<u8>> {
+pub(crate) fn read_text(f: &mut File) -> Option<Vec<u8>> {
     let size = f.metadata().ok()?.len();
     if size > MAX_TEXT {
         return None;

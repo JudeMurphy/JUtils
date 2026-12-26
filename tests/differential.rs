@@ -1628,3 +1628,30 @@ fn git() {
         }
     }
 }
+
+#[test]
+fn grep_alternatives_in_batch() {
+    let mut c = Case::new();
+    c.put("Error first\r\nabc\nok\nabcde\né😀\nthird");
+    for flags in [
+        &["-nE", "^Error|abc$|third$"][..],
+        &["-hviE", "error|third"],
+        &["-cE", "^abc$|ab|abc"],
+        &["-F", "-e", "abc", "-e", "Error"],
+        &["-nF", "-e", "a.b", "-e", "third"],
+    ] {
+        c.fast_on_file(&[&["grep"][..], flags].concat());
+    }
+    for locale in ["C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        c.fast_on_file(&["grep", "-nE", "^é|😀$"]);
+        c.on_file(&["grep", "-viE", "error|third"]);
+    }
+    for pattern in ["a.*b|c", "a||b", "[a-z]", "(a|b)", "a{1,2}"] {
+        c.on_file(&["grep", "-E", pattern]);
+    }
+    for data in [b"abc\0".as_slice(), b"abc\n\xff", b""] {
+        c.put(data);
+        c.on_file(&["grep", "-nE", "^abc|third"]);
+    }
+}

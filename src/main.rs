@@ -7,6 +7,7 @@ const EMBEDDED: bool = false;
 #[used]
 #[unsafe(link_section = "__TEXT,__jutils_read1")]
 static READ_ABI: u8 = 1;
+mod alternatives;
 mod diff;
 mod files;
 mod mutations;

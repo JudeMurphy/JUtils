@@ -10,3 +10,4 @@ path = "../src/reads.rs"
 [dependencies]
 libc = "0.2.192"
 memchr = "2.8.4"
+aho-corasick = "1.1"

@@ -1,6 +1,7 @@
 //! Bounded reads for a host shell. No parser, worker, mutation or program launch.
 const SESSION: bool = false;
 const EMBEDDED: bool = true;
+mod alternatives;
 mod diff;
 mod files;
 mod paths;
