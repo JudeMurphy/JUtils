@@ -1,0 +1,734 @@
+//! Does a line match a grep pattern? Only yes or no, so one table answers exactly.
+//! Every form this parser does not know, errors included, belongs to macOS grep.
+
+use aho_corasick::AhoCorasick;
+use memchr::{memchr, memrchr};
+
+/// Bytes of a class.
+type Set = [u64; 4];
+const HIT: u16 = 0;
+const START: u16 = 1;
+/// Larger patterns cost more to prepare than they save.
+const NODES: usize = 4000;
+const STATES: usize = 1000;
+
+#[derive(Clone)]
+enum Ast {
+    Set(Set),
+    Assert(Assert),
+    Cat(Vec<Ast>),
+    Any(Vec<Ast>),
+    Repeat(Box<Ast>, usize, Option<usize>),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Assert {
+    Begin,
+    End,
+    /// The real end, where `-x` wants the match to stop.
+    Last,
+    Edge,
+    Inside,
+    WordStart,
+    WordEnd,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Syntax {
+    Fixed,
+    Basic,
+    Extended,
+}
+enum Node {
+    Set(Set, usize),
+    Assert(Assert, usize),
+    Split(usize, usize),
+    Match,
+}
+
+/// A table with one row per state and 256 columns.
+pub(crate) struct Lines {
+    next: Vec<u16>,
+    /// The line matches when it ends in this state.
+    end: Vec<bool>,
+    /// Finds texts of which every matching line has at least one.
+    texts: Option<AhoCorasick>,
+}
+
+fn has(set: &Set, b: u8) -> bool {
+    set[usize::from(b >> 6)] >> (b & 63) & 1 != 0
+}
+fn put(set: &mut Set, b: u8) {
+    set[usize::from(b >> 6)] |= 1 << (b & 63);
+}
+fn matching(test: impl Fn(u8) -> bool) -> Set {
+    let mut set = Set::default();
+    (0..=255)
+        .filter(|&b| test(b))
+        .for_each(|b| put(&mut set, b));
+    set
+}
+fn word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+fn space(b: u8) -> bool {
+    matches!(b, 9..=13 | b' ')
+}
+
+struct Parser<'a> {
+    text: &'a [u8],
+    at: usize,
+    extended: bool,
+    fold: bool,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+    fn eat(&mut self, word: &[u8]) -> bool {
+        let found = self.text[self.at..].starts_with(word);
+        self.at += if found { word.len() } else { 0 };
+        found
+    }
+    /// An operator is bare in the extended syntax and has a backslash in the basic one.
+    fn operator(&mut self, b: u8) -> bool {
+        if self.extended {
+            self.eat(&[b])
+        } else {
+            self.eat(&[b'\\', b])
+        }
+    }
+    fn set(&self, test: impl Fn(u8) -> bool) -> Set {
+        matching(|b| {
+            test(b) || self.fold && (test(b.to_ascii_lowercase()) || test(b.to_ascii_uppercase()))
+        })
+    }
+
+    fn alternatives(&mut self) -> Option<Ast> {
+        let mut parts = vec![self.sequence()?];
+        while self.operator(b'|') {
+            parts.push(self.sequence()?);
+        }
+        Some(Ast::Any(parts))
+    }
+
+    /// Never empty: macOS grep reports an empty alternative as an error.
+    fn sequence(&mut self) -> Option<Ast> {
+        let mut parts = Vec::new();
+        while let Some(b) = self.peek() {
+            let rest = &self.text[self.at..];
+            let closes = if self.extended {
+                matches!(b, b'|' | b')')
+            } else {
+                rest.starts_with(b"\\|") || rest.starts_with(b"\\)")
+            };
+            if closes {
+                break;
+            }
+            let atom = self.atom(parts.is_empty())?;
+            let atom = if let Ast::Assert(_) = atom {
+                atom
+            } else {
+                self.repeated(atom)?
+            };
+            parts.push(atom);
+        }
+        (!parts.is_empty()).then_some(Ast::Cat(parts))
+    }
+
+    fn repeated(&mut self, atom: Ast) -> Option<Ast> {
+        let (min, max) = if self.eat(b"*") {
+            (0, None)
+        } else if self.operator(b'+') {
+            (1, None)
+        } else if self.operator(b'?') {
+            (0, Some(1))
+        } else if self.operator(b'{') {
+            let min = self.number()?;
+            let max = if self.eat(b",") {
+                self.number()
+            } else {
+                Some(min)
+            };
+            if !self.operator(b'}') || max.is_some_and(|max| max < min) {
+                return None;
+            }
+            (min, max)
+        } else {
+            return Some(atom);
+        };
+        // A second operator is an error, or `+?`, which only changes the length of a match.
+        let again = match self.peek() {
+            Some(b'*') => true,
+            Some(b'+' | b'?' | b'{') => self.extended,
+            Some(b'\\') => {
+                !self.extended && matches!(self.text.get(self.at + 1), Some(b'+' | b'?' | b'{'))
+            }
+            _ => false,
+        };
+        (!again).then(|| Ast::Repeat(Box::new(atom), min, max))
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let digits = self.text[self.at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let word = std::str::from_utf8(&self.text[self.at..self.at + digits]).ok()?;
+        self.at += digits;
+        word.parse().ok().filter(|&n| n <= 255)
+    }
+
+    fn atom(&mut self, first: bool) -> Option<Ast> {
+        let b = self.peek()?;
+        self.at += 1;
+        let rest = &self.text[self.at..];
+        Some(match b {
+            b'\\' => return self.escape(),
+            b'.' => Ast::Set(self.set(|_| true)),
+            b'[' => Ast::Set(self.class()?),
+            b'(' if self.extended => return self.group(),
+            b'^' if self.extended || first => {
+                // `^*` is an error in one syntax and a plain star in the other.
+                if matches!(rest.first(), Some(b'*')) {
+                    return None;
+                }
+                Ast::Assert(Assert::Begin)
+            }
+            b'$' if self.extended
+                || rest.is_empty()
+                // Before a basic `\|` it is an ordinary character.
+                || rest.starts_with(b"\\)") =>
+            {
+                Ast::Assert(Assert::End)
+            }
+            b'*' | b'+' | b'?' | b'{' if self.extended || b == b'*' && first => return None,
+            _ => Ast::Set(self.set(|c| c == b)),
+        })
+    }
+
+    fn group(&mut self) -> Option<Ast> {
+        self.depth += 1;
+        if self.depth > 50 || self.extended && self.peek() == Some(b'?') {
+            return None;
+        }
+        let inner = self.alternatives()?;
+        self.depth -= 1;
+        self.operator(b')').then_some(inner)
+    }
+
+    fn escape(&mut self) -> Option<Ast> {
+        let b = self.peek()?;
+        self.at += 1;
+        Some(match b {
+            b'(' if !self.extended => return self.group(),
+            b'<' => Ast::Assert(Assert::WordStart),
+            b'>' => Ast::Assert(Assert::WordEnd),
+            b'b' => Ast::Assert(Assert::Edge),
+            b'B' => Ast::Assert(Assert::Inside),
+            b'w' => Ast::Set(matching(word)),
+            b'W' => Ast::Set(matching(|b| !word(b))),
+            b's' => Ast::Set(matching(space)),
+            b'S' => Ast::Set(matching(|b| !space(b))),
+            b'd' => Ast::Set(matching(|b| b.is_ascii_digit())),
+            b'D' => Ast::Set(matching(|b| !b.is_ascii_digit())),
+            b')' | b'{' | b'}' | b'|' | b'+' | b'?' if !self.extended => return None,
+            b if b.is_ascii_punctuation() => Ast::Set(self.set(|c| c == b)),
+            _ => return None,
+        })
+    }
+
+    /// The part after `[`. A backslash is an ordinary member.
+    fn class(&mut self) -> Option<Set> {
+        let negated = self.eat(b"^");
+        let mut set = Set::default();
+        let mut first = true;
+        loop {
+            let b = self.peek()?;
+            self.at += 1;
+            if b == b']' && !first {
+                break;
+            }
+            first = false;
+            if b == b'[' && matches!(self.peek(), Some(b'.' | b'=')) || !b.is_ascii() {
+                return None;
+            }
+            if b == b'[' && self.eat(b":") {
+                let test: fn(&u8) -> bool = if self.eat(b"space:]") {
+                    |&b| space(b)
+                } else if self.eat(b"alpha:]") {
+                    u8::is_ascii_alphabetic
+                } else if self.eat(b"digit:]") {
+                    u8::is_ascii_digit
+                } else if self.eat(b"alnum:]") {
+                    u8::is_ascii_alphanumeric
+                } else if self.eat(b"upper:]") {
+                    u8::is_ascii_uppercase
+                } else if self.eat(b"lower:]") {
+                    u8::is_ascii_lowercase
+                } else if self.eat(b"punct:]") {
+                    u8::is_ascii_punctuation
+                } else if self.eat(b"xdigit:]") {
+                    u8::is_ascii_hexdigit
+                } else if self.eat(b"blank:]") {
+                    |b| matches!(b, b' ' | b'\t')
+                } else {
+                    return None;
+                };
+                (0..=255).filter(test).for_each(|b| put(&mut set, b));
+                continue;
+            }
+            let mut last = b;
+            if self.peek() == Some(b'-') && self.text.get(self.at + 1) != Some(&b']') {
+                last = *self.text.get(self.at + 1)?;
+                self.at += 2;
+                if last < b || last == b'[' || !last.is_ascii() {
+                    return None;
+                }
+                // `a-b-c` is an error.
+                if self.peek() == Some(b'-') && self.text.get(self.at + 1) != Some(&b']') {
+                    return None;
+                }
+            }
+            (b..=last).for_each(|b| put(&mut set, b));
+        }
+        let set = self.set(|b| has(&set, b));
+        Some(if negated { set.map(|bits| !bits) } else { set })
+    }
+}
+
+/// Texts of which every match contains at least one, the longest there are.
+fn texts(ast: &Ast, fold: bool) -> Option<Vec<Vec<u8>>> {
+    match ast {
+        Ast::Set(_) | Ast::Assert(_) => None,
+        Ast::Any(parts) => {
+            parts
+                .iter()
+                .map(|part| texts(part, fold))
+                .try_fold(Vec::new(), |mut all, part| {
+                    all.extend(part?);
+                    Some(all)
+                })
+        }
+        Ast::Repeat(part, min, _) => texts(part, fold).filter(|_| *min > 0),
+        Ast::Cat(parts) => {
+            let mut found = vec![vec![Vec::new()]];
+            for part in parts {
+                let byte = match part {
+                    // One byte, or one letter in both cases.
+                    Ast::Set(set) => (0..=255u8).find(|&b| has(set, b)).filter(|&b| {
+                        let (low, count) = (
+                            b.to_ascii_lowercase(),
+                            set.iter().map(|bits| bits.count_ones()).sum::<u32>(),
+                        );
+                        count == 1 || fold && count == 2 && low != b && has(set, low)
+                    }),
+                    _ => None,
+                };
+                if let (Some(b), Some(run)) = (byte, found.last_mut()) {
+                    run[0].push(b);
+                } else {
+                    let run = found.pop()?;
+                    found.extend(texts(part, fold));
+                    found.extend([run, vec![Vec::new()]]);
+                }
+            }
+            let short = |all: &Vec<Vec<u8>>| all.iter().map(Vec::len).min();
+            found.into_iter().max_by_key(short)
+        }
+    }
+}
+
+/// Add `ast` in front of the node `next` and return its first node.
+fn compile(ast: &Ast, next: usize, nodes: &mut Vec<Node>) -> Option<usize> {
+    if nodes.len() > NODES {
+        return None;
+    }
+    Some(match ast {
+        Ast::Set(set) => {
+            nodes.push(Node::Set(*set, next));
+            nodes.len() - 1
+        }
+        Ast::Assert(kind) => {
+            nodes.push(Node::Assert(*kind, next));
+            nodes.len() - 1
+        }
+        Ast::Cat(parts) => parts
+            .iter()
+            .rev()
+            .try_fold(next, |next, part| compile(part, next, nodes))?,
+        Ast::Any(parts) => {
+            let mut first = compile(parts.last()?, next, nodes)?;
+            for part in parts.iter().rev().skip(1) {
+                let other = compile(part, next, nodes)?;
+                nodes.push(Node::Split(other, first));
+                first = nodes.len() - 1;
+            }
+            first
+        }
+        Ast::Repeat(part, min, max) => {
+            let mut first = next;
+            if let Some(max) = max {
+                for _ in *min..*max {
+                    let once = compile(part, first, nodes)?;
+                    nodes.push(Node::Split(once, next));
+                    first = nodes.len() - 1;
+                }
+            } else {
+                first = nodes.len();
+                nodes.push(Node::Split(next, next));
+                let again = compile(part, first, nodes)?;
+                nodes[first] = Node::Split(again, next);
+            }
+            for _ in 0..*min {
+                first = compile(part, first, nodes)?;
+            }
+            first
+        }
+    })
+}
+
+/// What stands before the next byte.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Before {
+    Line,
+    Word,
+    Other,
+}
+
+impl Lines {
+    /// A line matches when one of the patterns does.
+    pub(crate) fn new(patterns: &[&str], syntax: Syntax, fold: bool, whole: bool) -> Option<Self> {
+        let mut parts = Vec::new();
+        for text in patterns {
+            if text.is_empty() || text.contains(['\n', '\0']) {
+                return None;
+            }
+            let mut p = Parser {
+                text: text.as_bytes(),
+                at: 0,
+                extended: syntax == Syntax::Extended,
+                fold,
+                depth: 0,
+            };
+            let ast = if syntax == Syntax::Fixed {
+                p.at = text.len();
+                Ast::Cat(text.bytes().map(|b| Ast::Set(p.set(|c| c == b))).collect())
+            } else {
+                p.alternatives()?
+            };
+            if p.at != text.len() {
+                return None;
+            }
+            parts.push(ast);
+        }
+        let mut ast = Ast::Any(parts);
+        if whole {
+            let (begin, end) = (Ast::Assert(Assert::Begin), Ast::Assert(Assert::Last));
+            ast = Ast::Cat(vec![begin, ast, end]);
+        }
+        let mut nodes = vec![Node::Match];
+        let first = compile(&ast, 0, &mut nodes)?;
+        let texts = texts(&ast, fold)
+            .filter(|all| all.len() <= 64 && all.iter().all(|text| text.len() > 2))
+            .and_then(|all| {
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(fold)
+                    .build(all)
+                    .ok()
+            });
+        Some(Self {
+            texts,
+            ..Self::table(&nodes, first)?
+        })
+    }
+
+    fn table(nodes: &[Node], first: usize) -> Option<Self> {
+        let edges = nodes
+            .iter()
+            .any(|n| matches!(n, Node::Assert(kind, _) if !matches!(kind, Assert::Begin | Assert::End | Assert::Last)));
+        let asserts = nodes.iter().any(|n| matches!(n, Node::Assert(..)));
+        // Follow all steps that read no byte. Returns true for a match.
+        let mut mark = vec![0u32; nodes.len()];
+        let mut round = 0;
+        let mut close =
+            |from: &[usize], before: Before, after: Option<u8>, sets: &mut Vec<usize>| {
+                round += 1;
+                sets.clear();
+                let mut stack = vec![first];
+                stack.extend(from);
+                let (left, right) = (before == Before::Word, after.is_some_and(word));
+                // macOS takes a NUL for the end, and both ends of a line for a word edge.
+                let last = after.is_none_or(|b| b == 0);
+                let edge = before == Before::Line || last || left != right;
+                let mut hit = false;
+                while let Some(n) = stack.pop() {
+                    if std::mem::replace(&mut mark[n], round) == round {
+                        continue;
+                    }
+                    match nodes[n] {
+                        Node::Match => hit = true,
+                        Node::Set(..) => sets.push(n),
+                        Node::Split(a, b) => stack.extend([a, b]),
+                        Node::Assert(kind, next) => {
+                            if match kind {
+                                Assert::Begin => before == Before::Line,
+                                Assert::End => last,
+                                Assert::Last => after.is_none(),
+                                Assert::Edge => edge,
+                                Assert::Inside => !edge,
+                                Assert::WordStart => !left && right,
+                                Assert::WordEnd => left && !right,
+                            } {
+                                stack.push(next);
+                            }
+                        }
+                    }
+                }
+                hit
+            };
+        // Bytes that no class tells apart share a column.
+        let mut column = [0usize; 256];
+        let mut samples: Vec<u8> = Vec::new();
+        let mut keys = std::collections::HashMap::new();
+        for b in 0..=255u8 {
+            let key: Vec<bool> = nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Set(set, _) => Some(has(set, b)),
+                    _ => None,
+                })
+                .chain([edges && word(b), asserts && b == 0])
+                .collect();
+            column[usize::from(b)] = *keys.entry(key).or_insert_with(|| {
+                samples.push(b);
+                samples.len() - 1
+            });
+        }
+        let mut states = vec![(Vec::new(), Before::Other), (Vec::new(), Before::Line)];
+        let mut ids = std::collections::HashMap::from([(states[1].clone(), START)]);
+        let mut next = vec![HIT; 256];
+        let mut end = vec![true];
+        let mut at = 1;
+        let mut sets = Vec::new();
+        while at < states.len() {
+            let (from, before) = states[at].clone();
+            let at_end = close(&from, before, None, &mut sets);
+            end.push(at_end);
+            let mut row = Vec::with_capacity(samples.len());
+            let mut kind = None;
+            let mut hit = false;
+            for &b in &samples {
+                // Only an assertion looks ahead, and only at these two properties.
+                let ahead = Some((edges && word(b), asserts && b == 0));
+                if kind != ahead {
+                    kind = ahead;
+                    hit = close(&from, before, Some(b), &mut sets);
+                }
+                if hit {
+                    row.push(HIT);
+                    continue;
+                }
+                let mut to: Vec<usize> = sets
+                    .iter()
+                    .filter_map(|&n| match &nodes[n] {
+                        Node::Set(set, next) if has(set, b) => Some(*next),
+                        _ => None,
+                    })
+                    .collect();
+                to.sort_unstable();
+                to.dedup();
+                // This is known before the next byte unless an assertion looks at it.
+                if to.contains(&0) {
+                    row.push(HIT);
+                    continue;
+                }
+                let before = if edges && word(b) {
+                    Before::Word
+                } else {
+                    Before::Other
+                };
+                let key = (to, before);
+                let id = *ids.entry(key.clone()).or_insert_with(|| {
+                    states.push(key);
+                    (states.len() - 1) as u16
+                });
+                row.push(id);
+            }
+            if states.len() > STATES {
+                return None;
+            }
+            next.extend(column.iter().map(|&c| row[c]));
+            next[at * 256 + usize::from(b'\n')] = if at_end { HIT } else { START };
+            at += 1;
+        }
+        Some(Self {
+            next,
+            end,
+            texts: None,
+        })
+    }
+
+    /// A place inside or at the end of the first matching line. `data` starts with a line.
+    pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
+        let Some(texts) = &self.texts else {
+            return self.scan(data);
+        };
+        let mut at = 0;
+        loop {
+            let hit = at + texts.find(&data[at..])?.start();
+            let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
+            let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
+            if let Some(i) = self.scan(&data[start..end]) {
+                return Some(start + i);
+            }
+            at = end;
+        }
+    }
+
+    fn scan(&self, data: &[u8]) -> Option<usize> {
+        let mut state = START;
+        for (i, &b) in data.iter().enumerate() {
+            state = self.next[usize::from(state) * 256 + usize::from(b)];
+            if state == HIT {
+                return Some(i);
+            }
+        }
+        let open = data.last().is_some_and(|&b| b != b'\n');
+        (open && self.end[usize::from(state)]).then_some(data.len())
+    }
+}
+
+#[test]
+fn lines_match_like_macos_grep() {
+    use std::io::Write;
+    // The first letter of a class alone must not pick the lines to look at.
+    let lines = Lines::new(&["[Aa]foo"], Syntax::Extended, false, false).unwrap();
+    assert_eq!(lines.find(b"x\nafoo\n"), Some(5));
+    // JUTILS_CASES=20000 for the long comparison.
+    let cases: usize = std::env::var("JUTILS_CASES").map_or(150, |v| v.parse().unwrap());
+    let mut seed = std::env::var("JUTILS_SEED").map_or(7u64, |v| v.parse().unwrap());
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    const ATOMS: &[&str] = &[
+        "a",
+        "b",
+        "ab",
+        "foo",
+        "_",
+        "9",
+        " ",
+        ".",
+        "\\.",
+        "[ab]",
+        "[Aa]foo",
+        "[^a]",
+        "[a-c9]",
+        "[]b]",
+        "[[:space:]]",
+        "[^[:alnum:]_]",
+        "[\\w]",
+        "\\w",
+        "\\W",
+        "\\s",
+        "\\S",
+        "\\d",
+        "\\D",
+        "\\b",
+        "\\B",
+        "\\<",
+        "\\>",
+        "^",
+        "$",
+        "(",
+        ")",
+        "|",
+        "\\(",
+        "\\)",
+        "\\|",
+        "*",
+        "+",
+        "?",
+        "\\+",
+        "\\?",
+        "{2}",
+        "{1,}",
+        "{0,2}",
+        "\\{1,2\\}",
+        ".*",
+        "A",
+        "-",
+        "\"",
+        "/",
+        "\u{e9}",
+        "\\{",
+        "}",
+        "]",
+        "[a-]",
+        "[b-a]",
+        "\\/",
+        ",",
+    ];
+    const TEXT: &[&str] = &[
+        "a", "b", "ab", "foo", "_", "9", " ", ".", "\t", "A", "B", "-", "\"", "/", "\u{e9}", "{",
+        "}", "]", "(", ")", "|", "*", "+", "?", "\\", "^", "$", "\n", "\n", "\n", ",", "w", "\0",
+    ];
+    let mut known = 0;
+    for case in 0..cases {
+        let pattern: String = (0..1 + pick(6)).map(|_| ATOMS[pick(ATOMS.len())]).collect();
+        let text: String = (0..pick(60)).map(|_| TEXT[pick(TEXT.len())]).collect();
+        let (flag, syntax) = [
+            ("-E", Syntax::Extended),
+            ("-G", Syntax::Basic),
+            ("-F", Syntax::Fixed),
+        ][pick(8).min(4) % 3];
+        let (fold, whole) = (pick(4) == 0, pick(8) == 0);
+        let Some(lines) = Lines::new(&[&pattern], syntax, fold, whole) else {
+            continue;
+        };
+        known += 1;
+        let mut got = String::new();
+        let mut at = 0;
+        while let Some(hit) = lines.find(&text.as_bytes()[at..]) {
+            let hit = at + hit;
+            let start = text.as_bytes()[..hit]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            let end = text.as_bytes()[hit..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(text.len(), |i| hit + i);
+            let number = 1 + text.as_bytes()[..start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            got += &format!(
+                "{number}:{}\n",
+                String::from_utf8_lossy(&text.as_bytes()[start..end])
+            );
+            at = (end + 1).min(text.len());
+        }
+        let mut cmd = std::process::Command::new("/usr/bin/grep");
+        cmd.env("LC_ALL", "C").args([flag, "-an"]);
+        cmd.args(fold.then_some("-i")).args(whole.then_some("-x"));
+        let mut child = cmd
+            .args(["-e", &pattern])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
+        let want = child.wait_with_output().unwrap();
+        assert!(
+            want.stderr.is_empty() && got == String::from_utf8_lossy(&want.stdout),
+            "case {case} {flag} {pattern:?} fold {fold} whole {whole} text {text:?}\ngot {got:?}\nwant {want:?}"
+        );
+    }
+    assert!(known > cases / 5, "{known}");
+}

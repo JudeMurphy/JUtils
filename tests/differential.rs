@@ -549,9 +549,15 @@ fn traversal_paths() {
             c.invoke(&all, true, false),
         );
     }
+    // The tool itself names a missing file, and the other sizes stay.
+    let args = ["stat", "-f", "%z", "in", "missing"];
+    same(
+        &args,
+        c.j(&[&["batch"], &args[..]].concat()),
+        c.invoke(&args, true, false),
+    );
     for args in [
-        &["stat", "-f", "%z", "in", "missing"][..],
-        &["readlink", "in"],
+        &["readlink", "in"][..],
         &["stat", "-L", "link"],
         &["dirname", ""],
         &["basename", "-a", "x", ""],

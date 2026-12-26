@@ -6,21 +6,56 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn operands(tool: &str, args: &[&str]) -> Option<(usize, bool)> {
+#[derive(Default)]
+struct Parsed<'a> {
+    /// Options, then a pattern or script.
+    head: Vec<&'a str>,
+    paths: Vec<&'a str>,
+    labels: bool,
+    recursive: bool,
+}
+
+fn operands<'a>(tool: &str, args: &[&'a str]) -> Option<Parsed<'a>> {
     let (mut hide, mut force, mut list) = (false, false, false);
+    let mut recursive = false;
+    // macOS grep also takes options after the pattern and the files.
+    let mut plain = Vec::new();
+    let mut head = Vec::new();
     let mut n = 0;
     let mut pattern = false;
     while let Some(&word) = args.get(n) {
         if !word.starts_with('-') {
-            break;
+            if tool != "grep" {
+                break;
+            }
+            plain.push(word);
+            n += 1;
+            continue;
         }
+        if !plain.is_empty() && std::env::var_os("POSIXLY_CORRECT").is_some() {
+            return None;
+        }
+        let start = n;
         n += 1;
         if word == "--" {
+            head.push(word);
             break;
         }
         let flags = word.strip_prefix('-')?;
         if flags.is_empty() {
             return None;
+        }
+        // These options make sense only for a tree, and workers never walk one.
+        if tool == "grep" && !crate::SESSION && flags.starts_with('-') {
+            let (name, value) = flags.split_once('=')?;
+            if !matches!(
+                (name, value),
+                ("-include" | "-exclude" | "-exclude-dir", _) | ("-color" | "-colour", "never")
+            ) {
+                return None;
+            }
+            head.push(word);
+            continue;
         }
         match tool {
             "head" | "tail" => {
@@ -43,6 +78,10 @@ fn operands(tool: &str, args: &[&str]) -> Option<(usize, bool)> {
                         hide |= ch == 'h';
                         force |= ch == 'H';
                         list |= matches!(ch, 'l' | 'L');
+                        continue;
+                    }
+                    if matches!(ch, 'r' | 'R') && !crate::SESSION {
+                        recursive = true;
                         continue;
                     }
                     if "ABCm".contains(ch) {
@@ -99,18 +138,29 @@ fn operands(tool: &str, args: &[&str]) -> Option<(usize, bool)> {
                     }
                 }
                 pattern = true;
+                head.extend(&args[start..n]);
                 break;
             }
+            "stat" if !crate::SESSION && matches!(flags, "f" | "Lf") => {
+                n += 1;
+                args.get(n - 1)?;
+            }
+            "stat" if !crate::SESSION && flags.starts_with('f') => (),
             _ => return None,
         }
+        head.extend(&args[start..n]);
     }
+    let mut paths = plain;
+    paths.extend(args.get(n..)?);
     if tool == "grep" && !pattern {
-        n += 1
+        if paths.is_empty() {
+            return None;
+        }
+        head.push(paths.remove(0));
     }
     if tool == "sed" && !pattern {
         return None;
     }
-    let paths = args.get(n..)?;
     if paths.is_empty() && tool != "ls"
         || paths
             .iter()
@@ -118,7 +168,12 @@ fn operands(tool: &str, args: &[&str]) -> Option<(usize, bool)> {
     {
         return None;
     }
-    Some((n, list || !hide && (force || paths.len() > 1)))
+    Some(Parsed {
+        labels: list || !hide && (force || paths.len() > 1),
+        head,
+        paths,
+        recursive,
+    })
 }
 
 fn program(tool: &str) -> Option<&'static str> {
@@ -130,21 +185,25 @@ fn program(tool: &str) -> Option<&'static str> {
         "cat" => "/bin/cat",
         "sed" => "/usr/bin/sed",
         "ls" => "/bin/ls",
+        "stat" => "/usr/bin/stat",
         _ => return None,
     })
 }
 
 /// The native command for an approved read. A missing name stays in, the tool reports it.
 pub(crate) fn command(tool: &str, args: &[&str]) -> Option<Command> {
-    let (n, _) = operands(tool, args)?;
-    if args[n..].iter().any(|p| {
-        std::fs::metadata(p)
-            .is_ok_and(|m| files::on_devfs(&m) != Some(false) || (!m.is_file() && tool != "ls"))
+    let read = operands(tool, args)?;
+    if read.paths.iter().any(|p| {
+        std::fs::metadata(p).is_ok_and(|m| {
+            files::on_devfs(&m) != Some(false)
+                || !m.is_file() && !matches!(tool, "ls" | "stat") && !(read.recursive && m.is_dir())
+        })
     }) {
         return None;
     }
     let mut cmd = Command::new(program(tool)?);
-    cmd.args(args)
+    cmd.args(read.head)
+        .args(read.paths)
         .stdin(Stdio::null())
         .env_remove("GREP_OPTIONS");
     Some(cmd)
@@ -160,12 +219,17 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
         );
     }
     let mut cmd = Command::new(program(tool)?);
-    let (n, labels) = operands(tool, args)?;
+    let Parsed {
+        head,
+        paths,
+        labels,
+        ..
+    } = operands(tool, args)?;
     cmd.stdin(Stdio::null()).env_remove("GREP_OPTIONS");
     // Workers pass only pre-opened physical inputs. No request path reaches the native parser.
     if tool == "ls" {
         use std::os::unix::fs::OpenOptionsExt;
-        let path = match &args[n..] {
+        let path = match &paths[..] {
             [] => ".",
             [p] => *p,
             _ => return None,
@@ -182,7 +246,7 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
             .open(path)
             .ok()?;
-        cmd.args(&args[..n]);
+        cmd.args(&head);
         // SAFETY: change directory only in the child to its validated descriptor.
         unsafe {
             cmd.pre_exec(move || {
@@ -196,9 +260,9 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
         return Some(capture(cmd, &[], tool, false, out));
     }
     // Data can look exactly like a BSD header. Frame each input ourselves.
-    if matches!(tool, "head" | "tail") && args.len() - n > 1 {
-        let mut one = args[..n].to_vec();
-        for (i, path) in args[n..].iter().enumerate() {
+    if matches!(tool, "head" | "tail") && paths.len() > 1 {
+        let mut one = head;
+        for (i, path) in paths.iter().enumerate() {
             one.push(path);
             // A refused count prints nothing, so the header waits for the status.
             let mut body = Vec::new();
@@ -217,8 +281,8 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     }
     let mut files = Vec::new();
     let mut aliases = Vec::new();
-    cmd.args(&args[..n]);
-    for &path in &args[n..] {
+    cmd.args(&head);
+    for path in paths {
         let f = files::regular(path)?;
         if f.metadata().ok()?.len() > 32 << 20 {
             return None;
