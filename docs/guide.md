@@ -184,6 +184,7 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 | `realpath PATH`, `readlink [-n] PATH` | Resolve one existing path where macOS provides realpath, or read a symlink target without resolving it. |
 | `stat -f FORMAT PATH...` | Inspect the link itself. Use `%z`, `%m`, `%i`, `%N`, `%N %z` or `%N %z %m`. |
 | `rg -nF TEXT FILE` | One explicit text file, ASCII literal up to 128 bytes. Also `-Fn`, `-F`, separate flags and simple literals with or without `-n`. Regular files, blocking pipes and /dev/null use the same matcher. A closed pipe after a match returns success. Binary files, BOMs, recursion and configured searches delegate to ripgrep. A leading `--no-config` disables configuration. |
+| `grep -nE '^error[[:space:]]+' FILE` | Match a simple ASCII literal of up to 128 bytes at the start of a record followed by whitespace. Also `grep -E`, `grep -En`, `rg` and `rg -n`. Standalone grep delegates when a non-ASCII byte after the literal needs locale-specific classification. |
 | `grep -aF TEXT FILE` | Fixed nonempty literal without a leading dash or newline. Also `-Fa`, `-aFn`, `-aFc`. Use `-F`, `-Fn`, `-nF`, `-F -n` or `-n -F` on bounded text or for sparse output. `-Fc` and `-cF` stream counts. |
 | `grep -c '^' FILE` | Stream record counts. Also `-c '$'` and `-c ''`. An empty input prints zero with status 1. |
 | `grep -c '^$' FILE` | Count empty lines. Use `-c '.'` or `-c '^.'` for nonempty lines. `-vc` and `-cv` invert these three patterns. A zero count returns 1. |

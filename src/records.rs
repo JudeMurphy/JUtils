@@ -35,9 +35,15 @@ pub(crate) fn run_retaining_grep(
                 _ if env::var_os("RIPGREP_CONFIG_PATH").is_some() => return None,
                 _ => flags,
             };
+            let mut search = Search::default();
+            let needle = if matches!(flags, [] | ["-n"]) && !literal(needle) {
+                search.spaced_prefix(needle)?
+            } else {
+                *needle
+            };
             let mode = match flags {
-                [] if literal(needle) => Mode::Print,
-                ["-n"] if literal(needle) => Mode::Number,
+                [] => Mode::Print,
+                ["-n"] => Mode::Number,
                 ["-F"] => Mode::Print,
                 ["-nF" | "-Fn"] | ["-n", "-F"] | ["-F", "-n"] => Mode::Number,
                 _ => return None,
@@ -46,7 +52,7 @@ pub(crate) fn run_retaining_grep(
             if !needle.is_ascii() || needle.len() > 128 || needle.contains('\r') {
                 return None;
             }
-            Search::default().collect(regular(path)?, pattern(needle)?, mode, tool, out)
+            search.collect(regular(path)?, pattern(needle)?, mode, tool, out)
         }
         ("nl", [path] | ["-ba", path] | ["-b", "a", path]) => {
             let data = text(regular(path)?)?;
@@ -94,20 +100,28 @@ pub(crate) fn run_retaining_grep(
             )
         }
         ("grep", [options @ .., needle, path]) => {
-            let Some(flag) = grep_flag(options) else {
+            let mut search = Search::default();
+            let extended = match options {
+                [flag @ ("-E" | "-En" | "-nE")]
+                    if snapshot.is_none() && (c || !crate::EMBEDDED) =>
+                {
+                    search.spaced_prefix(needle).map(|prefix| (*flag, prefix))
+                }
+                _ => None,
+            };
+            let Some((flag, needle)) =
+                extended.or_else(|| grep_flag(options).map(|f| (f, *needle)))
+            else {
                 if snapshot.is_none() && (c || crate::EMBEDDED || utf8_locale()) {
                     return crate::alternatives::run(args, out, c, original);
                 }
                 return None;
             };
             let ignore_case = flag.contains('i');
-            let mut search = Search {
-                ignore_case,
-                invert: flag.contains('v'),
-                ..Search::default()
-            };
-            let needle = if flag.contains('F') {
-                *needle
+            search.ignore_case = ignore_case;
+            search.invert = flag.contains('v');
+            let needle = if flag.contains('F') || search.space {
+                needle
             } else {
                 search.literal(needle)?
             };
@@ -919,6 +933,7 @@ fn pair_mask(buf: &[u8], end: usize, first: u8, last: u8) -> u16 {
 
 #[derive(Clone, Default)]
 struct Search {
+    space: bool,
     equals: Option<(Option<u8>, usize)>,
     prefix: bool,
     suffix: bool,
@@ -980,7 +995,7 @@ impl Search {
             };
             let mut search = self.clone();
             let valid = scan_chunks(&mut part, true, |buf| {
-                if search.validate_utf8 && std::str::from_utf8(buf).is_err() {
+                if !search.valid_text(buf, finder) {
                     return Ok(false);
                 }
                 search.scan(buf, finder, mode, &mut selected)?;
@@ -1030,13 +1045,33 @@ impl Search {
         mode: Mode,
         out: &mut impl Write,
     ) -> Outcome {
-        if self.validate_utf8 {
-            std::str::from_utf8(data).ok()?;
+        if !self.valid_text(data, finder) {
+            return None;
         }
         if let Err(error) = self.scan(data, finder, mode, out) {
             return Some(Err(error));
         }
         Some(self.finish(mode, out))
+    }
+
+    fn spaced_prefix<'a>(&mut self, pattern: &'a str) -> Option<&'a str> {
+        let text = pattern.strip_prefix('^')?.strip_suffix("[[:space:]]+")?;
+        if text.is_empty() || text.len() > 128 || !literal(text) {
+            return None;
+        }
+        self.space = true;
+        self.prefix = true;
+        Some(text)
+    }
+
+    fn valid_text(&self, buf: &[u8], finder: &Finder<'_>) -> bool {
+        // BSD grep may classify non-ASCII spaces according to the locale.
+        !self.validate_utf8
+            || (std::str::from_utf8(buf).is_ok()
+                && (!self.space
+                    || finder
+                        .find_iter(buf)
+                        .all(|i| buf.get(i + finder.needle().len()).is_none_or(u8::is_ascii))))
     }
 
     fn literal<'a>(&mut self, pattern: &'a str) -> Option<&'a str> {
@@ -1097,7 +1132,7 @@ impl Search {
         let mut check_bom = tool == "rg";
         match scan_chunks(f, true, |buf| {
             // Chunks end at record boundaries. A UTF-8 match cannot start inside a scalar.
-            if self.validate_utf8 && std::str::from_utf8(buf).is_err() {
+            if !self.valid_text(buf, &finder) {
                 return Ok(false);
             }
             if check_bom {
@@ -1178,6 +1213,11 @@ impl Search {
             // The first hit can fail a suffix test even if a later hit ends the row.
             let tail = &buf[hit..end];
             if (self.prefix && hit > 0 && buf[hit - 1] != b'\n')
+                || (self.space
+                    && !matches!(
+                        tail.get(finder.needle().len()),
+                        Some(b' ' | b'\t' | 11..=13)
+                    ))
                 || (self.suffix
                     && (!body(tail).ends_with(finder.needle())
                         || (self.prefix && body(tail).len() != finder.needle().len())))

@@ -1882,6 +1882,24 @@ fn git() {
 }
 
 #[test]
+fn anchored_literal_followed_by_space() {
+    let mut c = Case::new();
+    let pattern = "^ab[[:space:]]+";
+    c.put(b"ab\nab a\nxab b\nab\t\nab\r\nab\x0b\nab\x0c\nab");
+    expect(
+        c.j(&["batch", "rg", "-n", pattern, "in"]),
+        0,
+        b"2:ab a\n4:ab\t\n5:ab\r\n6:ab\x0b\n7:ab\x0c\n",
+    );
+    for locale in ["C", "en_US.UTF-8"] {
+        c.locale = locale;
+        c.fast_on_file(&["grep", "-nE", pattern]);
+    }
+    c.put("ab \nab\u{2002}x\n");
+    c.on_file(&["grep", "-nE", pattern]);
+}
+
+#[test]
 fn grep_alternatives_in_batch() {
     let mut c = Case::new();
     c.put("Error first\r\nabc\nok\nabcde\né😀\nthird");
