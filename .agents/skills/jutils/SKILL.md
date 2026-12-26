@@ -69,6 +69,6 @@ jutils pipe nl -ba src/main.rs :: sed -n 40,60p
 jutils pipe grep -aF 'fn ' src/main.rs :: wc -l
 ```
 
-Capture stdout. JUtils automatically selects compatible fast paths. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
+Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils grep -n -F 'café' notes` or `-nF` for exact UTF-8 matches. In UTF-8 locales a batch refuses invalid text, NUL bytes and case-insensitive grep. Use the C locale only for byte semantics. Use `-aF` only when binary input should be treated as text. A grep miss or diff difference returns 1 and stops a batch. Unavailable batch stages return 2. Preserve earlier results. A final `wc -l` can succeed with zero matches or after an upstream error, so inspect stderr. Use separate calls for separate approvals.
 
 Standalone calls can delegate to native tools and execute side effects. Keep Git and writes outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.

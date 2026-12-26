@@ -19,6 +19,7 @@ Use `rg -nF` in a batch for one explicit, unconfigured text file. A standalone p
 
 | Task | Arguments after `jutils` |
 | --- | --- |
+| Match UTF-8 bytes | `grep -n -F 'café' notes` or `grep -nF 'café' notes`. No Unicode normalization. Use standalone grep for invalid UTF-8, NUL bytes or case folding in UTF-8 locales. |
 | Locate literal hits | `grep -Fn ERROR report.txt` or `grep -in error report.txt` for a short ASCII term ignoring case |
 | Count whole-line matches | `grep -Fxc 'src/main.rs' paths.txt` |
 | Count records, including an unterminated one | `awk 'END {print NR}' report.txt`. `wc -l` counts newline bytes. |

@@ -87,7 +87,8 @@ fn independent_bounded_records() {
         ["cat", "binary"],
         ["cat", "big"],
         ["grep", "-Fn", "next", "test file"],
-        ["wc", "-l", "test file"]
+        ["wc", "-l", "test file"],
+        ["grep", "-n", "-F", "next", "test file"]
     ]));
     assert_eq!(rows[0], json!({"out":"","status":1}));
     assert_eq!(rows[1], json!({"out_hex":"00ff02","status":0}));
@@ -95,6 +96,7 @@ fn independent_bounded_records() {
     assert!(rows[2].get("out").is_none());
     assert_eq!(rows[3]["out"], "2:next\n");
     assert_eq!(rows[4]["out"], "       2 test file\n");
+    assert_eq!(rows[5], rows[3]);
     client.write("{");
     client.write(&"x".repeat(70000));
     for _ in 0..2 {
@@ -245,13 +247,15 @@ fn mcp_requires_handshake_and_has_no_shell() {
     };
     let answer = c.send(call(json!([
         ["sed", "-n", "1p", "test file"],
-        ["index", "lines", ".", "xt"]
+        ["index", "lines", ".", "xt"],
+        ["grep", "-F", "-n", "next", "test file"]
     ])));
     let result = &answer["result"];
     assert_eq!(result["isError"], false);
     let rows: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(rows[0]["out"], "first\n");
     assert_eq!(rows[1]["out"], "test file:2:next\n");
+    assert_eq!(rows[2], json!({"status":0, "out":"2:next\n"}));
     assert_eq!(
         c.send(call(json!([["git", "status"]])))["result"]["isError"],
         true

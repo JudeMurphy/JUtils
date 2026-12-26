@@ -81,6 +81,7 @@ pub fn run(
         ("grep", [options @ .., needle, path]) => {
             let flag = match options {
                 [] => "",
+                ["-n", "-F"] | ["-F", "-n"] => "-nF",
                 [
                     flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF"
                     | "-v" | "-vc" | "-cv" | "-vn" | "-nv" | "-Fv" | "-vF" | "-c" | "-n"
@@ -117,14 +118,10 @@ pub fn run(
                 Mode::Print
             };
             if !c {
-                if ignore_case || !needle.is_ascii() {
+                if ignore_case || !utf8_locale() {
                     return None;
                 }
-                let data = text(regular(path)?)?;
-                if !data.is_ascii() {
-                    return None;
-                }
-                return search.in_memory(&data, &finder, mode, out);
+                search.validate_utf8 = true;
             }
             if let Some(data) = snapshot {
                 if flag.contains('a') || memchr(0, data).is_some() {
@@ -133,7 +130,7 @@ pub fn run(
                 return search.in_memory(data, &finder, mode, out);
             }
             let (f, meta) = crate::files::regular_info(path)?;
-            if flag.contains('a') {
+            if c && flag.contains('a') {
                 return Some(grep(f, finder, mode, out));
             }
             // Stream sparse matches without changing the bounded-output contract.
@@ -608,6 +605,13 @@ fn literal(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
 }
 
+fn utf8_locale() -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|key| env::var_os(key).filter(|s| !s.is_empty()))
+        .is_some_and(|s| s == "UTF-8" || s.as_encoded_bytes().ends_with(b".UTF-8"))
+}
+
 fn pattern(s: &str) -> Option<Finder<'_>> {
     if s.is_empty()
         || s.starts_with('-')
@@ -653,9 +657,9 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         if c {
             return Some(grep(file, finder, mode, out));
         }
-        if let Some(data) = text(file)
-            && data.is_ascii()
-            && needle.is_ascii()
+        if utf8_locale()
+            && let Some(data) = text(file)
+            && std::str::from_utf8(&data).is_ok()
         {
             return Some(grep(&data[..], finder, mode, out));
         }
@@ -825,6 +829,7 @@ struct Search {
     suffix: bool,
     ignore_case: bool,
     invert: bool,
+    validate_utf8: bool,
     matches: u64,
     index: u64,
 }
@@ -837,6 +842,9 @@ impl Search {
         mode: Mode,
         out: &mut impl Write,
     ) -> Outcome {
+        if self.validate_utf8 {
+            std::str::from_utf8(data).ok()?;
+        }
         if let Err(error) = self.scan(data, finder, mode, out) {
             return Some(Err(error));
         }
@@ -900,6 +908,10 @@ impl Search {
         let mut selected = Vec::new();
         let mut check_bom = tool == "rg";
         match scan_chunks(f, true, |buf| {
+            // Chunks end at record boundaries. A UTF-8 match cannot start inside a scalar.
+            if self.validate_utf8 && std::str::from_utf8(buf).is_err() {
+                return Ok(false);
+            }
             if check_bom {
                 if buf.starts_with(b"\xef\xbb\xbf")
                     || buf.starts_with(b"\xff\xfe")

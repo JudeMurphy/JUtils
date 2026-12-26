@@ -68,6 +68,7 @@ const COMMANDS: &[&[&str]] = &[
     &["grep", "-vc", "a"],
     &["grep", "-Fv", "."],
     &["grep", "-nF", "."],
+    &["grep", "-n", "-F", "a"],
     &["grep", "-cF", "aa"],
     &["grep", "-aF", "a"],
     &["grep", "-aFn", "a"],
@@ -791,6 +792,69 @@ fn fallback() {
                 && c.file.exists()
         );
     }
+}
+
+#[test]
+fn separate_fixed_flags_in_batch() {
+    let mut c = Case::new();
+    c.put("one\r\none\ntwo");
+    for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        c.fast_on_file(&["grep", "-n", "-F", "one"]);
+        c.fast_on_file(&["grep", "-F", "-n", "two"]);
+    }
+}
+
+#[test]
+fn utf8_searches_match_native_without_normalization() {
+    let mut c = Case::new();
+    // Split a scalar at the block boundary, then leave the last line unterminated.
+    let mut data = vec![b'x'; (128 << 10) - 1];
+    data.extend_from_slice("😀\r\né\nw\u{308}\ne\u{301}\nü\nend".as_bytes());
+    c.put(&data);
+    for locale in ["C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        for cmd in [
+            &["grep", "-nF", "é"][..],
+            &["grep", "-n", "-F", "e\u{301}"],
+            &["grep", "-F", "\u{301}"],
+            &["grep", "-Fc", "😀"],
+            &["grep", "-Fv", "ü"],
+            &["grep", "-n", "^end$"],
+            &["grep", "-F", "absent"],
+        ] {
+            c.on_file(cmd);
+            c.fast_on_file(cmd);
+        }
+        let result = c.invoke(&["grep", "-aF", "é", "in"], true, false);
+        same(
+            &["pipe"],
+            c.j(&["pipe", "cat", "in", "::", "grep", "-aF", "é"]),
+            result,
+        );
+    }
+}
+
+#[test]
+fn unsafe_locale_searches_delegate_before_output() {
+    let mut c = Case::new();
+    for locale in ["C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        for tail in [b"\xff".as_slice(), b"\xf0\x9f", b"\0"] {
+            let mut data = b"one\n".repeat(40000);
+            data.extend_from_slice(tail);
+            c.put(data);
+            c.on_file(&["grep", "-nF", "one"]);
+            expect(c.j(&["batch", "grep", "-nF", "one", "in"]), 2, b"");
+        }
+        c.put("K\nK\ns\nſ\n");
+        for term in ["k", "s", "K", "ſ"] {
+            c.on_file(&["grep", "-i", term]);
+            expect(c.j(&["batch", "grep", "-i", term, "in"]), 2, b"");
+        }
+    }
+    c.locale = "en_US.ISO8859-1";
+    expect(c.j(&["batch", "grep", "-F", "K", "in"]), 2, b"");
 }
 
 #[test]

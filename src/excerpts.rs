@@ -10,7 +10,9 @@ pub fn path<'a>(cmd: &[&'a str]) -> Option<&'a str> {
         | ["head" | "tail", "-n", _, p]
         | ["sed", "-n", _, p]
         | ["wc", "-l" | "-c", p]
-        | ["grep", "-F" | "-Fn" | "-nF", _, p] => *p,
+        | ["grep", "-F" | "-Fn" | "-nF", _, p]
+        | ["grep", "-n", "-F", _, p]
+        | ["grep", "-F", "-n", _, p] => *p,
         _ => return None,
     })
 }
