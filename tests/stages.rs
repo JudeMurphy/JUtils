@@ -217,6 +217,9 @@ fn a_repository_cannot_run_a_program() {
         ("format.pretty", "%G? %h"),
         ("pretty.short2", "%G? %h"),
         ("status.submoduleSummary", "true"),
+        ("hook.y.command", evil),
+        ("hook.y.event", "post-index-change"),
+        ("hook.y.enabled", "true"),
     ] {
         git(p, &["config", key, value]);
     }
@@ -246,6 +249,20 @@ fn a_repository_cannot_run_a_program() {
     for line in SOURCES.iter().filter(|s| s.starts_with("git")) {
         hit(&line.split(' ').collect::<Vec<_>>());
     }
+    // Only the time differs, so Git writes its index and calls the hook after it.
+    let touch = |date: &str| {
+        let r = Command::new("/usr/bin/touch")
+            .current_dir(p)
+            .args(["-t", date, "src/a.rs"])
+            .status();
+        assert!(r.unwrap().success());
+    };
+    git(p, &["add", "src/a.rs"]);
+    let _ = fs::remove_file(&mark);
+    touch("202001010000");
+    hit(&["git", "diff"]);
+    git(p, &["reset", "-q", "src/a.rs"]);
+    let _ = fs::remove_file(&mark);
     let r = hit(&["git", "diff", "src/a.rs"]);
     assert!(String::from_utf8(r.stdout).unwrap().contains("+changed"));
     // A file that needs a clean filter is an error, not a silent difference.

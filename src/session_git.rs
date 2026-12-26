@@ -36,7 +36,7 @@ fn without_programs(cmd: &mut Command) -> Option<()> {
         return None;
     }
     let git = cmd.get_program().to_owned();
-    git_config::override_config(cmd, &git_config::filter_keys(git.as_ref(), &[])?)
+    git_config::override_config(cmd, &git_config::program_keys(git.as_ref(), &[])?)
 }
 
 fn read(mut stream: impl Read) -> io::Result<Vec<u8>> {

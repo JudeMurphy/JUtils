@@ -4,15 +4,20 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Clean filters run on changed files. Blank them and require them: Git then stops
-/// with an error for a file that needs one, and never starts it or shows a false change.
-pub(crate) fn filter_keys(git: &Path, dirs: &[&str]) -> Option<Vec<String>> {
+/// The filters and hooks that the settings name.
+pub(crate) fn program_keys(git: &Path, dirs: &[&str]) -> Option<Vec<String>> {
     let mut cmd = Command::new(git);
     for dir in dirs {
         cmd.args(["-C", dir]);
     }
     let out = cmd
-        .args(["config", "-z", "--name-only", "--get-regexp", "^filter\\."])
+        .args([
+            "config",
+            "-z",
+            "--name-only",
+            "--get-regexp",
+            "^(filter|hook)\\.",
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -28,7 +33,7 @@ pub(crate) fn filter_keys(git: &Path, dirs: &[&str]) -> Option<Vec<String>> {
 }
 
 /// Exact keys through the environment. `-c` would split a name at its first `=`.
-pub(crate) fn override_config(cmd: &mut Command, filters: &[String]) -> Option<()> {
+pub(crate) fn override_config(cmd: &mut Command, programs: &[String]) -> Option<()> {
     let mut n: usize = match std::env::var("GIT_CONFIG_COUNT") {
         Ok(v) if !v.is_empty() => v.parse().ok()?,
         _ => 0,
@@ -53,7 +58,13 @@ pub(crate) fn override_config(cmd: &mut Command, filters: &[String]) -> Option<(
     ] {
         set(key, value);
     }
-    for driver in filters {
+    for driver in programs {
+        if driver.starts_with("hook") {
+            set(&format!("{driver}.enabled"), "false");
+            continue;
+        }
+        // Clean filters run on changed files. Blank and required, Git stops with an error
+        // for a file that needs one, and never starts it or shows a false change.
         for (name, value) in [
             ("clean", ""),
             ("smudge", ""),

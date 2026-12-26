@@ -495,7 +495,7 @@ fn git(mut args: &[&str]) -> Option<Command> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     let filters = if matches!(sub, "status" | "diff") {
-        git_config::filter_keys("git".as_ref(), &dirs)?
+        git_config::program_keys("git".as_ref(), &dirs)?
     } else {
         Vec::new()
     };
