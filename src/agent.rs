@@ -1,9 +1,9 @@
 //! One permission domain per stdio session. No socket, shell or native fallback.
 const SESSION: bool = true;
 const EMBEDDED: bool = false;
+mod alternatives;
 mod bridge;
 pub mod context;
-mod alternatives;
 mod diff;
 mod excerpts;
 mod files;
@@ -15,6 +15,8 @@ mod ps;
 #[allow(dead_code)] // The worker never starts a fallback pipeline.
 mod records;
 mod session_git;
+#[cfg(target_os = "macos")]
+mod sha256;
 mod symbols;
 
 use serde_json::{Value, json};
@@ -126,7 +128,9 @@ impl Session {
             "index" => Some(self.index.run(args, out)),
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
-            | "wc" | "sort" | "uniq" | "basename" | "dirname" => files::run(tool, args, true, out),
+            | "shasum" | "wc" | "sort" | "uniq" | "basename" | "dirname" => {
+                files::run(tool, args, true, out)
+            }
             _ => None,
         };
         match read {

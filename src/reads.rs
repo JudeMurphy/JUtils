@@ -9,6 +9,8 @@ mod paths;
 mod ps;
 #[allow(dead_code)] // The standalone pipeline dispatcher is not exported.
 mod records;
+#[cfg(target_os = "macos")]
+mod sha256;
 
 use std::{
     fs,
@@ -77,6 +79,10 @@ fn one(
     original: &mut Option<fs::File>,
 ) -> Option<u8> {
     let (&tool, args) = argv.split_first()?;
+    #[cfg(target_os = "macos")]
+    if tool == "shasum" {
+        return sha256::run(cwd, args, out)?.ok();
+    }
     if tool == "ls" {
         let (flags, name) = match args {
             [] => (&[][..], "."),

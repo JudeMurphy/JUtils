@@ -1655,3 +1655,18 @@ fn grep_alternatives_in_batch() {
         c.on_file(&["grep", "-nE", "^abc|third"]);
     }
 }
+
+#[test]
+fn sha256_streams_multiple_files_and_escapes_names() {
+    let c = Case::new();
+    c.put(vec![0xff; 131073]);
+    let odd = "empty\\line\n";
+    fs::write(c.dir.path().join(odd), []).unwrap();
+    let args = ["shasum", "-a", "256", "in", odd];
+    same(
+        &args,
+        c.j(&[&["batch"][..], &args].concat()),
+        c.invoke(&args, true, false),
+    );
+    c.compare(&["shasum", "-a", "256", "in", "missing"]);
+}

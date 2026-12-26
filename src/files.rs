@@ -80,6 +80,8 @@ pub fn number(s: &str) -> Option<usize> {
 
 pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     match (tool, args) {
+        #[cfg(target_os = "macos")]
+        ("shasum", args) => crate::sha256::run(std::path::Path::new(""), args, out),
         ("diff", args) if c => crate::diff::run(args, out),
         #[cfg(target_os = "macos")]
         ("ps", args) => crate::ps::run(args, out),

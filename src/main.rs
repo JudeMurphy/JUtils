@@ -15,6 +15,8 @@ mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
 mod records;
+#[cfg(target_os = "macos")]
+mod sha256;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -32,7 +34,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
 Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
-       pwd basename dirname realpath readlink stat rg diff cp mkdir rm ps
+       pwd basename dirname realpath readlink stat rg diff shasum cp mkdir rm ps
 See README.md for supported fast paths and delegated operations.";
 
 fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
@@ -123,6 +125,7 @@ fn main() -> ExitCode {
         | "awk" | "nl" | "basename" | "dirname" | "readlink" | "stat" => "/usr/bin/",
         "ps" if !gnu => "/bin/",
         "diff" => "/usr/bin/",
+        "shasum" if !gnu => "/usr/bin/",
         "rg" if !gnu => "",
         "git" if !gnu => return exec("git".as_ref(), &args),
         "apple-git" if !gnu => {
