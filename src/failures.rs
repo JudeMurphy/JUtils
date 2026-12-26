@@ -46,16 +46,54 @@ struct Report {
     block: Option<&'static str>,
     heading: String,
     incomplete: bool,
+    /// Runner whose tests are writing, and for Jest the console indentation.
+    output: Option<(&'static str, usize)>,
+    /// Error lines from test output. The final summary proves they were harmless.
+    held: String,
+    held_by: &'static str,
 }
 impl Report {
+    fn capture(&mut self, format: &'static str, indent: usize) {
+        if self.held_by != format {
+            self.release();
+        }
+        self.output = Some((format, indent));
+        self.block = None;
+    }
+    /// No summary followed, so the held lines can be why the runner stopped.
+    fn release(&mut self) {
+        if !self.held.is_empty() {
+            self.incomplete = true;
+            self.details.push_str(&std::mem::take(&mut self.held));
+        }
+    }
     fn line(&mut self, line: &str) {
         let s = line.trim();
         if s.is_empty() {
             return;
         }
+        let indent = line.len() - line.trim_start().len();
+        if self
+            .output
+            .is_some_and(|(format, outer)| format == "jest" && indent <= outer)
+        {
+            self.output = None;
+        }
         if matches!(s, "● Console" | "● Console output" | "● Console Output")
             || s.starts_with("console.")
-            || s.contains("Captured log")
+        {
+            let outer = match self.output {
+                Some(("jest", outer)) => outer,
+                _ => indent,
+            };
+            self.capture("jest", outer);
+            return;
+        }
+        if s.starts_with("---") && s.contains(" Captured ") {
+            self.capture("pytest", 0);
+            return;
+        }
+        if s.contains("Captured log")
             || s.contains("Captured stdout")
             || s.contains("Captured stderr")
         {
@@ -65,8 +103,21 @@ impl Report {
         let stripped = s.trim_matches('=').trim();
         let mut header = false;
         let mut summary = false;
+        if s.starts_with("===") {
+            self.output = None;
+        }
+        // Pytest writes these itself while its tests can still be writing.
+        let certain =
+            s.starts_with("INTERNALERROR>") || s.starts_with("ERROR: Coverage failure");
+        // npm repeats a failure that the runner already reported.
+        let npm = (s.starts_with("npm ERR!") || s.starts_with("npm error "))
+            && (self.details.is_empty() || self.block == Some("runner"));
         // Runner failures can follow a successful suite, with no test block.
-        let runner = s.starts_with("INTERNALERROR>")
+        let runner = certain
+            || npm
+            || s.starts_with("FATAL ERROR:")
+            || s.starts_with("Fatal Python error:")
+            || s.starts_with("Segmentation fault")
             || s.starts_with("ERROR:")
             || s.starts_with("error:") && !s.starts_with("error: test failed")
             || s.starts_with("error[E")
@@ -79,7 +130,18 @@ impl Report {
             || s.starts_with("Caused by:") && self.block.is_none()
             || s.starts_with("A worker process ")
             || s.starts_with("Test timeout of ") && self.block.is_none();
-        let format = if runner {
+        let format = if let Some((format, _)) = self.output
+            && runner
+            && !certain
+        {
+            let Some(block) = self.block else {
+                self.held_by = format;
+                self.held.push_str(line);
+                self.held.push('\n');
+                return;
+            };
+            block
+        } else if runner {
             self.incomplete = true;
             header = true;
             "runner"
@@ -99,10 +161,30 @@ impl Report {
         } else if s.contains("test session starts")
             || s.contains("short test summary info")
             || matches!(stripped, "FAILURES" | "ERRORS")
-            || s.starts_with("collected ") && s.contains(" items")
         {
+            if s.contains("test session starts") {
+                self.release();
+            }
             self.block = None;
             self.formats.insert("pytest");
+            return;
+        } else if counted(
+            s.trim_start_matches("collecting ... ")
+                .strip_prefix("collected ")
+                .unwrap_or(""),
+            "item",
+        ) {
+            self.release();
+            self.capture("pytest", 0);
+            self.formats.insert("pytest");
+            return;
+        } else if s
+            .strip_prefix("running ")
+            .is_some_and(|rest| counted(rest, "test"))
+        {
+            self.release();
+            self.capture("cargo", 0);
+            self.formats.insert("cargo");
             return;
         } else if s.starts_with("___") && s.ends_with("___") {
             self.heading = line.to_owned();
@@ -210,6 +292,11 @@ impl Report {
         };
         self.formats.insert(format);
         if summary {
+            if self.held_by == format && !s.starts_with("error: test failed") {
+                self.held.clear();
+            }
+            self.release();
+            self.output = None;
             self.block = None;
             self.summaries.push_str(line);
             self.summaries.push('\n');
@@ -261,6 +348,7 @@ fn parse(file: std::fs::File) -> io::Result<String> {
             report.line(&clean(part))
         }
     }
+    report.release();
     if report.formats.is_empty() {
         return Err(io::Error::other("unknown test log format"));
     }

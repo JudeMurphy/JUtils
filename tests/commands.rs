@@ -490,6 +490,133 @@ fn n1_unread_files_share_one_closing_line() {
     }
 }
 
+/// Run `jutils failures` on each log and compare the complete output.
+fn failure_logs(cases: &[(&str, &str, &str)]) {
+    let d = tempfile::tempdir().unwrap();
+    for (name, log, want) in cases {
+        fs::write(d.path().join("log"), log).unwrap();
+        let r = cli(d.path()).args(["failures", "log"]).output().unwrap();
+        assert_eq!(String::from_utf8(r.stdout).unwrap(), *want, "{name}");
+        assert_eq!(r.status.code(), Some(0), "{name}");
+    }
+}
+
+#[test]
+fn n2_test_output_is_not_a_runner_error() {
+    failure_logs(&[
+        (
+            "jest console",
+            "PASS a.test.tsx\n  ● Console\n\n    console.error\n      Error: Not implemented: navigation\n          at module (/x/jsdom.js:1:2)\n\n      at y (z.ts:1:1)\n\nTest Suites: 1 passed, 1 total\nTests: 1 passed, 1 total\nTime: 1 s\n",
+            "Test Suites: 1 passed, 1 total\nTests: 1 passed, 1 total\nTime: 1 s\n",
+        ),
+        (
+            "pytest output",
+            "=== test session starts ===\ncollected 2 items\ntests/a.py ..\nERROR:    connection reset\nINFO: x\n==== 2 passed in 0.10s ====\n",
+            "==== 2 passed in 0.10s ====\n",
+        ),
+        (
+            "pytest verbose, one test",
+            "=== test session starts ===\ncollecting ... collected 1 item\nError: expected\n==== 1 passed in 0.10s ====\n",
+            "==== 1 passed in 0.10s ====\n",
+        ),
+        (
+            "pytest captured section",
+            "=== FAILURES ===\n____ test_a ____\nE   assert 0\n---- Captured stderr call ----\nERROR: from a child\nSegmentation fault: 11\n=== short test summary info ===\nFAILED a.py::test_a\n==== 1 failed in 0.10s ====\n",
+            "____ test_a ____\nE   assert 0\nFAILED a.py::test_a\n==== 1 failed in 0.10s ====\n",
+        ),
+        (
+            "cargo output",
+            "running 1 test\nerror: bad input\ntest a ... ok\ntest result: ok. 1 passed; 0 failed\n",
+            "test result: ok. 1 passed; 0 failed\n",
+        ),
+        (
+            "cargo failing test keeps its message",
+            "running 1 test\ntest a ... FAILED\nfailures:\n---- a stdout ----\nerror: bad input\ntest result: FAILED. 0 passed; 1 failed\n",
+            "test a ... FAILED\n---- a stdout ----\nerror: bad input\ntest result: FAILED. 0 passed; 1 failed\n",
+        ),
+    ]);
+}
+
+#[test]
+fn n2_real_errors_near_test_output_stay() {
+    let end = "incomplete results: check runner exit status\n";
+    failure_logs(&[
+        (
+            "error after the console block",
+            "  ● Console\n\n    console.error\n      Error: noise\n\nTests: 1 passed, 1 total\nError: Jest: Got error running globalTeardown\n",
+            &format!("Error: Jest: Got error running globalTeardown\n{end}Tests: 1 passed, 1 total\n"),
+        ),
+        (
+            "coverage gate",
+            "collected 2 items\ntests/a.py ..\nERROR: Coverage failure: total of 5 is less than fail-under=9\n==== 2 passed in 0.10s ====\n",
+            &format!("ERROR: Coverage failure: total of 5 is less than fail-under=9\n{end}==== 2 passed in 0.10s ====\n"),
+        ),
+        (
+            "log cut off during the tests",
+            "collected 2 items\nERROR: disk full\n",
+            &format!("ERROR: disk full\n{end}"),
+        ),
+        (
+            "cargo log cut off during the tests",
+            "running 2 tests\nerror: disk full\n",
+            &format!("error: disk full\n{end}"),
+        ),
+        (
+            "crash in the first of two runs",
+            "collected 2 items\nFatal Python error: Aborted\n=== next step ===\n=== test session starts ===\ncollected 1 item\n==== 1 passed in 0.10s ====\n",
+            &format!("Fatal Python error: Aborted\n{end}==== 1 passed in 0.10s ====\n"),
+        ),
+        (
+            "crash before another runner",
+            "running 2 tests\nSegmentation fault: 11\nTests: 1 passed, 1 total\n",
+            &format!("Segmentation fault: 11\n{end}Tests: 1 passed, 1 total\n"),
+        ),
+        (
+            "test binary dies",
+            "running 1 test\nerror: last words\nerror: test failed, to rerun pass `--lib`\n",
+            &format!("error: last words\n{end}error: test failed, to rerun pass `--lib`\n"),
+        ),
+    ]);
+}
+
+#[test]
+fn n3_crashes_after_a_passing_summary_stay() {
+    for (summary, crash) in [
+        (
+            "Tests: 1 passed, 1 total",
+            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory",
+        ),
+        (
+            "==== 4 passed in 1.12s ====",
+            "Fatal Python error: Segmentation fault",
+        ),
+        (
+            "test result: ok. 1 passed; 0 failed",
+            "Segmentation fault: 11",
+        ),
+        (
+            "Tests: 1 passed, 1 total",
+            "npm ERR! code ELIFECYCLE\nnpm ERR! errno 1",
+        ),
+        (
+            "Tests: 1 passed, 1 total",
+            "npm error code ELIFECYCLE\nnpm error errno 1",
+        ),
+    ] {
+        failure_logs(&[(
+            crash,
+            &format!("{summary}\n{crash}\n"),
+            &format!("{crash}\nincomplete results: check runner exit status\n{summary}\n"),
+        )]);
+    }
+    // npm repeats an ordinary failure that the runner already reported in full.
+    failure_logs(&[(
+        "npm echo",
+        "FAIL a.test.ts\nTests: 1 failed, 1 total\nnpm ERR! Test failed.\n",
+        "FAIL a.test.ts\nTests: 1 failed, 1 total\n",
+    )]);
+}
+
 #[test]
 fn n4_worker_refused_counts_print_no_header() {
     let d = tempfile::tempdir().unwrap();
