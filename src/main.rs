@@ -78,6 +78,15 @@ mod recursive {
     use std::sync::{Condvar, Mutex};
     const FILE_LIMIT: usize = 2 << 20;
 
+    pub(super) fn sigpipe_blocked() -> bool {
+        let mut mask = 0;
+        // SAFETY: a null input set only queries the calling thread's mask.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
+                || libc::sigismember(&mask, libc::SIGPIPE) != 0
+        }
+    }
+
     struct Search<'a> {
         needle: Finder<'a>,
         list: bool,
@@ -610,11 +619,13 @@ fn main() -> ExitCode {
     let fast = writable && standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let result = match (tool, parsed.as_deref()) {
-        // BSD grep reports different errors for short and buffered file writes.
+        // BSD grep's buffered write errors depend on output size. Resetting
+        // SIGPIPE's disposition above still leaves a blocked pipe returning EPIPE.
         #[cfg(target_os = "macos")]
         ("grep", Some([flags, ..]))
             if flags.starts_with("-r")
-                && std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file()) =>
+                && (recursive::sigpipe_blocked()
+                    || std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file())) =>
         {
             return native();
         }

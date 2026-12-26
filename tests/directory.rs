@@ -229,3 +229,69 @@ fn recursive_sparse_miss_keeps_resident_memory_bounded() {
         .unwrap();
     assert!(rss <= 32 << 20, "resident bytes {rss}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_closed_pipe_matches_with_or_without_contention() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    // Keep the lock independent of other tests running this binary.
+    let bin = root.join("jutils");
+    fs::copy(env!("CARGO_BIN_EXE_jutils"), &bin).unwrap();
+    let tree = root.join("tree");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..65 {
+        fs::write(tree.join(i.to_string()), if i == 0 { "hit\n" } else { "" }).unwrap();
+    }
+    let lock = fs::File::open(&bin).unwrap();
+    let mut failures = Vec::new();
+    for busy in [false, true] {
+        if busy {
+            lock.try_lock().unwrap();
+        }
+        for mode in ["default", "ignored", "blocked"] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut cmd = Command::new(&bin);
+            cmd.env("LC_ALL", "C")
+                .args(["grep", "-r", "hit"])
+                .arg(&tree)
+                .stdout(writer);
+            // SAFETY: only change the child's disposition and signal mask before exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut set = 0;
+                    libc::sigaddset(&mut set, libc::SIGPIPE);
+                    let how = if mode == "blocked" {
+                        libc::SIG_BLOCK
+                    } else {
+                        libc::SIG_UNBLOCK
+                    };
+                    let error = libc::pthread_sigmask(how, &set, std::ptr::null_mut());
+                    if error != 0 {
+                        return Err(std::io::Error::from_raw_os_error(error));
+                    }
+                    let action = if mode == "ignored" {
+                        libc::SIG_IGN
+                    } else {
+                        libc::SIG_DFL
+                    };
+                    libc::signal(libc::SIGPIPE, action);
+                    Ok(())
+                });
+            }
+            let out = cmd.output().unwrap();
+            let matches = if mode == "blocked" {
+                out.status.code() == Some(2) && out.stderr == b"grep: stdout: Broken pipe\n"
+            } else {
+                out.status.signal() == Some(libc::SIGPIPE) && out.stderr.is_empty()
+            };
+            if !matches {
+                failures.push((busy, mode, out));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
