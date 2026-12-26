@@ -581,6 +581,11 @@ pub(crate) fn cut_input(options: &[&str], input: impl Read, out: &mut impl Write
         }
         _ => {}
     }
+    let (sep, field) = field_spec(options)?;
+    Some(cut(input, sep, field, out))
+}
+
+fn field_spec(options: &[&str]) -> Option<(u8, usize)> {
     let (sep, field) = match options {
         ["-d", sep, "-f", field] => (*sep, *field),
         ["-f", field] => ("\t", *field),
@@ -595,8 +600,7 @@ pub(crate) fn cut_input(options: &[&str], input: impl Read, out: &mut impl Write
     if field > 2048 {
         return None;
     }
-    let sep = sep.as_bytes()[0];
-    Some(cut(input, sep, field, out))
+    Some((sep.as_bytes()[0], field))
 }
 
 fn slice(range: &str, input: impl Read, out: &mut impl Write) -> Outcome {
@@ -1226,6 +1230,15 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         }
         ("sed", ["-n", script]) if script.starts_with('/') && verified_utf8_locale() => {
             return run(tool, args, out, None, false);
+        }
+        ("cut", _) => {
+            let (sep, field) = field_spec(opts)?;
+            if !verified_utf8_locale() {
+                return None;
+            }
+            let data = text(regular(path)?)?;
+            std::str::from_utf8(&data).ok()?;
+            return Some(cut(&data[..], sep, field, out));
         }
         ("sed", [script]) => Some(substitution(script)?),
         _ => return None,

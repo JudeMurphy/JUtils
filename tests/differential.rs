@@ -829,6 +829,7 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
         &["sed", "s/hit/found/g"],
         &["sed", "-n", "/^hit/p"],
         &["sed", "-n", "/hit$/="],
+        &["cut", "-di", "-f2"],
     ];
     let mut data = vec![b'x'; (128 << 10) - 1];
     data.extend_from_slice("😀\r\n\nhit文hit\nhit".as_bytes());
