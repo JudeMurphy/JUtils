@@ -1251,5 +1251,13 @@ fn a_repository_below_the_current_folder_is_searched() {
         let r = run(&["search-many", "--root", &root, "needle"]);
         assert_eq!(r.0, Some(0));
     }
-    assert!(!p.join("hook.ran").exists());
+    // From outside, Git must not look into a changed submodule either.
+    git(p, &["add", "top.rs"]);
+    git(p, &["commit", "-qm", "x"]);
+    fs::write(p.join("top.rs"), "fn needle() {}\nfn other() {}\n").unwrap();
+    for root in [".", "deep"] {
+        let r = run(&["impact", "--root", root]);
+        assert_eq!(r.0, Some(0), "{r:?}");
+        assert!(!p.join("hook.ran").exists(), "{root}");
+    }
 }

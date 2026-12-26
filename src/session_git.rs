@@ -130,6 +130,8 @@ impl Git {
                 "--no-textconv",
                 "--no-color",
                 "--no-renames",
+                // Looking for changes inside a submodule would run its programs.
+                "--ignore-submodules=dirty",
                 "--unified=0",
                 "--inter-hunk-context=0",
                 "--patch",
