@@ -16,7 +16,7 @@ For mixed reads in one approved project, prefer the [JUtils worker](worker.md) w
 
 An index search includes hidden and ignored files, skips `.git` and symlinks and matches literal bytes. Preserve the project’s ignore rules with native ripgrep when required. Never mix reads across permissions or projects. Inspect each status before using the output.
 
-JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat README.md | wc -l'`. Use `--no-fuse` when the host requires separate launches for auditing or approvals. For a noninteractive command, pass an absolute executable and arguments directly. Use [jterm-exec](https://github.com/JudeMurphy/JTerm#run-an-agent-without-a-terminal) when the runner needs a JTerm entry point without a PTY.
+JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat README.md | wc -l'`. Use `--no-fuse` when the host requires separate launches for auditing or approvals. For a noninteractive command, pass an absolute executable and arguments directly. Use [jterm-exec](https://github.com/JudeMurphy/JTerm/blob/main/docs/guide.md#run-an-agent-without-a-terminal) when the runner needs a JTerm entry point without a PTY.
 
 ## Choose the command
 
