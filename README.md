@@ -65,6 +65,25 @@ Use the normal tool when JUtils refuses a command.
 
 The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_read` for grouped reads and `jutils_understand` to find a symbol, its callers and likely tests. It also offers `jutils_search_many` and, for a trusted checkout launched with `--mcp --trusted-git`, `jutils_impact`. It cannot edit files or open a shell. There is also a [skill](.agents/skills/jutils/SKILL.md) for Codex and Claude Code.
 
+## Why it beats the others
+
+Speed is one half, measured [below](#how-it-compares). The other half is work that an agent no longer has to do itself. We ran each case with ripgrep 15.2.0, GNU grep 3.12, GNU sed 4.10, Coreutils 9.13, uutils 0.13.0 and fd 10.5.2.
+
+|You need|JUtils|The others|
+|---|---|---|
+|**Many reads at once**|`batch` starts once for files, Git and ripgrep together|One start per command|
+|**One read fails**|The rest still runs, the failed read is named, its exit code comes back|In Bash, `a; b` returns only the last code and `a && b` stops|
+|**A hit with its function**|`grep --block`|ripgrep and GNU grep: a fixed number of lines|
+|**A symbol, its callers and tests**|`understand`|None|
+|**Only the failures of a test run**|`failures` for five test runners|None|
+|**Wait for a line in a log**|`wait`, then shows the end of the log|GNU `tail` waits for a process, not for text|
+|**Replace one exact text**|`replace` refuses if it occurs twice|GNU `sed -i` changes every matching line|
+|**Leave out what Git ignores**|`search-many` and `understand`|ripgrep and fd do it too, GNU grep does not|
+|**Answers as JSON**|`understand` and the worker|ripgrep with `--json`|
+|**Reads without a shell**|Read-only MCP server|None|
+
+**Where they win:** ripgrep and GNU grep searched thousands of small files faster than `search-many`, and both take full regular expressions. They also run on Linux, JUtils only on macOS.
+
 ## How it compares
 
 **Time** is the median for the whole command, startup included. **Speed** is how often it finishes per second. The last column compares each tool with JUtils.
