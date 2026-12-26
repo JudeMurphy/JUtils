@@ -1,6 +1,4 @@
-<h1 align="center">
-  <img src="docs/images/jutils.webp" width="100%" alt="JUtils, fast file tools for macOS by Jude Murphy">
-</h1>
+![JUtils, fast file tools for macOS by Jude Murphy](https://raw.githubusercontent.com/JudeMurphy/JUtils/main/docs/images/jutils.jpg)
 
 **The file commands you already know, rebuilt in Rust for speed on macOS.** Same input, same output, checked byte for byte.
 
