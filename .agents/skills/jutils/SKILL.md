@@ -93,7 +93,7 @@ In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porce
 
 On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rescans text on changes, including rewrites and rotation. CLI only.
 
-Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Error lines that a test printed are left out once the summary of that runner follows. `incomplete results` means the log has no summary or a crash was found. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.
+Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. A program that was killed or crashed, a stack overflow and the reason of `pytest.exit` are named. Error lines that a test printed are left out once the summary of that runner follows. `incomplete results` means the log has no summary or a crash was found. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.
 
 ## Save a second call
 

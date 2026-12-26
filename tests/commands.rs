@@ -985,3 +985,84 @@ fn search_many_keeps_the_path_order_across_groups_and_readers() {
     assert_eq!(r.status.code(), Some(0));
     assert_eq!(String::from_utf8(r.stdout).unwrap(), want);
 }
+
+#[test]
+fn f5_a_killed_program_is_a_failure() {
+    let end = "incomplete results: check runner exit status\n";
+    for crash in [
+        "Killed: 9",
+        "Killed",
+        "k.sh: line 1: 30714 Killed: 9               npx jest",
+        "/bin/bash: line 12: 30719 Segmentation fault: 11  npx jest",
+        "zsh: segmentation fault  npx jest",
+        "zsh: killed     npx jest",
+        "segmentation fault  npx jest",
+    ] {
+        failure_logs(&[(
+            crash,
+            &format!("PASS a.test.ts\n{crash}\n"),
+            &format!("{crash}\n{end}"),
+        )]);
+    }
+}
+
+#[test]
+fn f5_stack_overflow_in_cargo_is_named() {
+    let crash = "thread 'deep' (43099102) has overflowed its stack\nfatal runtime error: stack overflow, aborting\n";
+    let tail = "Caused by:\n  process didn't exit successfully: `x` (signal: 6, SIGABRT: process abort signal)\n";
+    let last = "error: test failed, to rerun pass `--lib`\n";
+    failure_logs(&[(
+        "stack overflow",
+        &format!("running 1 test\n\n{crash}{last}\n{tail}"),
+        &format!("{crash}{tail}incomplete results: check runner exit status\n{last}"),
+    )]);
+}
+
+#[test]
+fn f5_pytest_exit_reason_and_python_crash_stay() {
+    let end = "incomplete results: check runner exit status\n";
+    let exit = "!!!!!!!!!!! _pytest.outcomes.Exit: database is gone !!!!!!!!!!!!\n";
+    let crash = "Fatal Python error: Segmentation fault\n";
+    let sum = "=== 1 passed in 0.10s ===\n";
+    failure_logs(&[
+        (
+            "exit after the summary",
+            &format!("collected 2 items\ntest_exit.py .\n{sum}{exit}"),
+            &format!("{exit}{end}{sum}"),
+        ),
+        (
+            "crash behind the progress dots, no summary",
+            &format!("collected 3 items\n\ntest_crash.py .{crash}"),
+            &format!("test_crash.py .{crash}{end}"),
+        ),
+        (
+            "crash, then a passing summary",
+            &format!("collected 3 items\n{crash}{sum}"),
+            &format!("{crash}{end}{sum}"),
+        ),
+        (
+            "quiet run",
+            &format!("..{crash}1 passed in 0.10s\n"),
+            &format!("..{crash}{end}1 passed in 0.10s\n"),
+        ),
+    ]);
+}
+
+#[test]
+fn f5_ordinary_output_is_no_crash() {
+    let sum = "=== 1 passed in 0.10s ===\n";
+    failure_logs(&[
+        (
+            "a child of a test crashed",
+            &format!(
+                "--- Captured stderr call ---\nFatal Python error: Aborted\nk.sh: line 1: 7 Killed: 9  x\n{sum}"
+            ),
+            sum,
+        ),
+        (
+            "words",
+            &format!("Killed 3 old workers\nkilled time\nsee guide: line 4: killed by hand\n{sum}"),
+            sum,
+        ),
+    ]);
+}
