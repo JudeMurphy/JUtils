@@ -266,3 +266,32 @@ fn failures_keeps_diagnostics_and_drops_passes() {
     assert_eq!(r.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&r.stderr).contains("unknown"));
 }
+
+#[test]
+fn a1_runner_errors_survive_passing_or_missing_summaries() {
+    let d = tempfile::tempdir().unwrap();
+    for (banner, err) in [
+        (
+            "test result: ok. 1 passed; 0 failed\n   Doc-tests demo",
+            "error: doctest failed, to rerun pass --doc",
+        ),
+        ("=== test session starts ===", "INTERNALERROR> exception"),
+        (
+            "Tests: 1 passed, 1 total",
+            "Error: Jest: Got error running globalTeardown",
+        ),
+        (
+            "Running 1 test using 1 worker",
+            "Error: worker process exited unexpectedly",
+        ),
+        ("1 tests completed", "Execution failed for task ':test'."),
+    ] {
+        fs::write(d.path().join("log"), format!("{banner}\n{err}\n")).unwrap();
+        let r = cli(d.path()).args(["failures", "log"]).output().unwrap();
+        let s = String::from_utf8(r.stdout).unwrap();
+        assert!(
+            r.status.success() && s.contains(err) && s.contains("incomplete"),
+            "{s:?}"
+        );
+    }
+}

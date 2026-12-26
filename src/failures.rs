@@ -45,6 +45,7 @@ struct Report {
     summaries: String,
     block: Option<&'static str>,
     heading: String,
+    incomplete: bool,
 }
 impl Report {
     fn line(&mut self, line: &str) {
@@ -64,7 +65,25 @@ impl Report {
         let stripped = s.trim_matches('=').trim();
         let mut header = false;
         let mut summary = false;
-        let format = if s.starts_with("FAIL ") || s == "FAIL" || s.starts_with("● ") {
+        // Runner failures can follow a successful suite, with no test block.
+        let runner = s.starts_with("INTERNALERROR>")
+            || s.starts_with("ERROR:")
+            || s.starts_with("error:") && !s.starts_with("error: test failed")
+            || s.starts_with("error[E")
+            || s.starts_with("Error:") && self.block.is_none()
+            || s.starts_with("Jest encountered ")
+            || s.starts_with("Jest: ")
+            || s.starts_with("FAILURE:")
+            || s.starts_with("Execution failed for task ")
+            || s.starts_with("> Task ") && s.ends_with(" FAILED")
+            || s.starts_with("Caused by:") && self.block.is_none()
+            || s.starts_with("A worker process ")
+            || s.starts_with("Test timeout of ") && self.block.is_none();
+        let format = if runner {
+            self.incomplete = true;
+            header = true;
+            "runner"
+        } else if s.starts_with("FAIL ") || s == "FAIL" || s.starts_with("● ") {
             header = true;
             "jest"
         } else if s.starts_with("Test Suites:")
@@ -244,6 +263,11 @@ fn parse(file: std::fs::File) -> io::Result<String> {
     }
     if report.formats.is_empty() {
         return Err(io::Error::other("unknown test log format"));
+    }
+    if report.incomplete || report.summaries.is_empty() {
+        report
+            .details
+            .push_str("incomplete results: check runner exit status\n");
     }
     report.details.push_str(&report.summaries);
     Ok(report.details)
