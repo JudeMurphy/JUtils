@@ -3,7 +3,7 @@ use std::{
     env,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Error, ErrorKind, Result},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -57,10 +57,10 @@ fn protected(path: &Path, uid: u32, directory: bool) -> Result<()> {
 }
 
 fn directory(path: &Path, uid: u32) -> Result<()> {
-    if let Err(e) = DirBuilder::new().mode(0o700).create(path)
-        && e.kind() != ErrorKind::AlreadyExists
-    {
-        return Err(e);
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700))?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
     }
     protected(path, uid, true)
 }
@@ -122,6 +122,11 @@ fn install(src: &Path, home: &Path, uid: u32) -> Result<()> {
             .open(&tmp)?;
         let stage = Stage(tmp);
         io::copy(&mut File::open(source)?, &mut file)?;
+        // Creation modes are filtered by umask. Set the exact mode on our open inode.
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        if file.metadata()?.mode() & 0o7777 != 0o700 {
+            return Err(Error::other(format!("unusable staged mode for {name}")));
+        }
         file.sync_all()?;
         drop(file);
         protected(&stage.0, uid, false)?;
@@ -135,8 +140,8 @@ fn install(src: &Path, home: &Path, uid: u32) -> Result<()> {
                 .args(["--verify", "--strict", "--all-architectures"])
                 .arg(&stage.0),
         )?;
-        let exists = dest.try_exists()?;
-        if exists && dest.metadata()?.mode() & 0o100 != 0 {
+        let mut backup = dest.try_exists()?;
+        if backup {
             match Command::new("/usr/bin/cmp")
                 .env_clear()
                 .arg("-s")
@@ -145,16 +150,18 @@ fn install(src: &Path, home: &Path, uid: u32) -> Result<()> {
                 .status()?
                 .code()
             {
-                Some(0) => continue,
+                Some(0) if dest.metadata()?.mode() & 0o700 == 0o700 => continue,
+                // A mode-only repair must keep the last different build.
+                Some(0) => backup = false,
                 Some(1) => (),
                 _ => return Err(Error::other("cannot compare installed file")),
             }
         }
-        plan.push((stage, dest, previous, exists));
+        plan.push((stage, dest, previous, backup));
     }
     // Finish all checks and retain every old inode before publishing any file.
-    for (stage, dest, previous, exists) in &plan {
-        if *exists {
+    for (stage, dest, previous, needs_backup) in &plan {
+        if *needs_backup {
             let tmp = stage.0.with_extension("old");
             fs::hard_link(dest, &tmp)?;
             let backup = Stage(tmp);
@@ -175,15 +182,19 @@ fn main() -> Result<()> {
 
 #[test]
 fn package_install_is_pinned_private_and_recoverable() -> Result<()> {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     let (uid, _) = account()?;
     let src = env::current_dir()?;
     let home = src.join("test home");
-    DirBuilder::new().mode(0o700).create(&home)?;
+    directory(&src.join("fresh"), uid)?;
+    assert_eq!(src.join("fresh").metadata()?.mode() & 0o777, 0o700);
     let bin = home.join(".local/bin");
     let lib = home.join(".local/lib");
-    let core = lib.join("libjcore.dylib");
-    fs::create_dir(home.join(".local"))?;
+    let fake = src.join("substituted");
+    for dir in [&home, &home.join(".local"), &bin, &fake] {
+        fs::create_dir(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
     symlink(&home, &lib)?;
     let run = || install(&src, &home, uid);
     assert!(run().is_err());
@@ -199,11 +210,12 @@ fn package_install_is_pinned_private_and_recoverable() -> Result<()> {
     )?;
     assert!(protected(&lib, uid, true).is_err());
     output(Command::new("/bin/chmod").arg("-N").arg(&lib))?;
-    fs::write(&core, b"prior build")?;
-    let open = File::open(&core)?;
-    let fake = src.join("substituted");
-    fs::create_dir(&fake)?;
-    for (_, name, _) in PACKAGE {
+    let mut old = Vec::new();
+    for (dir, name, _) in PACKAGE {
+        let dest = home.join(".local").join(dir).join(name);
+        fs::write(&dest, b"prior build")?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+        old.push(File::open(dest)?);
         let source = if name == "libjcore.dylib" {
             "libjcore-aarch64.dylib"
         } else {
@@ -216,20 +228,44 @@ fn package_install_is_pinned_private_and_recoverable() -> Result<()> {
         error.to_string().contains("identity mismatch for libjcore"),
         "{error}"
     );
-    assert_eq!(fs::read(&core)?, b"prior build");
-    assert_eq!(fs::read_dir(&bin)?.count(), 0);
-    assert_eq!(fs::read_dir(&lib)?.count(), 1);
-    run()?;
     for (dir, name, _) in PACKAGE {
-        assert!(fs::read(home.join(".local").join(dir).join(name))? == fs::read(src.join(name))?);
+        assert_eq!(
+            fs::read(home.join(".local").join(dir).join(name))?,
+            b"prior build"
+        );
     }
-    assert_ne!(open.metadata()?.ino(), core.metadata()?.ino());
-    let installed = core.metadata()?.ino();
-    run()?;
-    assert_eq!(installed, core.metadata()?.ino());
-    assert_eq!(
-        open.metadata()?.ino(),
-        lib.join(".libjcore.dylib.previous").metadata()?.ino()
-    );
+    assert_eq!(fs::read_dir(&bin)?.count(), 2);
+    assert_eq!(fs::read_dir(&lib)?.count(), 1);
+    let mut installed = Vec::new();
+    for round in 0..2 {
+        run()?;
+        for (i, (dir, name, _)) in PACKAGE.iter().enumerate() {
+            let dir = home.join(".local").join(dir);
+            let dest = dir.join(name);
+            let meta = dest.metadata()?;
+            let previous = dir.join(format!(".{name}.previous"));
+            assert_eq!(
+                previous.metadata()?.ino(),
+                old[i].metadata()?.ino(),
+                "{name}"
+            );
+            assert_eq!(meta.mode() & 0o777, 0o700, "{name}");
+            if round == 0 {
+                assert!(fs::read(&dest)? == fs::read(src.join(name))?);
+                assert_ne!(meta.ino(), old[i].metadata()?.ino());
+                installed.push(meta.ino());
+                if *name == "jutils" {
+                    // Also repair an identical non-executable copy left by the old installer.
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+                }
+            } else if *name == "jutils" {
+                assert!(fs::read(dest)? == fs::read(src.join(name))?);
+            } else {
+                assert_eq!(meta.ino(), installed[i], "{name}");
+            }
+        }
+    }
+    assert_eq!(fs::read_dir(&bin)?.count(), 4);
+    assert_eq!(fs::read_dir(&lib)?.count(), 2);
     Ok(())
 }

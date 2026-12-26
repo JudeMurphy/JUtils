@@ -61,7 +61,7 @@ for name in jutils jutils-agent libjcore install; do
         CORE_DIGEST=$(pin libjcore.dylib)
         export CLI_DIGEST AGENT_DIGEST CORE_DIGEST
         rustc --edition 2024 --test scripts/install.rs -o "$work/test-install"
-        (umask 077 && cd "$work" && ./test-install)
+        (umask 0177 && cd "$work" && ./test-install)
     fi
 done
 binaries="$binaries install"
