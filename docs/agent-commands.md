@@ -27,6 +27,7 @@ JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat REA
 | Find a declaration and callers | `jutils understand --root src context_row` | Check [syntax limits](worker.md#code-context) and verify the candidate references. |
 | Search for any literal | `jutils search-many --root src -- TODO FIXME` | Respects .gitignore. Line 0 names generated and oversized files. The last line 0 counts every skipped file by reason. |
 | Inspect a trusted checkout | `jutils changes` | Includes staged and unstaged patches. |
+| Run a test or build | `jutils run cargo test` | The whole output stays in a private log. The answer has the failures, the last lines, the exit code and the time. The exit code of the command is returned, a pipe to `tail` would lose it. |
 | Check a test log | `jutils failures tests.log` | Unrecognized input returns 2. Keep logs private. |
 | Wait for output | `jutils wait --timeout 3000 text tests.log finished` | Timeout returns 124. |
 | Suggest checks after edits | `jutils impact --git /usr/bin/git --root src` | Requires a trusted checkout and approved Git. Verify the full suite before shipping. |

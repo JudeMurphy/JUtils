@@ -256,6 +256,14 @@ On macOS the CLI refuses multiple hard links. It locks the original and temporar
 
 The CLI verifies the displaced file against the original input. On a mismatch it swaps back and reports failure. If a further save or filesystem error prevents safe recovery, it reports the retained file path. A reader can see the proposed content before rollback. The locks are advisory. Avoid simultaneous edits from tools that ignore them. A writer with the old inode open can still write to that inode after verification and lose its edit when the last descriptor closes.
 
+### Run a test or build
+
+`jutils run [--log NEW_FILE] COMMAND [ARG ...]` runs one command without a shell. It prints the path of the log first, so a run in the background can be followed with `jutils wait text LOG 'jutils run: exit'`. Standard output and standard error go into this log in the order they were written.
+
+Output up to 6 KB is then shown whole. For longer output the answer has the report of `jutils failures`, at most 200 lines, and always the last 20 lines, because a stopped runner may leave no summary. The last line has the exit code, the time and the size of the log.
+
+The exit code of the command is returned, or 128 plus the signal number. 127 and 126 mean that it could not start, 2 means wrong use. An existing log is never overwritten. SIGTERM, SIGINT and SIGHUP are passed on to the command. Logs are readable only by you and stay in the temporary folder until macOS removes them. They can hold whatever the command prints, so keep them private.
+
 ### Batch short reads
 
 In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. Every command runs. One that returns nonzero is named on stderr, and the first nonzero status is returned at the end. For example, a grep with no matches returns 1. Commands that read stdin advance the same stream.
