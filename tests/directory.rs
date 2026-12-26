@@ -14,12 +14,11 @@ fn check_find(root: &std::path::Path, args: &[&str], fast: bool) {
     };
     let batch = run(Command::new(&bin).args(["batch", "find"]));
     let want = run(&mut Command::new("/usr/bin/find"));
+    assert_eq!(batch, want, "{args:?}");
     if fast {
         assert!(want.status.success());
-        assert_eq!(batch, want, "{args:?}");
     } else {
-        assert_eq!(batch.status.code(), Some(2), "{args:?}");
-        assert!(batch.stdout.is_empty(), "{args:?}");
+        // macOS find answers these, alone and in a batch.
         assert_eq!(run(Command::new(bin).arg("find")), want, "{args:?}");
     }
 }
