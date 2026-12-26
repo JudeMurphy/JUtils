@@ -962,3 +962,24 @@ fn a_closed_output_pipe_does_not_hide_a_finished_replace_or_wait() {
     log.write_all(b"DONE\n").unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+#[test]
+fn search_many_keeps_the_path_order_across_groups_and_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir(p.join("src")).unwrap();
+    let mut want = String::new();
+    for i in 0..300 {
+        // Large files between small ones let a later group finish first.
+        let size = if i % 40 == 0 { 400_000 } else { i };
+        let text = format!("{}\nneedle {i}\n", "x".repeat(size));
+        std::fs::write(p.join(format!("src/{i:03}.txt")), text).unwrap();
+        want += &format!("src/{i:03}.txt:2:needle {i}\n");
+    }
+    let r = cli(p)
+        .args(["search-many", "--root", "src", "needle"])
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(String::from_utf8(r.stdout).unwrap(), want);
+}

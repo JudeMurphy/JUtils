@@ -5,6 +5,11 @@ use serde_json::json;
 use std::{process::Command, thread};
 
 const MAX_FILE: u64 = 2 << 20;
+// /usr/bin/git only looks up one of these, which takes longer than the listing.
+const GITS: [&str; 2] = [
+    "/Library/Developer/CommandLineTools/usr/bin/git",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+];
 pub(crate) fn private(p: &str) -> bool {
     p.split('/').any(|part| {
         let n = part.to_ascii_lowercase();
@@ -45,7 +50,8 @@ fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
         std::fs::create_dir(scratch.path().join(d))?;
     }
     std::fs::write(scratch.path().join("HEAD"), "ref: refs/heads/main\n")?;
-    let mut git = Command::new("/usr/bin/git");
+    let program = GITS.into_iter().find(|p| Path::new(p).is_file());
+    let mut git = Command::new(program.unwrap_or("/usr/bin/git"));
     git.env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -131,7 +137,7 @@ fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
-    let file = match open(p, false) {
+    let mut file = match open(p, false) {
         Ok(f) => f,
         Err(e) => {
             if p.is_symlink() {
@@ -147,11 +153,18 @@ fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
     if meta.len() > MAX_FILE {
         return Ok(Some("size"));
     }
-    data.clear();
-    file.take(MAX_FILE + 1).read_to_end(data)?;
-    if data.len() as u64 > MAX_FILE {
-        return Ok(Some("size"));
+    // The known size saves the extra reads that look for the end.
+    data.resize(meta.len() as usize, 0);
+    let mut end = 0;
+    while end < data.len() {
+        match file.read(&mut data[end..]) {
+            Ok(0) => break,
+            Ok(n) => end += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
+        }
     }
+    data.truncate(end);
     if memchr(0, data).is_some() {
         return Ok(Some("binary"));
     }
@@ -184,9 +197,13 @@ fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
     }
     Ok(None)
 }
+// One hand-over per file wakes a thread for every small read.
+const GROUP: usize = 32;
 // Bound the open descriptors and raw input independently of repository size.
+// macOS opens files one at a time, so more readers mostly add processor time.
 fn scan<T: Send>(
     paths: &[PathBuf],
+    readers: usize,
     visit: impl Fn(&Path, &[u8]) -> io::Result<T> + Sync,
     mut emit: impl FnMut(&Path, Result<T, &'static str>) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -195,7 +212,7 @@ fn scan<T: Send>(
     } else {
         thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4)
+            .min(readers)
     };
     thread::scope(|scope| {
         let mut receivers = Vec::new();
@@ -205,19 +222,27 @@ fn scan<T: Send>(
             let visit = &visit;
             thread::Builder::new().spawn_scoped(scope, move || {
                 let mut buf = Vec::new();
-                for p in paths.iter().skip(i).step_by(count) {
-                    let row = read(p, &mut buf).and_then(|reason| match reason {
-                        Some(s) => Ok(Err(s)),
-                        None => visit(p, &buf).map(Ok),
-                    });
-                    if tx.send(row).is_err() {
+                for group in paths.chunks(GROUP).skip(i).step_by(count) {
+                    let rows: Vec<_> = group
+                        .iter()
+                        .map(|p| {
+                            read(p, &mut buf).and_then(|reason| match reason {
+                                Some(s) => Ok(Err(s)),
+                                None => visit(p, &buf).map(Ok),
+                            })
+                        })
+                        .collect();
+                    if tx.send(rows).is_err() {
                         break;
                     }
                 }
             })?;
         }
-        for (i, p) in paths.iter().enumerate() {
-            emit(p, receivers[i % count].recv().map_err(io::Error::other)??)?;
+        for (i, group) in paths.chunks(GROUP).enumerate() {
+            let rows = receivers[i % count].recv().map_err(io::Error::other)?;
+            for (p, row) in group.iter().zip(rows) {
+                emit(p, row?)?;
+            }
         }
         Ok(())
     })
@@ -231,6 +256,7 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
     let mut skipped = std::collections::BTreeMap::new();
     scan(
         &paths(root, false)?,
+        3,
         |path, data| {
             let mut bytes = Vec::new();
             if machine.is_match(data) {
@@ -316,6 +342,7 @@ impl Index {
         }
         scan(
             &paths,
+            4,
             |path, data| {
                 let name = path.to_str().unwrap();
                 let mut hits = Vec::new();
