@@ -1730,6 +1730,54 @@ fn folded_literals_and_prefixes() {
     c.compare(&["cat", "-n", "in"]);
 }
 #[test]
+fn recursive_pipe_sees_the_last_file_replaced_by_a_symlink() {
+    use std::io::Read;
+    let c = Case::new();
+    let tree = c.dir.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..401 {
+        fs::write(tree.join(format!("f{i:04}")), b"miss\n").unwrap();
+    }
+    let mut entries = fs::read_dir(&tree).unwrap();
+    let first = entries.next().unwrap().unwrap().path();
+    let last = entries.last().unwrap().unwrap().path();
+    let mut hit = b"hit".to_vec();
+    hit.resize(950003, b'x');
+    hit.push(b'\n');
+    fs::write(first, hit).unwrap();
+    fs::write(c.dir.path().join("extra"), b"hit changed\n").unwrap();
+    let args = ["-rnF", "hit", "tree"];
+    for locale in [Some("en_US.UTF-8"), Some("C"), None] {
+        let search = |cmd: &mut Command| {
+            fs::remove_file(&last).unwrap();
+            fs::write(&last, b"hit original\n").unwrap();
+            cmd.env_remove("LC_ALL");
+            if let Some(name) = locale {
+                cmd.env("LC_ALL", name);
+            }
+            let mut child = cmd.args(args).spawn().unwrap();
+            // The first hit fills the pipe while the last file is beyond the read window.
+            let mut byte = [0];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut byte)
+                .unwrap();
+            fs::remove_file(&last).unwrap();
+            symlink("../extra", &last).unwrap();
+            let mut output = process::capture(child, 5).unwrap();
+            output.stdout.insert(0, byte[0]);
+            output
+        };
+        let native = search(&mut c.command("/usr/bin/grep"));
+        assert!(native.status.success() && native.stderr.is_empty());
+        assert!(native.stdout.ends_with(b":1:hit changed\n"));
+        same(&args, search(c.command(&c.bin).arg("grep")), native);
+    }
+}
+
+#[test]
 fn broken_pipe() {
     let c = Case::new();
     c.put(b"ab\n".repeat(100_000));

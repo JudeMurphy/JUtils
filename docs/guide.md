@@ -79,7 +79,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 The build only writes the package. After checking the release and the installer digest against a trusted source, run `./dist/install` as the account owner. It takes the home directory from the account database. It installs both universal commands in `~/.local/bin` and the signed universal core in `~/.local/lib/libjcore.dylib`. Ordinary Cargo builds work without that file.
 
-The installer checks ownership, modes and ACLs, refuses symlinks, and verifies every staged file against the signatures and SHA-256 digests pinned at package build time. It keeps each replaced file as a hidden sibling, for example `.libjcore.dylib.previous`. Each replacement is an atomic rename. If interrupted between files, rerun the same trusted package. An identical rerun preserves the backups. Ad-hoc signing requires independent verification of the installer itself.
+The installer checks ownership, modes and ACLs, refuses symlinks, and verifies every staged file against the signatures and SHA-256 digests pinned at package build time. It sets owner-only mode 0700 on the staged files even under a restrictive umask. It keeps the last different file as a hidden sibling, for example `.libjcore.dylib.previous`. Each replacement is an atomic rename. If interrupted between files, rerun the same trusted package. A rerun preserves the backups even when repairing permissions. Ad-hoc signing requires independent verification of the installer itself.
 
 | File | Architecture | Validation |
 | --- | --- | --- |
@@ -167,7 +167,7 @@ The Rust paths below normally expect one regular file or directory, non-terminal
 
 On macOS, regular-file batches also accept `grep -c '^'`, `grep -c '.'`, `awk 'END {print NR}'` and literal substitutions such as `sed 's/hit/found/g'` in validated UTF-8 locales. Counts validate complete records as they stream. Substitution validates the entire input up to 32 MiB. Unsupported text or locales keep the usual batch refusal.
 
-Recursive `grep -rF`, `-rnF` and `-rlF` with an ASCII literal can use up to four readers. They preserve directory order and validate UTF-8 files before returning matches, including filename-only results. In UTF-8 locales a file over 2 MiB, malformed text or a NUL requires BSD grep. After visible output, only the affected file is delegated. Earlier results are never replayed.
+Recursive `grep -rF`, `-rnF` and `-rlF` with an ASCII literal use up to four readers below 1,024 files and up to six on larger trees. They preserve directory order. In verified UTF-8 locales, the scanner validates every file before publishing any output, including filename-only results. A file over 2 MiB, malformed text, a NUL, an uncertain path or a result reaching one BSD stdio buffer sends the entire search to BSD grep. In the C locale small matches can still stream. Earlier results are never replayed.
 
 When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
 

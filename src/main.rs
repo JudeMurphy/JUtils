@@ -79,19 +79,18 @@ mod recursive {
     const FILE_LIMIT: usize = 2 << 20;
 
     fn readers(count: usize) -> usize {
-        if count <= 64 {
-            1
-        } else {
-            count.div_ceil(128).clamp(2, 4)
-        }
+        count
+            .div_ceil(64)
+            .clamp(1, if count >= 1024 { 6 } else { 4 })
     }
 
     #[test]
-    fn reader_budget_bounds_contention_and_read_ahead() {
+    fn recursive_readers_keep_the_original_scanner_width() {
         assert_eq!(readers(1), 1);
-        assert_eq!(readers(200), 2);
-        assert_eq!(readers(3000), 4);
-        assert_eq!(readers(100_000), 4);
+        assert_eq!(readers(200), 4);
+        assert_eq!(readers(3000), 6);
+        assert_eq!(readers(30_000), 6);
+        assert_eq!(readers(100_000), 6);
     }
 
     pub(super) fn sigpipe_blocked() -> bool {
@@ -365,11 +364,24 @@ mod recursive {
             match result {
                 Some(bytes) if bytes.is_empty() => {}
                 Some(bytes) => {
-                    if destination.is_some() {
+                    // BSD's traversal handles a late symlink differently from a
+                    // new grep on that path. Delegate before a streaming prefix.
+                    if utf8 {
+                        staged += bytes.len();
+                        if staged >= libc::BUFSIZ as usize {
+                            return None;
+                        }
+                    } else if destination.is_some() {
                         staged += bytes.len();
                         if staged > FILE_LIMIT {
                             return None;
                         }
+                    } else if status == 1
+                        && paths.len() - i > WINDOW
+                        && bytes.len() >= libc::BUFSIZ as usize
+                    {
+                        // The first write can block with paths outside the read window.
+                        return None;
                     }
                     if status == 1 {
                         status = 0;
@@ -378,7 +390,7 @@ mod recursive {
                         return Some(Err(e));
                     }
                 }
-                None if status == 1 || destination.is_some() => return None,
+                None if status == 1 || utf8 || destination.is_some() => return None,
                 None => {
                     // A prefix is already visible. Only delegate this file, never replay the tree.
                     let child = std::process::Command::new("/usr/bin/grep")
@@ -425,14 +437,13 @@ mod recursive {
             head: usize,
             bytes: usize,
             stopped: bool,
-            slots: Vec<Option<(usize, Option<Vec<u8>>)>>,
+            slots: Vec<Option<Option<Vec<u8>>>>,
         }
         impl Queue {
             fn full(&self) -> bool {
                 self.next - self.head >= WINDOW || self.bytes >= FILE_LIMIT
             }
         }
-        const BLOCK: usize = 16;
         let queue = Mutex::new(Queue {
             slots: vec![None; WINDOW],
             ..Queue::default()
@@ -449,40 +460,15 @@ mod recursive {
                 if q.stopped || q.next >= paths.len() {
                     return;
                 }
-                // Reserve adjacent paths together. Publish only hits, fallbacks and
-                // the last miss in a run, retaining the original read-ahead limit.
-                let mut start = q.next;
-                let end = (start + BLOCK).min(paths.len()).min(q.head + WINDOW);
-                q.next = end;
-                loop {
-                    drop(q);
-                    let mut i = start;
-                    let result = loop {
-                        let result = search.file(&paths[i], &mut buf);
-                        if i + 1 == end || result.as_ref().is_none_or(|v| !v.is_empty()) {
-                            break result;
-                        }
-                        i += 1;
-                    };
-                    q = queue.lock().unwrap();
-                    if q.stopped {
-                        return;
-                    }
-                    q.bytes += result.as_ref().map_or(0, Vec::capacity);
-                    q.slots[start % WINDOW] = Some((i, result));
-                    if q.head == start {
-                        ready.notify_one();
-                    }
-                    if i + 1 == end {
-                        break;
-                    }
-                    start = i + 1;
-                    q = space
-                        .wait_while(q, |q| !q.stopped && q.bytes >= FILE_LIMIT && q.head < start)
-                        .unwrap();
-                    if q.stopped {
-                        return;
-                    }
+                let i = q.next;
+                q.next += 1;
+                drop(q);
+                let result = search.file(&paths[i], &mut buf);
+                q = queue.lock().unwrap();
+                q.bytes += result.as_ref().map_or(0, Vec::capacity);
+                q.slots[i % WINDOW] = Some(result);
+                if q.head == i {
+                    ready.notify_one();
                 }
             }
         };
@@ -492,17 +478,15 @@ mod recursive {
                     std::thread::Builder::new().spawn_scoped(scope, read).ok()?;
                 }
                 let mut code = 1;
-                let mut i = 0;
-                while i < paths.len() {
+                for i in 0..paths.len() {
                     let result = {
                         let mut q = ready
                             .wait_while(queue.lock().unwrap(), |q| q.slots[i % WINDOW].is_none())
                             .unwrap();
-                        let (last, result) = q.slots[i % WINDOW].take().unwrap();
-                        i = last;
+                        let result = q.slots[i % WINDOW].take().unwrap();
                         let full = q.full();
                         q.bytes -= result.as_ref().map_or(0, Vec::capacity);
-                        q.head = i + 1;
+                        q.head += 1;
                         if full {
                             space.notify_all();
                         }
@@ -512,7 +496,6 @@ mod recursive {
                         Ok(c) => code = c,
                         Err(e) => return Some(Err(e)),
                     }
-                    i += 1;
                 }
                 Some(Ok(code))
             };
@@ -530,8 +513,16 @@ fn grep_or_native(
     out: &mut impl Write,
 ) -> Result<io::Result<u8>, Box<Command>> {
     #[cfg(target_os = "macos")]
-    if let Some(result) = recursive::run(args, out, None, !c) {
-        return Ok(result);
+    if c {
+        if let Some(result) = recursive::run(args, out, None, false) {
+            return Ok(result);
+        }
+    } else if args.first().is_some_and(|flag| flag.starts_with("-r")) {
+        // Keep the entire bounded UTF-8 result private until every path is safe.
+        let mut pending = Vec::new();
+        if let Some(result) = recursive::run(args, &mut pending, None, true) {
+            return Ok(result.and_then(|code| out.write_all(&pending).map(|_| code)));
+        }
     }
     let mut original = None;
     if let Some(result) =
@@ -1071,6 +1062,22 @@ fn recursive_redirect_checks_the_open_file_before_emitting_a_prefix() {
     assert!(run(&mut bytes).is_none());
     assert!(bytes.is_empty());
 }
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_utf8_delegates_streaming_output_before_the_first_write() {
+    let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = "hit\n".repeat(libc::BUFSIZ as usize / 8);
+    for name in ["a", "b"] {
+        std::fs::write(root.join(name), &data).unwrap();
+    }
+    let mut out = Vec::new();
+    let args = ["-rF", "hit", root.to_str().unwrap()];
+    assert!(grep_or_native(&args, false, &mut out).is_err());
+    assert!(out.is_empty());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn recursive_fixed_text_validates_before_reporting_a_hit() {
