@@ -91,6 +91,19 @@ fn python_died(line: &str) -> bool {
                     .is_some_and(|name| name.contains(".py") && !name.contains(' '))
         })
 }
+/// `!!!!! KeyboardInterrupt !!!!!` and the other reasons why pytest stops early.
+fn pytest_stopped(s: &str) -> bool {
+    s.starts_with("!!!")
+        && s.ends_with("!!!")
+        && [
+            "KeyboardInterrupt",
+            "Interrupted: ",
+            "_pytest.outcomes.Exit: ",
+            " stopping after ",
+        ]
+        .iter()
+        .any(|reason| s.contains(reason))
+}
 #[derive(Default)]
 struct Report {
     formats: BTreeSet<&'static str>,
@@ -165,7 +178,7 @@ impl Report {
         let certain = s.starts_with("INTERNALERROR>")
             || s.starts_with("ERROR: Coverage failure")
             || s.starts_with("FAIL Required test coverage")
-            || s.starts_with("!!!") && s.ends_with("!!!")
+            || matches!(self.output, None | Some(("pytest", 0))) && pytest_stopped(s)
             || python_died && self.output != Some(("pytest", 1));
         // npm repeats a failure that the runner already reported.
         let npm = (s.starts_with("npm ERR!") || s.starts_with("npm error "))

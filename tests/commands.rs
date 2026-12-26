@@ -1101,6 +1101,25 @@ fn k3_k4_words_about_crashes_are_no_crash() {
             ),
         ),
         (
+            "exclamation marks of a jest test",
+            &format!(
+                "PASS a.test.ts\n!!! careful !!!\n  console.log\n    !!! KeyboardInterrupt !!!\n\n{jest}"
+            ),
+            jest,
+        ),
+        (
+            "exclamation marks of a pytest test",
+            &format!(
+                "collected 1 item\n!!! careful !!!\n=== PASSES ===\n--- Captured stdout call ---\n!!! KeyboardInterrupt !!!\n{sum}"
+            ),
+            sum,
+        ),
+        (
+            "exclamation marks of a cargo test",
+            "running 1 test\n!!! x !!!\ntest result: ok. 1 passed; 0 failed\n",
+            "test result: ok. 1 passed; 0 failed\n",
+        ),
+        (
             "jest titles",
             &format!(
                 "PASS a.test.ts\n  Killed\n    \u{2713} zsh: killed is shown\n  Fatal Python error: parser\n    \u{2713} Fatal Python error: is parsed\n{jest}Killed 3 leftover servers\nTerminated nothing\n"
@@ -1117,6 +1136,8 @@ fn k5_a_run_that_stopped_or_failed_outside_a_test_is_named() {
     for line in [
         "!!!!! KeyboardInterrupt !!!!!\n",
         "!!!!! stopping after 1 failures !!!!!\n",
+        "!!!!! Interrupted: 1 error during collection !!!!!\n",
+        "!!!!! xdist.dsession.Interrupted: stopping after 1 failures !!!!!\n",
         "FAIL Required test coverage of 100% not reached. Total coverage: 50.00%\n",
     ] {
         failure_logs(&[(

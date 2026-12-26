@@ -1352,7 +1352,9 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
             .args(args)
             .output()
             .unwrap();
-        let code = grep_or_native(&args, false, false, &mut out).unwrap().unwrap();
+        let code = grep_or_native(&args, false, false, &mut out)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (Some(i32::from(code)), &out),
             (want.status.code(), &want.stdout)
