@@ -270,7 +270,7 @@ In UTF-8 locales, optimized pipeline searches require valid UTF-8 text of at mos
 
 ### Git and agents
 
-The [JUtils skill](../.agents/skills/jutils/SKILL.md) helps Codex and Claude Code trace related symbols, inspect files and batch compatible reads. See the [command guide](agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash/blob/main/docs/guide.md#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
+The [JUtils skill](../.agents/skills/jutils/SKILL.md) helps Codex and Claude Code trace related symbols, inspect files and batch compatible reads. See the [command guide](agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash/blob/main/docs/guide.md#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/docs/guide.md#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
 
 | Agent | Example prompt |
 | --- | --- |

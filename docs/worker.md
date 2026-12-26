@@ -189,4 +189,4 @@ jq -nc '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"jutils_read",argum
 
 ## Choosing between projects
 
-Launch the worker directly when the host supports argv and pipes. A runner that already expects JTerm can use [jterm-exec](https://github.com/JudeMurphy/JTerm#run-an-agent-without-a-terminal) with the worker's absolute path. Keep shell syntax and dependencies with [JBash](https://github.com/JudeMurphy/JBash). Combine only reads that may share an approval, directory and observation of a file. Keep writes and operations needing separate authorization outside the worker.
+Launch the worker directly when the host supports argv and pipes. A runner that already expects JTerm can use [jterm-exec](https://github.com/JudeMurphy/JTerm/blob/main/docs/guide.md#run-an-agent-without-a-terminal) with the worker's absolute path. Keep shell syntax and dependencies with [JBash](https://github.com/JudeMurphy/JBash). Combine only reads that may share an approval, directory and observation of a file. Keep writes and operations needing separate authorization outside the worker.
