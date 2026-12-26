@@ -259,7 +259,10 @@ pub(crate) fn run_retaining_grep(
                 return awk_excerpt(regular(path)?, start, end, sep, field, out);
             }
             if program.starts_with(['/', '$']) {
-                let mut search = Search::default();
+                let mut search = Search {
+                    validate_utf8: !c,
+                    ..Search::default()
+                };
                 let (needle, action) = if let Some(re) = program.strip_prefix('/') {
                     let (re, action) = re.split_once('/')?;
                     (search.literal(re)?, action)
@@ -279,6 +282,9 @@ pub(crate) fn run_retaining_grep(
                     return None;
                 }
                 let mode = awk_action(action, sep)?;
+                if !c && matches!(mode, Mode::Project(..)) {
+                    return None;
+                }
                 return search.collect(regular(path)?, Finder::new(needle), mode, tool, out);
             }
             let field = awk_field(program)?;
@@ -1228,7 +1234,9 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         {
             None
         }
-        ("sed", ["-n", script]) if script.starts_with('/') && verified_utf8_locale() => {
+        ("sed", ["-n", script]) | ("awk", [script])
+            if script.starts_with('/') && verified_utf8_locale() =>
+        {
             return run(tool, args, out, None, false);
         }
         ("cut", _) => {
