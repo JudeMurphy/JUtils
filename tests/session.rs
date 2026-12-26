@@ -901,3 +901,28 @@ fn shared_reads_never_expose_replace_or_paths_outside_root() {
         b"first\nnext\n"
     );
 }
+
+#[test]
+fn native_batch_uses_physical_inputs_and_preserves_labels() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("a"), "Hello\nthere\n").unwrap();
+    fs::write(tmp.path().join("b"), "Hello\n").unwrap();
+    symlink("a", tmp.path().join("outside")).unwrap();
+    let mut c = Client::new(tmp.path(), &[]);
+    let rows = c.read(json!([
+        ["grep", "-nEi", "^hello", "a", "b"],
+        ["cat", "a", "b"],
+        ["sed", "-n", "1,2p", "a", "b"],
+        ["cat", "a", "outside"],
+        ["sed", "-n", "1wbad", "a"],
+        ["ls", "-la", "."]
+    ]));
+    assert_eq!(rows[0]["out"], "a:1:Hello\nb:1:Hello\n", "{rows}");
+    assert_eq!(rows[1]["out"], "Hello\nthere\nHello\n");
+    assert_eq!(rows[2]["out"], "Hello\nthere\n");
+    for i in [3, 4] {
+        assert_eq!(rows[i]["status"], 2);
+    }
+    assert_eq!(rows[5]["status"], 0);
+    assert!(!tmp.path().join("bad").exists());
+}

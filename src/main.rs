@@ -11,6 +11,7 @@ mod alternatives;
 mod diff;
 mod files;
 mod mutations;
+mod native_read;
 mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
@@ -35,6 +36,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils replace FILE [--all] [--files OLD NEW ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
+       Batch supports multiple files for head tail grep wc ls cat and sed -n ranges.
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
@@ -927,7 +929,8 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
         #[cfg(target_os = "macos")]
         let result = result
             .or_else(|| records::batch_text(tool, argv, out))
-            .or_else(|| descriptor_stage(tool, argv));
+            .or_else(|| descriptor_stage(tool, argv))
+            .or_else(|| native_read::run(tool, argv, out));
         let Some(status) = result else {
             eprintln!(
                 "jutils: batch stage {} unavailable, run this command separately",
@@ -1122,8 +1125,14 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
     for tail in [b'\0', 0xff] {
         std::fs::write(&path, [b'h', b'i', b't', b'\n', tail]).unwrap();
         out.clear();
-        let want = std::process::Command::new("/usr/bin/grep").args(args).output().unwrap();
+        let want = std::process::Command::new("/usr/bin/grep")
+            .args(args)
+            .output()
+            .unwrap();
         let code = grep_or_native(&args, false, &mut out).unwrap().unwrap();
-        assert_eq!((Some(i32::from(code)), &out), (want.status.code(), &want.stdout));
+        assert_eq!(
+            (Some(i32::from(code)), &out),
+            (want.status.code(), &want.stdout)
+        );
     }
 }

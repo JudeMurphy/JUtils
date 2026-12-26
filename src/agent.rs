@@ -9,6 +9,7 @@ mod excerpts;
 mod files;
 mod index;
 mod mcp;
+mod native_read;
 mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
@@ -133,7 +134,9 @@ impl Session {
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
             | "rev" | "comm" | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename"
-            | "dirname" => files::run(tool, args, true, out),
+            | "dirname" => {
+                files::run(tool, args, true, out).or_else(|| native_read::run(tool, args, out))
+            }
             _ => None,
         };
         match read {

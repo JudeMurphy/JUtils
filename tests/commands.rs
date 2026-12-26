@@ -42,3 +42,66 @@ fn project_queries_keep_literal_sites_and_report_oversize() {
         "feature.kt:1:alpha()\nfile.rs:1:alpha()\nhuge.ts:0:skipped (>2 MiB)\nsource.swift:1:alpha()\nsource.vue:1:alpha()\n"
     );
 }
+#[test]
+fn grouped_native_reads_match_and_writers_stay_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    for file in ["a", "b"] {
+        fs::write(p.join(file), "hello\nMATCH\ntail\n").unwrap();
+    }
+    let mut command = cli(p);
+    command.arg("batch");
+    let mut expected = Vec::new();
+    for (i, read) in [
+        "head -n 1",
+        "tail -n 2",
+        "cat",
+        "wc -l",
+        "grep -nEi -C 1 ^match",
+        "grep -ic match",
+        "grep -l MATCH",
+        "grep -A1 -B1 MATCH",
+        "sed -n 1,3p",
+        "ls -l",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let args: Vec<_> = read.split_whitespace().chain(["a", "b"]).collect();
+        if i > 0 {
+            command.arg(":::");
+        }
+        command.args(&args);
+        let r = Command::new(args[0])
+            .current_dir(p)
+            .args(&args[1..])
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        expected.extend(r.stdout);
+    }
+    let r = command.output().unwrap();
+    assert!(r.status.success(), "{:?}", r.stderr);
+    assert_eq!(r.stdout, expected);
+    for stage in [
+        "sed -n 1wbad a",
+        "sed -i s/x/y/ a",
+        "replace a",
+        "sh a",
+        "sort -o bad a",
+        "tee bad",
+        "tail -f a",
+    ] {
+        assert_eq!(
+            cli(p)
+                .arg("batch")
+                .args(stage.split_whitespace())
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert!(!p.join("bad").exists());
+}

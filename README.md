@@ -155,7 +155,7 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 
 ## Limits
 - macOS and GNU head read the first line faster, by less than 1 ms.
-- Unsupported forms may call the system utility. A batch refuses unsupported stages.
+- Unsupported forms may call the system utility. A batch can use native head, tail, cat, wc, grep, ls and numeric sed -n ranges over multiple files. It rejects arbitrary scripts and writers.
 - Exact replacement is a standalone write. [Read the file safety limits](docs/guide.md#replace-exact-text-with-the-standalone-cli) before editing.
 
 [Command guide](docs/guide.md) · [Agent workflows](docs/agent-commands.md) · [Earlier benchmarks](docs/benchmarks.md) · [Verification](docs/guide.md#verification)
