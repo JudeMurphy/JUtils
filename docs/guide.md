@@ -1,0 +1,385 @@
+# JUtils guide
+
+Run commands from the repository root unless a section says otherwise.
+
+## Agent sessions
+
+For repeated reads, keep one [`jutils-agent`](worker.md) running in the approved project. It groups identical reads within a call and reads a small file once for compatible previews, counts and searches. Each new request checks the filesystem again. [Configure Codex or Claude Code](worker.md#codex-and-claude-code) for the optional read-only MCP tools, or send JSON lines directly.
+
+```sh
+./dist/jutils-agent <<'READS'
+{"id":1,"reads":[["index","files","src","agent"],["index","lines","src","fn serve(","agent.rs"]]}
+{"id":2,"reads":[["head","-n","3","src/main.rs"],["wc","-l","src/main.rs"],["grep","-Fn","mod files","src/main.rs"]]}
+READS
+```
+
+Every read has its own status. Combine only independent reads that share the same approvals, working directory and sandbox. The worker accepts relative paths to physical files and rejects symlinks, writes and shell programs. Its literal index includes hidden and ignored files and excludes `.git`. Use ripgrep for ignore-aware searches. Close stdin to release the session.
+
+### MCP for Codex and Claude Code
+
+[Enable the read-only server](worker.md#codex-and-claude-code) for one approved project. Configure it separately from the [agent skill](#git-and-agents). After an upgrade, reconnect the client to load the new tool schema.
+
+| Goal in this checkout | MCP tool | Arguments |
+| --- | --- | --- |
+| Trace one function | `jutils_understand` | `{"root":"src","query":"context_row"}` |
+| Trace two functions in one scan | `jutils_understand` | `{"root":"src","query":["context_row","with_sources"]}` |
+| Preview a file and count lines | `jutils_read` | `{"reads":[["head","-n","5","src/main.rs"],["wc","-l","src/main.rs"]]}` |
+| Search up to 512 literals | `jutils_read` | `{"reads":[["index","many","src","fn request","fn worker"]]}` |
+
+A string query returns one context object. An array of 1–128 queries shares one check of the source files and returns ordered rows. Inspect each row even when `isError` is true. Send a fresh request after edits. Use [mixed reads](worker.md#code-context) for different directories or older servers. Git and shell commands require separate authorization outside MCP.
+
+On the M4, the server used **19.84 MiB median peak memory** for a [14 MiB MCP reply](worker.md#large-replies), **37.8% less** than `ff3fc48` with identical bytes. This measures a large binary read over stdio.
+
+### Code context
+
+Start with a function name or keywords. One call returns definitions, snippets of directly called functions, references, callers, imports and candidate tests. The worker reopens source files on each request and reuses parses only after checking the contents. Rust, Python, JavaScript, JSX, TypeScript and TSX are supported.
+
+```sh
+./dist/jutils understand --root src context_row
+./dist/jutils search-many --root src -- 'fn request' 'fn serve' 'fn worker'
+# Use only in an approved checkout with trusted Git configuration and helpers.
+./dist/jutils impact --git /usr/bin/git --root src
+```
+
+Treat [syntax matches and test suggestions](worker.md#code-context) as leads. Check `parse_errors`, `truncated` and `omitted`. Use `--full` or `"full":true` when needed. Verify the source and run the required tests. Git impact compares with `HEAD` and includes non-ignored untracked paths. Only the CLI and an explicitly Git-enabled raw session can request it.
+
+[JBash sessions](https://github.com/JudeMurphy/JBash/blob/main/docs/session.md) and [JTerm background jobs](https://github.com/JudeMurphy/JTerm/tree/main/Tools/Jobs) can load the same [JCore library](worker.md#embed-jcore) for in-process reads. Hosts may share indexes within one process and permission scope. No system service is installed.
+
+## Build and use
+
+JUtils is experimental. The CLI exits after each command. The optional worker runs only while its caller keeps the session open. Neither installs hooks or changes global settings.
+
+Install rustup and Xcode or the Command Line Tools on macOS. The checkout pins [Rust 1.100.0](../rust-toolchain.toml).
+
+```sh
+git clone https://github.com/JudeMurphy/JUtils.git
+cd JUtils
+cargo build --locked --release
+./target/release/jutils --help
+./target/release/jutils-agent --help
+```
+
+<details>
+<summary><strong>Install locally or build a universal binary</strong></summary>
+
+The native build above is ready to use. To install it under an unused name in your own bin directory, run the following commands. The copy skips existing files.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+cp -n target/release/jutils "$HOME/.local/bin/jutils"
+```
+
+For both architectures, install the two Rust targets and run the release script. Cargo builds both slices together. A [Rust helper](../scripts/build_id.rs) sets reproducible Mach-O identifiers before signing.
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+./scripts/release.sh
+(cd dist && shasum -a 256 -c SHA256SUMS)
+```
+
+| File | Architecture | Validation |
+| --- | --- | --- |
+| `dist/jutils` · `dist/jutils-agent` · `dist/libjcore.dylib` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
+| `dist/jutils-aarch64` · `dist/jutils-agent-aarch64` · `dist/libjcore-aarch64.dylib` | Apple Silicon | Executed on M4. |
+| `dist/jutils-x86_64` · `dist/jutils-agent-x86_64` · `dist/libjcore-x86_64.dylib` | Intel | Cross-built and signature checked. Intel execution pending. |
+
+The CLI, worker and library each embed the syntax grammars. Each universal file occupies about 11 MiB. Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26.6.2 on an M4 MacBook Air. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified.
+
+The [release script](../scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. Two build directories on the same toolchain produced identical [hashes for all nine files](../bench/m4-core-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
+
+</details>
+
+### Inspect a checkout
+
+Run these examples from the JUtils checkout. The physical walk includes hidden and ignored files and skips symlink targets. For an ignore-aware list, use `rg --files -g '*.rs' src` instead.
+
+```sh
+J=./target/release/jutils
+
+# Save all Rust source paths, including names with spaces or newlines.
+"$J" find src -name '*.rs' -type f -print0 > target/rust-files.nul
+
+# Print 21 lines with their original numbers.
+"$J" pipe cat -n src/main.rs :: sed -n 40,60p
+
+# Count lines containing the literal text "fn ".
+"$J" pipe grep -aF 'fn ' src/main.rs :: wc -l
+
+# Collect the working directory, file size, first five lines and line count.
+"$J" batch pwd -P ::: stat -f '%N %z' src/main.rs \
+  ::: head -n 5 src/main.rs ::: wc -l src/main.rs > target/summary.txt
+```
+
+Use **`::`** between [pipeline stages](#pipeline-grammar) and **`:::`** between [batch commands](#batch-short-reads). A batch joins stdout in order and stops at the first nonzero status. A search with no matches can therefore skip later checks. Use separate calls when every check must run.
+
+Redirect or capture stdout for standalone Rust commands and batches. Keep your usual locale for language-sensitive matching.
+
+### Compare two versions
+
+Use `diff -q` for an equality check or `diff -u` for a patch. A difference returns 1 and stops a batch. Run the comparison separately when later reads must happen either way.
+
+```sh
+J=./target/release/jutils
+work=$(mktemp -d ./target/compare.XXXXXX)
+cp src/main.rs "$work/copy.rs"
+LC_ALL=C "$J" batch diff -q src/main.rs "$work/copy.rs" \
+  ::: ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 "$work/copy.rs" > "$work/checked.txt"
+
+printf '\n' >> "$work/copy.rs"
+status=0
+LC_ALL=C "$J" diff -u -L original -L edited src/main.rs "$work/copy.rs" \
+  > "$work/change.diff" || status=$?
+[ "$status" -eq 1 ] && cat "$work/change.diff"
+```
+
+The example expects a difference. In a script, check for 0 (equal), 1 (different) and any other status (error) separately.
+
+### Deduplicate a path list
+
+Suppose a build reports `src/main.rs`, `src/lib.rs` and `src/main.rs` again. Keep the log order when investigating failures. Sort the names when comparing inventories across builds.
+
+```sh
+J=./target/release/jutils
+printf '%s\n' src/main.rs src/lib.rs src/main.rs > target/paths.txt
+
+# First appearance, main.rs then lib.rs
+LC_ALL=C "$J" awk '!seen[$0]++' target/paths.txt > target/first-seen.txt
+
+# Byte order, lib.rs then main.rs
+LC_ALL=C "$J" sort -u target/paths.txt > target/sorted.txt
+```
+
+Both commands handle nonadjacent duplicates. Use them for **one path per line**. If a filename can contain a newline, keep the NUL separators from `find -print0` and use a NUL-aware consumer.
+
+## Compatibility
+
+On macOS a matching [JBash](https://github.com/JudeMurphy/JBash) build links the read-only `reads/` crate from this checkout. With captured output, `jbash -c 'jutils batch head -n 2 README.md ::: wc -l README.md'` can run without starting a child. The shell checks the executable on every call. Older binaries, wrappers, unsupported forms and mutations still run separately. Use `jbash --no-fuse` for process-level auditing.
+
+A literal grep that encounters binary data or invalid text after opening a file rewinds that descriptor for native grep. This preserves the original file and its display name across replacement or removal.
+
+**Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes most nonliteral regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The prefix also works for `diff`, `cp`, `mkdir` and `rm`. Neither `ps` nor `rg` has a GNU mode. `jutils rg` uses ripgrep on PATH for fallback. A missing executable returns 127.
+
+The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. JUtils selects compatible operations automatically. Paths, supported find and process queries, numbered excerpts, byte cuts, line ranges, copies, byte and line counts, and case-sensitive literal searches work in UTF-8 locales. Fixed-string grep matches valid UTF-8 bytes without normalization. For example, `grep -n -F 'café' notes` and `grep -nF 'café' notes` use the same search. In UTF-8 locales invalid text, NUL bytes and case folding go to native grep or stop a batch before printing that stage. Other optimized operations require C or POSIX semantics. Use `LC_ALL=C` only when byte semantics are appropriate. Standalone commands retain native fallback and batches stop on unsupported stages.
+
+When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
+
+| Command form | What runs in Rust |
+| --- | --- |
+| `diff [-q] FILE FILE`, `diff -s`, `diff -qs` | Compare regular files. Brief mode stops at a size difference or unequal block. Report identical files with `-s`. |
+| `diff -u [-L OLD -L NEW] FILE FILE` | One unambiguous, newline-terminated text edit. Normal diff output also works without `-u`. Complex edits and binary patches delegate. |
+| `ps -p PID -o FIELDS` | One live process owned by the caller. Choose up to five comma-separated fields from `pid,ppid,pgid,uid,gid`. Append `=` to every field to omit headings. |
+| `mkdir PATH...` | Create directories in argument order with the caller’s umask. Flags such as `-p` delegate. |
+| `rm [-f] PATH...` | Remove files or links without following their final symlinks. Interactive input without `-f`, recursive operations and root invocations delegate. |
+| `cp -c SOURCE DEST` | Request a clone of a regular file to a new path. Ordinary copies, existing destinations, source symlinks and privileged copies use macOS cp. |
+| `pwd`, `pwd -P`, `pwd -L` | Physical directory. Logical forms delegate when `PWD` differs. |
+| `basename PATH [SUFFIX]`, `dirname PATH...` | Also `basename -a PATH...` and `basename -s SUFFIX PATH...`. Use nonempty paths shorter than the system path limit. |
+| `realpath PATH`, `readlink [-n] PATH` | Resolve one existing path where macOS provides realpath, or read a symlink target without resolving it. |
+| `stat -f FORMAT PATH...` | Inspect the link itself. Use `%z`, `%m`, `%i`, `%N`, `%N %z` or `%N %z %m`. |
+| `rg -nF TEXT FILE` | One explicit text file, ASCII literal up to 128 bytes. Also `-Fn`, `-F`, separate flags and simple literals with or without `-n`. Use a batch or redirect stdout to a regular file. Standalone pipes, binary files, BOMs, recursion and configured searches delegate to ripgrep. A leading `--no-config` disables configuration. |
+| `grep -aF TEXT FILE` | Fixed nonempty literal without a leading dash or newline. Also `-Fa`, `-aFn`, `-aFc`. Use `-F`, `-Fn`, `-nF`, `-F -n` or `-n -F` on bounded text or for sparse output. `-Fc` and `-cF` stream counts. |
+| `grep -c '^' FILE` | Stream record counts. Also `-c '$'` and `-c ''`. An empty input prints zero with status 1. |
+| `grep -c '^$' FILE` | Count empty lines. Use `-c '.'` or `-c '^.'` for nonempty lines. `-vc` and `-cv` invert these three patterns. A zero count returns 1. |
+| `grep -c '^error' FILE` | Match a literal at the start, end (`error$`) or on its own (`^error$`). Also plain `grep` and `-n`. `-F` treats the anchors as literal characters. |
+| `grep -Fx TEXT FILE` | Match an entire literal line. Also `-xF`, `-Fxc`, `-Fcx`, `-Fxn`, `-Fnx`. Use `-x`, `-nx`, `-xn`, `-xc` or `-cx` for a simple literal with optional anchors. |
+| `grep TEXT FILE` | Also `-n` and `-c`. Invert the match with `-v`, `-vn`, `-nv`, `-vc`, `-cv`, `-vF` or `-Fv`. A nonempty literal can contain ASCII letters, digits, spaces, underscores and hyphens, with no leading hyphen. For literals of at most 64 bytes, use `-i`, `-in`, `-ni`, `-ic` or `-ci` for ASCII case-insensitive matching. Count forms stream. Inverted output requires bounded input. Other forms can also stream larger files when results fit the output limit. |
+| `cut -d : -f 2 FILE` | One non-LF byte delimiter, one field from 1 through 2048. Also `-d: -f2`, `-f 2` and `-f2` (default tab). |
+| `cut -b 8-19 FILE` | One byte, bounded range or suffix (`8`, `8-19`, `8-`). Positions 1 through 2048. Also attached flags and `-c` in the C or POSIX locale. |
+| `head FILE`, `tail FILE` | Default 10 lines. Use `-n N` for lines or `-c N` for bytes with positive decimal counts. Tail delegates leading zeros because BSD interprets them as octal. |
+| `cat [-n] FILE` | Byte copy or BSD line numbering, including blank lines |
+| `nl FILE`, `nl -ba FILE` | Number nonempty lines or all lines on bounded text. Also `-b a`. Files containing `\:` use native page handling. |
+| `sed -n '$p' FILE` | Print the final record with its original line ending. Empty input produces no output. |
+| `sed -n '/^error/=' FILE` | Print the line number of each match, starting at 1. |
+| `sed -n '/^error/p' FILE` | Filter records with the same ASCII literals and optional anchors as the awk filters. Preserve a missing final newline. |
+| `sed -n '$=' FILE` | Stream the total record count. No output on empty input. |
+| `sed -n 30,100p FILE` | One positive line number (`30p`) or an inclusive ascending range. Reads to EOF to catch errors. |
+| `sed 's/old/new/g' FILE` | Global literal substitution on bounded text. ASCII letters, digits, spaces, underscores and hyphens. Search length 1–128 bytes, replacement may be empty. |
+| `ls [DIR]` | One name per line in byte order. `-A` includes hidden names and `-a` adds `.` and `..`. Either can combine with `-1`. Root defaults to `-A`. No color or block size overrides. |
+| `find DIR [-maxdepth N] [-name PATTERN] [-type KIND] [-print]` | Physical walk, including hidden names. Use a positive depth, `f`, `d` or `l` and either order of name and type. Names allow ASCII letters, digits, spaces, `._+-` and an optional leading `*`. Use `-print0` for NUL separators. |
+| `wc -l FILE` | Also `-c`, `-lc`, `-cl` and `wc -l < FILE`. In the C or POSIX locale, `wc FILE` and `wc -w FILE` also count words. |
+| `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bytewise order on bounded text up to 1,000,000 LF bytes. `-u` also handles larger sets with repeated lines under the limits below. |
+| `uniq [-c] FILE` | Adjacent equal lines in bounded text |
+| `tr : , < FILE` | Single literal byte to byte, or the exact ASCII pairs `a-z A-Z` and `A-Z a-z`, with regular stdin. |
+| `tr -d '\r' < FILE` | Delete one literal byte or `\r`, `\n`, `\t` or `\000` from regular stdin. Ranges and character classes use native tr. |
+| `awk 'NR>=20 && NR<=40' FILE` | Extract an inclusive range. Also `NR==20,NR==40`, `NR==20` and `NR<=40`. Use positive, ascending decimal numbers without leading zeros. Optionally append `{print}`, `{print $0}` or a single field as below. |
+| `awk 'END {print $0}' FILE` | Print the last record followed by a newline, including on empty input. Also `END {print}`. |
+| `awk '{n+=NF} END {print n+0}' FILE` | Sum fields with the default space, tab and newline delimiters. Empty input prints zero. Also `{ n += NF } END { print n + 0 }`. |
+| `awk 'length($0)>120 {print NR}' FILE` | Select records longer than a byte limit. Also `length>120`. Use 0 or a positive decimal without leading zeros, up to 2,147,483,647. Supports the same actions and separators as literal filters. |
+| `awk '{if(length>max)max=length} END {print max+0}' FILE` | Maximum record length in bytes. Counts CR and excludes LF. Empty input prints zero. |
+| `awk '{n+=length($0)} END {print n+0}' FILE` | Total bytes across records, excluding LF. Empty input prints zero. |
+| `awk 'END {print NR}' FILE` | Stream record counts. Also `END{print NR}` and `END { print NR }`. Empty input prints zero. |
+| `awk '$1 == "error" {print $2}' FILE` | Compare one field (1–99) with an ASCII string that starts with a letter and contains up to 128 letters, digits, spaces, underscores or hyphens. Accepts the same actions and separators as the literal filters. |
+| `awk '/error/ {print NR}' FILE` | Print each matching line number. Use `{print NR ":" $0}` to include the matching record. |
+| `awk '/error/' FILE` | Match 1–128 ASCII letters, digits, spaces, underscores or hyphens with optional `^` and `$` anchors. Print records by default, with `{print}` or with `{print $0}`. Also supports a single field such as `/error/ {print $2}` and the field separators below. |
+| `awk '/error/ {n++} END {print n+0}' FILE` | Count matching records once each. With no matches, print zero and exit successfully. |
+| `awk '!seen[$0]++' FILE` | Emit each distinct record once in first-seen order. |
+| `awk '{print $1}' FILE` | Exact field-print form for fields 1 through 99 on bounded text. Default whitespace or a single explicit `-F` separator from colon, comma, semicolon, vertical bar, slash or equals. Both `-F:` and `-F :` work. |
+
+**Writes are standalone only.** `cp`, `mkdir` and `rm` can use terminal stdout. They never run inside `batch` or `pipe`. JUtils checks the argument list before changing any path and never replays a partially completed operation through another tool. Each write still needs its usual approval. macOS was faster for individual copies, directory creations, removals and PID checks at one job. Prefer those tools for isolated calls.
+
+**Bounded text** means at most 32 MiB with no NUL bytes. These commands can buffer the whole input per process to decide whether to delegate before emitting output. Sort also allocates a line index. Single-directory listings accept up to 65,536 selected names. Recursive walks buffer up to 32 MiB of output and descend up to 64 directory levels. They discard pending results on unsupported entries or filesystem errors before standalone fallback. Non-UTF-8 arguments and special inputs generally use native tools.
+
+**Streaming counts** in `grep`, `sed` and `awk` accept files larger than 32 MiB. They wait for EOF before printing. Standalone commands delegate on a NUL byte or a record over 32 MiB including its newline. The limit of 2,147,483,647 applies to matches for literal searches and input records for line counters. Field and byte totals delegate above 2⁵³. In C and POSIX locales explicit `grep -aF` variants treat binary data as text and skip these limits.
+
+**Filtered awk and sed output** uses the same record checks and delays writes until EOF. Non-inverted grep can stream inputs from 128 KiB when the largest possible result fits the output limit. It also streams files larger than 32 MiB. Up to 32 MiB of results can be returned, with a limit of 2,147,483,647 input records for numbered results. Numeric awk ranges buffer only the selected records, up to 32 MiB. This keeps native fallback possible even if binary data appears late in a file.
+
+**Deduplication** with `awk '!seen[$0]++'` or large `sort -u` streams complete records, retaining at most 262,144 distinct lines and 16 MiB of key bytes. Each record must fit within 32 MiB and contain no NUL. Larger sets delegate when invoked separately.
+
+### Read several forms in one call
+
+Use captured output for the fast paths. The CLI, batch, agent and `jutils_read` share the following read operations. The agent and MCP still require physical paths inside the session root.
+
+| Example | Limits and fallback |
+| --- | --- |
+| `grep -nE '^Error\|failed$' log`, `grep -F -e foo -e bar log` | One text file, up to 128 literal alternatives with optional anchors for ERE. Flags include `-n`, `-v`, `-c`, `-h` and byte-locale `-i`. Expressions such as `a.*b` use native grep. |
+| `shasum -a 256 a b` | Streams regular files through macOS CommonCrypto. Other algorithms delegate. |
+| `sed -n '10,20p;15p' log`, `sed -n -e 1p -e 3,5p log` | Decimal addresses in input order. Overlaps print once per matching command. Relative addresses delegate. |
+| `head -6 log`, `tail -1 log`, `wc -l a b` | Positive short counts without leading zeros. Multiple paths print the BSD total. |
+| `ls -t src` | Byte locale, one physical directory, no color overrides. Use standalone `ls -l` or `ls -ld` for long listings. |
+
+Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, `comm -23 left right` on sorted newline-terminated text. Uncertain forms such as timezone names and unterminated sort input on a 4 KiB boundary delegate or stop a batch. A batch never launches a fallback program.
+
+### Replace exact text with the standalone CLI
+
+Run `jutils replace notes.txt --files old.txt new.txt` or `jutils replace notes.txt < edits.json` with a JSON array such as `[{"old":"first","new":"second"}]`. Repeat `--files OLD NEW` for more pairs. All rules match the original UTF-8 text. Missing or ambiguous matches report counts and line numbers with status 1. Place `--all` after the target for all nonoverlapping matches. Links, directories, NUL bytes and overlapping edits are refused. Batch, the embedded library, the agent and MCP cannot invoke this write.
+
+On macOS the CLI refuses multiple hard links. It locks the original and temporary files, copies and checks mode, owner, group, ACL, flags and extended attributes, then exchanges the two names atomically. Identical edits keep the original inode. Supply replacement newlines exactly as wanted. Other bytes, including CRLF and a missing last newline, stay intact.
+
+The CLI verifies the displaced file against the original input. On a mismatch it swaps back and reports failure. If a further save or filesystem error prevents safe recovery, it reports the retained file path. A reader can see the proposed content before rollback. The locks are advisory. Avoid simultaneous edits from tools that ignore them. A writer with the old inode open can still write to that inode after verification and lose its edit when the last descriptor closes.
+
+### Batch short reads
+
+In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. A nonzero status stops the batch, like shell `&&`. For example, a grep with no matches returns 1. Earlier output stays visible. Commands that read stdin advance the same stream.
+
+Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An empty stage, an unsupported standalone form, or an unavailable input for that form stops the batch with status 2. Use separate invocations for Git, GNU tools, broader BSD flags or operations that require separate approvals.
+
+### Pipeline grammar
+
+```sh
+jutils pipe grep -aF needle code :: wc -l
+jutils pipe cat code :: grep -aF needle
+jutils pipe cat code :: grep -aF needle :: wc -l
+jutils pipe nl -ba code :: sed -n 40,60p
+jutils pipe cat -n code :: sed -n 40p
+```
+
+JUtils reads literal arguments without evaluating a shell. For supported regular files, it scans once. A search with no matches returns 1 on its own. A final count prints a BSD-formatted zero and returns 0.
+
+For numbered excerpts, request one positive decimal line or an ascending inclusive range without leading zeros. JUtils counts newlines in blocks, copies only the requested lines and formats their original numbers. It still reads to EOF. Binary data, records or selections over 32 MiB and possible `nl` page delimiters use native stages.
+
+In UTF-8 locales, optimized pipeline searches require valid UTF-8 text of at most 32 MiB without NUL bytes. Other searches, missing inputs and special files use native stages and the final stage’s status. Invalid shapes return 2. Keep ordinary shell pipelines for `pipefail`, per-stage statuses, option-like operands or other stages. Fused paths report midstream I/O failures directly, so their diagnostics or status can differ from a shell pipeline.
+
+### Git and agents
+
+The [JUtils skill](../.agents/skills/jutils/SKILL.md) helps Codex and Claude Code trace related symbols, inspect files and batch compatible reads. See the [command guide](agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash/blob/main/docs/guide.md#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
+
+| Agent | Example prompt |
+| --- | --- |
+| Claude Code | `/jutils Count lines containing "fn " in src/main.rs and show the first five lines.` |
+| Codex | `$jutils Trace context_row and with_sources together. Check their callers and suggest relevant tests.` |
+
+To adopt JUtils in another project, make the trusted binary available to the agent. Copy the [skill folder](../.agents/skills/jutils) to `.claude/skills/jutils` for Claude Code or `.agents/skills/jutils` for Codex. For both, keep the Codex folder and the relative symlink `.claude/skills/jutils` → `../../.agents/skills/jutils` used here. Copying the link alone leaves it without a target. Remove the project skill entries to opt out.
+
+#### Git routing
+
+| Invocation | Git executable |
+| --- | --- |
+| `jutils git ...` | Git from PATH with the original arguments |
+| `jutils apple-git ...` | Xcode Git for `status`, `diff`, `log`, `show`, `grep`, `cat-file`, `rev-parse`, `ls-files`, `ls-tree` or `blame`, optionally after `-C PATH` or `--no-pager` |
+| `jutils apple-git ...` with other global options, mutations, other commands, missing Xcode Git or `DEVELOPER_DIR` set | `/usr/bin/git` |
+
+Use `apple-git` only when `xcrun --find git` returns `/Applications/Xcode.app/Contents/Developer/usr/bin/git` and the agent permits it. See the [Git benchmarks](benchmarks.md#git-throughput) for the cost of each route. Git handles history, filters, attributes, hooks, repository discovery, index updates and errors.
+
+1. **Claude Code and Codex** — Request the exact executable and arguments in the project session. Preserve approval rules for every underlying operation. A blanket allow rule would also permit file removal, delegated Git mutations and awk programs.
+2. **JBash** — From this checkout, run `jbash -c './target/release/jutils wc -l src/main.rs'`.
+3. **RTK** — Run `LC_ALL=C rtk run ./target/release/jutils grep -aF name Cargo.toml`. Call JUtils directly when comparing exact bytes.
+4. **Rollback** — Remove your own JUtils copy and any opt-in project instructions. System binaries, PATH and global agent settings remain untouched.
+
+<details>
+<summary><strong>How the Rust paths handle data</strong></summary>
+
+Streaming normally uses 128 KiB blocks. For `head`, `tail` and numeric `sed` ranges, short reads through line 128 or from the last 128 lines use 8 KiB windows. [memchr](https://docs.rs/memchr/) selects supported SIMD implementations for byte and substring searches, including runtime AVX2 detection on Intel, baseline NEON on Apple Silicon and portable fallbacks. Search and cut retain a split record across reads, so memory can grow with the longest line.
+
+Literal substitution scans for non-overlapping matches across the file and copies the gaps directly to the output buffer. Delimited `awk` and `cut` share a byte scanner but handle missing fields differently. For adjacent duplicates, `uniq` and `sort` compare progressively larger groups of identical records, then narrow down where each run ends. For `cat -n` and `nl`, JUtils initializes a decimal counter once and advances the digits in place. Most lines need only the final digit to change.
+
+For `sort -u` and `awk '!seen[$0]++'`, JUtils looks for a repeating group of whole lines. Before skipping any copies, it checks the entire overlapping byte range, including the last line. If a single byte differs, it processes the full input span. For large blocks of interleaved names, a 2,048-slot table uses the last eight bytes to locate a candidate. Only a full byte match can skip a lookup. The table expires at the end of the block. The streaming deduplicator keeps one copy of each distinct key and preserves first appearance for awk and byte order for sort.
+
+On macOS, `ls` and `find` read directory entries in libc’s buffered order and pack file names into one allocation that grows with the listing. `ls` sorts offsets into that buffer. `find` checks the file type on each entry. Recursive searches open child directories relative to the parent descriptor without following symlinks. An unknown type during recursion triggers standalone fallback.
+
+For [file comparisons](../src/diff.rs), JUtils compares 128 KiB blocks and counts preceding lines. It keeps a window around the first difference, aligns the rest of both files at EOF and verifies the entire suffix before emitting a patch. It checks file size and modification and change times again on both open descriptors. Ambiguous alignments and edits outside the window switch to macOS diff when run standalone.
+
+For sparse matches, `awk` searches for the requested text before splitting any fields. It checks the specified field only in candidate rows and copies the requested result directly. Line numbering counts newlines across each skipped region.
+
+To locate lines longer than a limit, `awk` searches backward for the last newline within that limit. Every record up to that newline fits, so one search can skip several records. The maximum-length scan raises the limit as it encounters longer lines. Byte totals subtract the block’s newline count from its size.
+
+For deep ranges, `head`, `tail`, `sed` and `awk` count newlines in whole blocks and locate individual line breaks at the boundaries. Once an `awk` range is complete, the scanner still checks the rest of the file for binary data, oversized records and read errors. When neighboring lines frequently match in a sample, `sort` sorts repeated runs together and emits every original copy.
+
+To count empty lines, JUtils checks adjacent newline bytes in groups of 16 with NEON or SSE2. It carries the final byte across reads and counts an initial newline as an empty line.
+
+Word counting tracks the whitespace boundary between blocks and counts newlines in the same pass. The `awk` field counter uses the same scanner with its narrower set of separators. It uses NEON on ARM64, SSE2 on x86_64 and a scalar loop for remaining bytes.
+
+For anchored literals, `grep`, `sed` and `awk` find candidate rows with a substring search and check the requested boundaries. Inverted grep copies consecutive nonmatching lines together. The numbered form visits each output line. Numbered output in `grep`, `cat` and `uniq` shares one decimal formatter. It preserves BSD spacing as counts grow past the minimum field width. For case-insensitive literals of 2–64 bytes, NEON or SSE2 checks the first and last bytes of 16 possible starts together. JUtils verifies the whole candidate with ASCII case folding. A scalar path handles the remaining starts.
+
+Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
+
+</details>
+
+## Verification
+
+Run from the checkout after building `dist/jutils` with the release script.
+
+```sh
+rustup component add rustfmt clippy
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+JUTILS_AGENT="$PWD/dist/jutils-agent" cargo test --locked --test session
+JUTILS=dist/jutils DIFF_CASES=2000 cargo test --locked --test inspect --test mutations
+JUTILS=dist/jutils FUZZ=125 SEED=4903 cargo test --locked --test differential --test directory
+# On Apple Silicon, also test the standalone ARM64 executable.
+JUTILS_AGENT="$PWD/dist/jutils-agent-aarch64" cargo test --locked --test session
+JUTILS=dist/jutils-aarch64 FUZZ=10 SEED=1987 cargo test --locked --test differential --test directory
+```
+
+[Comparison tests](../tests/inspect.rs) exercise binary input, partial records, repeated lines, insertions, deletions, PID formats and concurrent readers. [Filesystem tests](../tests/mutations.rs) compare macOS output, error status, tree contents, modes, ACLs and extended attributes under a restrictive umask. They also check that compound commands reject writes.
+
+Rust tests compare word and line counts for every pair of byte values across eight block sizes. They check adjacent newline counts against a scalar loop at every vector alignment, including short reads and dense inputs. They compare folded searches with a scalar reference at every supported literal length and across 65 alignments. They exhaustively check short inputs from a four-byte alphabet and inject read and write failures. The [directory tests](../tests/directory.rs) check traversal order, hidden entries, broken links, permission errors, symlink cycles and a directory move between reads. Generated paths exercise BSD basename and dirname behavior. Numbered excerpts cover page breaks across reads and transitions past six digits. The counter tests check every decimal width up to 20 digits. Deduplication tests include paths with matching suffixes, mutations at block boundaries and partial final repetitions. The [differential suite](../tests/differential.rs) compares output bytes, diagnostics and status, exercises generated binary and malformed inputs, Unicode, long records, permissions, symlinks, native fallback, real temporary Git repositories, pipeline errors, batch ordering, early exits, SIMD block boundaries, repeated sort keys, unterminated duplicates, anchored matches, record ranges, byte lengths, field totals, the 32 MiB limit, word boundaries across reads, case folding, inverted matches, incomplete final columns, octal tail counts, byte ranges, deletion escapes, count padding and concurrent readers. Increase `FUZZ` or change `SEED` for additional reproducible cases. These tests sample compatibility and cannot certify every BSD flag or filesystem race.
+
+### Check all three tools together
+
+The [agent stress test](../tests/agent_stack.rs) queues 100 isolated workflows through the JTerm job runner, each with a private JBash session. It checks JCore reads on both sides of an atomic file replacement, rejects a symlink outside each project, verifies CLI output and checks every dependent result and private log. The test passed at file descriptor limits of 64, 128, 256, 1,024 and 4,096 on the M4. JTerm adjusts simultaneous job count to the available descriptors. Choose trusted builds and adjust paths for your checkouts.
+
+```sh
+JUTILS="$PWD/dist/jutils" JCORE="$PWD/dist/libjcore.dylib" \
+  JBASH="$PWD/../JBash/target/universal/jbash" JTERM_JOBS="$PWD/../JTerm/.build/jterm-jobs" \
+  cargo test --locked --test agent_stack -- --ignored
+```
+
+To repeat the descriptor checks, run the compiled test harness in a subshell so each limit applies only to that run. Set `JUTILS`, `JCORE`, `JBASH` and `JTERM_JOBS` as exported absolute paths first. These commands require `jq`.
+
+```sh
+suite=$(cargo test --locked --test agent_stack --no-run --message-format=json | \
+  jq -r 'select(.executable and .target.name=="agent_stack") | .executable')
+for limit in 64 128 256 1024 4096; do
+  (ulimit -n "$limit" && "$suite" --ignored) || break
+done
+```
+
+[Session regressions](../tests/session.rs) exercise code lookups and listings under a 24-descriptor limit, invalid frames, mixed successes and failures, type changes and unresolved Git merges. See the [large-reply memory check](worker.md#large-replies) for the peak RSS experiment.
+
+With a logged-in Mac desktop and trusted builds of [JTerm](https://github.com/JudeMurphy/JTerm) and [JBash](https://github.com/JudeMurphy/JBash), run this optional check from the JUtils root. Adjust the two paths for your checkouts.
+
+```sh
+JUTILS=dist/jutils JTERM_APP=../JTerm/.build/JTerm.app JBASH=../JBash/target/universal/jbash \
+  cargo test --locked --test mac_suite -- --ignored
+```
+
+The [test](../tests/mac_suite.rs) opens a temporary copy of JTerm with isolated startup files. It runs JBash on a real PTY, checks pathname expansion, a `case` filter, string appends, substring expansion, pattern trimming and array slicing, then verifies the exact bytes of a 16-command JUtils batch including field selection, line numbers and length filters. It leaves the original app and shell configuration in place.
+
+---
+
+<p align="center">
+  <a href="https://github.com/JudeMurphy">Jude Murphy</a> &nbsp; / &nbsp;
+  <a href="https://github.com/JudeMurphy/JTerm">JTerm</a> ·
+  <a href="https://github.com/JudeMurphy/JBash">JBash</a> ·
+  <strong>JUtils</strong>
+</p>

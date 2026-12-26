@@ -38,7 +38,7 @@ JBash automatically fuses eligible captured pipelines such as `jbash -c 'cat REA
 
 Use the shell's own `pwd`, `cd`, `command -v`, `test` and globbing for shell state or a single check. A batch becomes useful when several external reads can share stdout. Use `git ls-files` for tracked files and `git ls-tree` for committed contents. A physical `find` can visit ignored files and untracked build outputs.
 
-Run `cp`, `mkdir` and `rm` separately with the exact approved flags and paths. The [standalone forms](../README.md#compatibility) can modify files. Never combine them with read-only batches or replay a failed sequence automatically.
+Run `cp`, `mkdir` and `rm` separately with the exact approved flags and paths. The [standalone forms](guide.md#compatibility) can modify files. Never combine them with read-only batches or replay a failed sequence automatically.
 
 Keep `du`, `df`, `file`, `jq`, compilers, package managers and tests with their own implementations. Preserve environment, approvals and working directory for writes, network access and any command that may run project code. Never feed a filename list into a shell as source. For arbitrary names, keep NUL separators end to end.
 

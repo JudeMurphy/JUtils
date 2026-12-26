@@ -2,6 +2,8 @@
 use crate::{JOBS, cases::*};
 use std::{collections::HashMap, fmt::Write, fs, io, path::Path};
 
+const REPORT: &str = "docs/benchmarks.md";
+
 #[derive(Clone, Copy)]
 struct Row {
     rate: f64,
@@ -71,7 +73,7 @@ fn value(v: f64) -> String {
 }
 
 fn table(readme: &mut String, heading: &str, rows: &str) -> io::Result<()> {
-    let bad = || io::Error::other(format!("missing README table for {heading}"));
+    let bad = || io::Error::other(format!("missing benchmark table for {heading}"));
     let title = if heading.is_empty() {
         0
     } else {
@@ -406,9 +408,9 @@ fn generate(root: &Path, mut readme: String) -> io::Result<(String, String)> {
     }
     let image = readme
         .lines()
-        .find(|line| line.starts_with("![") && line.ends_with("](bench/counts.svg)"))
-        .ok_or_else(|| io::Error::other("missing README counts chart"))?;
-    readme = readme.replacen(image, &format!("![{description}](bench/counts.svg)"), 1);
+        .find(|line| line.starts_with("![") && line.ends_with("](../bench/counts.svg)"))
+        .ok_or_else(|| io::Error::other("missing benchmark counts chart"))?;
+    readme = readme.replacen(image, &format!("![{description}](../bench/counts.svg)"), 1);
     Ok((readme, chart(&bars, &description, &panels)))
 }
 
@@ -612,7 +614,7 @@ fn sessions(readme: &mut String, root: &Path) -> io::Result<String> {
 }
 
 pub fn render(root: &Path) -> io::Result<()> {
-    let path = root.join("README.md");
+    let path = root.join(REPORT);
     let (mut doc, svg) = generate(root, fs::read_to_string(&path)?)?;
     let agent = sessions(&mut doc, root)?;
     fs::write(root.join("bench/sessions.svg"), agent)?;
@@ -623,7 +625,7 @@ pub fn render(root: &Path) -> io::Result<()> {
 #[test]
 fn published_results_match_csv() {
     let root = Path::new(crate::ROOT);
-    let doc = fs::read_to_string(root.join("README.md")).unwrap();
+    let doc = fs::read_to_string(root.join(REPORT)).unwrap();
     let (mut rendered, svg) = generate(root, doc.clone()).unwrap();
     let agent = sessions(&mut rendered, root).unwrap();
     assert_eq!(

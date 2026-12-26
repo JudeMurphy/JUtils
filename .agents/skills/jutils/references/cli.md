@@ -28,7 +28,7 @@ Use `rg -nF` in a batch for one explicit, unconfigured text file. A standalone p
 | Identify lines longer than 120 bytes | `awk 'length($0)>120 {print NR}' report.txt` in C locale. Excludes LF and counts CR. |
 | Deduplicate paths | `awk '!seen[$0]++' paths.txt` preserves first occurrence, `sort -u paths.txt` sorts and `uniq -c paths.txt` counts adjacent runs. |
 
-Keep data out of awk programs and shell source. Use plain positive decimal line numbers without leading zeros. Prefer standalone tools for complex regular expressions, unusual operands or data that may need fallback. For the exact flag and size limits see the [command matrix](https://github.com/JudeMurphy/JUtils#compatibility).
+Keep data out of awk programs and shell source. Use plain positive decimal line numbers without leading zeros. Prefer standalone tools for complex regular expressions, unusual operands or data that may need fallback. For the exact flag and size limits see the [command matrix](https://github.com/JudeMurphy/JUtils/blob/main/docs/guide.md#compatibility).
 
 ## Keep delegation explicit
 

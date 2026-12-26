@@ -14,7 +14,7 @@ On this M4 MacBook Air, both modes proposed all four expected edits. Requiring `
 
 ## Reproduce
 
-Use an already trusted checkout, an authenticated Codex CLI and the [release build](../README.md#build-and-use) at `dist/jutils-agent`. From the repository root run the offline tests first. The second command starts eight live sessions on your account and may incur charges.
+Use an already trusted checkout, an authenticated Codex CLI and the [release build](guide.md#build-and-use) at `dist/jutils-agent`. From the repository root run the offline tests first. The second command starts eight live sessions on your account and may incur charges.
 
 ```sh
 cargo test --locked --example agent_tasks

@@ -6,7 +6,7 @@ The process inherits its caller’s user and sandbox. `--root` selects a working
 
 ## Codex and Claude Code
 
-Build the [universal binaries](../README.md#build-and-use) and set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits any configuration. In MCP mode the worker accepts no Git, shell or filesystem mutation requests.
+Build the [universal binaries](guide.md#build-and-use) and set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits any configuration. In MCP mode the worker accepts no Git, shell or filesystem mutation requests.
 
 For [Codex project configuration](https://developers.openai.com/codex/mcp/), add this entry to the trusted project's `.codex/config.toml` if you choose to enable it.
 
@@ -82,7 +82,7 @@ The worker accepts up to 128 reads per 64 KiB line including the newline. Each r
 | Count literal matches | `["grep","-Fc","TODO","src/main.rs"]` |
 | Compare two files | `["diff","-u","old.rs","new.rs"]` |
 
-Named-file operations use the supported [Rust forms](../README.md#compatibility) of `head`, `tail`, `cat`, `nl`, `sed`, `grep`, `rg`, `wc`, `cut`, `awk`, `sort`, `uniq` and `diff`. Lexical `basename` and `dirname` are available too. Use relative physical paths. The worker rejects absolute file operands, parent traversal and symlinks in any component of a file read. It does not interpret shell strings, run arbitrary awk programs or read file data from stdin.
+Named-file operations use the supported [Rust forms](guide.md#compatibility) of `head`, `tail`, `cat`, `nl`, `sed`, `grep`, `rg`, `wc`, `cut`, `awk`, `sort`, `uniq` and `diff`. Lexical `basename` and `dirname` are available too. Use relative physical paths. The worker rejects absolute file operands, parent traversal and symlinks in any component of a file read. It does not interpret shell strings, run arbitrary awk programs or read file data from stdin.
 
 ### Repository index
 
@@ -161,7 +161,7 @@ The [C header](../include/jcore.h) describes the Rust library in `dist/libjcore.
 
 The stdio writer streams JSON through a 64 KiB buffer. In [five paired runs](../bench/m4-session-memory.csv) on an M4 MacBook Air with macOS 26.6.2, median maximum RSS for the raw protocol fell from 19.72 MiB at `29aa256` to 4.75 MiB. This stress case repeats a 256 KiB NUL file eight times. The 2 MiB of payload expands to about 12 MiB of JSON. Both builds emitted the same SHA-256 digest of `f28d9accbc40d7ea8a6e3ea85ae1be211c81bdd64b1175a1f23439ba9e7c1572`.
 
-Use each [universal build](../README.md#build-and-use) in turn and alternate the order across five pairs. Read the maximum resident set size in bytes from macOS `time`.
+Use each [universal build](guide.md#build-and-use) in turn and alternate the order across five pairs. Read the maximum resident set size in bytes from macOS `time`.
 
 ```sh
 mkdir -p target/reply-test
