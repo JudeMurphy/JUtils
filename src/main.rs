@@ -95,13 +95,7 @@ mod recursive {
     }
 
     // BSD grep visits each directory in readdir order, descending immediately.
-    fn walk(
-        root: &Path,
-        suffix: &str,
-        paths: &mut Vec<PathBuf>,
-        depth: usize,
-        devfs: u64,
-    ) -> Option<()> {
+    fn walk(root: &Path, suffix: &str, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
         if depth > 128 {
             return None;
         }
@@ -109,10 +103,10 @@ mod recursive {
             let entry = entry.ok()?;
             let kind = entry.file_type().ok()?;
             if kind.is_dir() {
-                if entry.metadata().ok()?.dev() == devfs {
+                if crate::files::on_devfs(&entry.metadata().ok()?)? {
                     return None;
                 }
-                walk(&entry.path(), suffix, paths, depth + 1, devfs)?;
+                walk(&entry.path(), suffix, paths, depth + 1)?;
             } else if kind.is_file() {
                 let path = entry.path();
                 if path
@@ -313,10 +307,7 @@ mod recursive {
         }
         let mut paths = Vec::new();
         let meta = fs::symlink_metadata(root).ok()?;
-        // A devfs descriptor can look regular but opening it shares the caller's offset.
-        // Reject the filesystem before reading, including relative names from /dev/fd.
-        let devfs = fs::metadata("/dev/fd").ok()?.dev();
-        if meta.dev() == devfs {
+        if crate::files::on_devfs(&meta)? {
             return None;
         }
         // A nonblocking descriptor lock needs no side file and dies with the process.
@@ -324,7 +315,7 @@ mod recursive {
         if meta.is_dir() {
             admission = fs::File::open(std::env::current_exe().ok()?).ok()?;
             admission.try_lock().ok()?;
-            walk(Path::new(root), suffix, &mut paths, 0, devfs)?;
+            walk(Path::new(root), suffix, &mut paths, 0)?;
         } else if meta.is_file() && args.len() == 3 {
             // Recursive grep prints the path even for one explicit file.
             paths.push(PathBuf::from(root));
@@ -750,6 +741,54 @@ fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode 
     }
 }
 
+// Only a regular descriptor can delegate a batch stage. Never forward arbitrary
+// scripts or options (e.g. sed w, sort -o or a second filename for uniq).
+#[cfg(target_os = "macos")]
+fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
+    use std::os::unix::process::ExitStatusExt;
+    let (&path, opts) = args.split_last()?;
+    if path.starts_with(['-', '+']) {
+        return None;
+    }
+    match (tool, opts) {
+        ("cat", [] | ["-n"])
+        | ("wc", [] | ["-l" | "-c" | "-lc" | "-cl" | "-w"])
+        | ("sort", [] | ["-r" | "-u"])
+        | ("uniq", [] | ["-c"])
+        | ("nl", [] | ["-ba"] | ["-b", "a"])
+        | ("rev" | "head" | "tail", [])
+        | ("sed", ["-n", "$p" | "$="]) => (),
+        ("grep", [flags @ .., needle])
+            if !needle.starts_with('-')
+                && env::var_os("GREP_OPTIONS").is_none()
+                && (records::grep_flag(flags)?.contains('F') || records::literal(needle)) => {}
+        ("sed", ["-n", range]) => {
+            files::sed_range(range)?;
+        }
+        ("head" | "tail", [short]) => {
+            files::number(short.strip_prefix('-')?)?;
+        }
+        ("head" | "tail", ["-c" | "-n", count]) => {
+            files::number(count)?;
+        }
+        ("cut", flags) => {
+            records::cut_input(flags, io::empty(), &mut io::sink())?.ok()?;
+        }
+        _ => return None,
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || !files::on_devfs(&meta)? {
+        return None;
+    }
+    let dir = if tool == "cat" { "/bin" } else { "/usr/bin" };
+    let program = format!("{dir}/{tool}");
+    Some(Command::new(program).args(args).status().map(|status| {
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8
+    }))
+}
+
 // Each stage opens its inputs afresh. Never pass a batch operand to a shell.
 fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
     for (i, stage) in args.split(|s| *s == ":::").enumerate() {
@@ -762,6 +801,8 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
         } else {
             files::run(tool, argv, c, out)
         };
+        #[cfg(target_os = "macos")]
+        let result = result.or_else(|| descriptor_stage(tool, argv));
         let Some(status) = result else {
             eprintln!(
                 "jutils: batch stage {} unavailable, run this command separately",

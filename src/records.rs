@@ -94,19 +94,11 @@ pub(crate) fn run_retaining_grep(
             )
         }
         ("grep", [options @ .., needle, path]) => {
-            let flag = match options {
-                [] => "",
-                ["-n", "-F"] | ["-F", "-n"] => "-nF",
-                [
-                    flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF"
-                    | "-v" | "-vc" | "-cv" | "-vn" | "-nv" | "-Fv" | "-vF" | "-c" | "-n"
-                    | "-i" | "-in" | "-ni" | "-ic" | "-ci" | "-x" | "-nx" | "-xn" | "-xc"
-                    | "-cx" | "-Fx" | "-xF" | "-Fxn" | "-Fnx" | "-Fxc" | "-Fcx"),
-                ] => *flag,
-                _ if snapshot.is_none() && (c || crate::EMBEDDED || utf8_locale()) => {
+            let Some(flag) = grep_flag(options) else {
+                if snapshot.is_none() && (c || crate::EMBEDDED || utf8_locale()) {
                     return crate::alternatives::run(args, out, c, original);
                 }
-                _ => return None,
+                return None;
             };
             let ignore_case = flag.contains('i');
             let mut search = Search {
@@ -654,7 +646,21 @@ fn cut(input: impl Read, sep: u8, field: usize, out: &mut impl Write) -> io::Res
     Ok(0)
 }
 
-fn literal(s: &str) -> bool {
+pub(crate) fn grep_flag<'a>(options: &[&'a str]) -> Option<&'a str> {
+    Some(match options {
+        [] => "",
+        ["-n", "-F"] | ["-F", "-n"] => "-nF",
+        [
+            flag @ ("-aF" | "-Fa" | "-aFn" | "-aFc" | "-F" | "-Fn" | "-Fc" | "-nF" | "-cF" | "-v"
+            | "-vc" | "-cv" | "-vn" | "-nv" | "-Fv" | "-vF" | "-c" | "-n" | "-i" | "-in"
+            | "-ni" | "-ic" | "-ci" | "-x" | "-nx" | "-xn" | "-xc" | "-cx" | "-Fx" | "-xF"
+            | "-Fxn" | "-Fnx" | "-Fxc" | "-Fcx"),
+        ] => *flag,
+        _ => return None,
+    })
+}
+
+pub(crate) fn literal(s: &str) -> bool {
     s.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
 }

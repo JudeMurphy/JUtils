@@ -879,6 +879,64 @@ fn automatic_fast_paths() {
     expect(c.j(&["batch", "cut", "-c", "1", "in"]), 2, b"");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn descriptor_alias_at_parallel_threshold_respects_the_shared_offset() {
+    use std::io::{Seek, SeekFrom};
+    let c = Case::new();
+    let mut line = [b'x'; 128];
+    line[127] = b'\n';
+    let mut data = line.repeat(1 << 15);
+    data[..4].copy_from_slice(b"hit\n");
+    c.put(data);
+    symlink("/dev/fd/0", c.dir.path().join("alias")).unwrap();
+    symlink("/dev/fd", c.dir.path().join("fds")).unwrap();
+    let mut file = File::open(&c.file).unwrap();
+    let mut check = |skip, flags, path, runs| {
+        let mut series = |mut cmd: Command| {
+            file.seek(SeekFrom::Start(skip)).unwrap();
+            cmd.args([flags, "hit", path])
+                .stdin(file.try_clone().unwrap());
+            (0..runs)
+                .map(|_| (run(&mut cmd), file.stream_position().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let mut cmd = c.command(&c.bin);
+        cmd.arg("grep");
+        (series(cmd), series(c.command("/usr/bin/grep")))
+    };
+    let (numbered, want_numbered) = check(4, "-nF", "alias", 1);
+    let (counts, want_counts) = check(0, "-cF", "fds/0", 2);
+    assert_eq!((numbered, counts), (want_numbered, want_counts));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn descriptor_batch_reads_once_and_rejects_write_options() {
+    let c = Case::new();
+    c.put("first\nsecond\n");
+    symlink("/dev/fd/0", c.dir.path().join("alias")).unwrap();
+    let read = [
+        "batch",
+        "head",
+        "-n",
+        "1",
+        "alias",
+        ":::",
+        "cat",
+        "/dev/stdin",
+    ];
+    expect(c.invoke(&read, false, true), 0, b"first\nsecond\n");
+    for stage in [
+        &["sed", "-n", "w created", "alias"][..],
+        &["sort", "-o", "created", "alias"],
+        &["uniq", "alias", "created"],
+    ] {
+        expect(c.invoke(&[&["batch"], stage].concat(), false, true), 2, b"");
+        assert!(!c.dir.path().join("created").exists());
+    }
+}
+
 #[test]
 fn batch() {
     let c = Case::new();

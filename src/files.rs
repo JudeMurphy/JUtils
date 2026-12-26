@@ -15,6 +15,20 @@ pub fn regular(path: &str) -> Option<File> {
     regular_info(path).map(|(file, _)| file)
 }
 
+// A devfs alias can stat as a regular file but opening it shares the caller's offset.
+#[cfg(target_os = "macos")]
+pub(crate) fn on_devfs(meta: &fs::Metadata) -> Option<bool> {
+    static DEVICE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let dev = match DEVICE.get() {
+        Some(&dev) => dev,
+        None => {
+            let id = fs::metadata("/dev/fd").ok()?.dev();
+            *DEVICE.get_or_init(|| id)
+        }
+    };
+    Some(meta.dev() == dev)
+}
+
 pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
     if path.starts_with(['-', '+']) || path.starts_with("/dev/") {
         return None;
@@ -39,11 +53,18 @@ pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
         }
         #[cfg(not(target_os = "macos"))]
         return None;
-    } else if crate::EMBEDDED {
-        if !fs::symlink_metadata(path).ok()?.is_file() {
-            return None;
-        }
-    } else if !fs::metadata(path).ok()?.is_file() {
+    }
+    let input = if crate::EMBEDDED || crate::SESSION {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    }
+    .ok()?;
+    if !input.is_file() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if on_devfs(&input)? {
         return None;
     }
     let file = OpenOptions::new()
