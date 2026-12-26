@@ -986,7 +986,10 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             if out.flush().is_err() {
                 return code;
             }
-            eprintln!("jutils: batch stage {} ({tool}) returned non-zero", i + 1);
+            // A single stage keeps the exact stderr of its tool.
+            if args.contains(&":::") {
+                eprintln!("jutils: batch stage {} ({tool}) returned non-zero", i + 1);
+            }
             first.get_or_insert(code);
         }
     }

@@ -324,6 +324,16 @@ fn same(args: &[&str], got: Output, want: Output) {
         panic!("mismatch on {args:?}");
     }
 }
+/// A batch that goes on after `stage` missed, names it and returns 1.
+fn expect_miss(result: Output, stage: &str, bytes: &[u8]) {
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{err}");
+    assert_eq!(
+        err,
+        format!("jutils: batch stage {stage} returned non-zero\n")
+    );
+    assert!(result.stdout == bytes, "output differs");
+}
 fn expect(result: Output, status: i32, bytes: &[u8]) {
     assert_eq!(
         result.status.code(),
@@ -838,10 +848,10 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
         }
     }
     c.put("\n\n");
-    expect(
+    expect_miss(
         c.j(&["batch", "grep", "-c", ".", "in", ":::", "cat", "in"]),
-        1,
-        b"0\n",
+        "1 (grep)",
+        b"0\n\n\n",
     );
     let mut cmd = c.command(&c.bin);
     cmd.args(["batch", "awk", "END {print NR}", "in"])
@@ -999,8 +1009,10 @@ fn batch_descriptor_forms_keep_stage_order_and_cursor() {
             };
             let (mut want, pos) = read(&mut native);
             want.stdout.splice(..0, b"begin-".iter().copied());
-            if want.status.success() {
-                want.stdout.extend_from_slice(b"-END\n");
+            want.stdout.extend_from_slice(b"-END\n");
+            if !want.status.success() {
+                let note = format!("jutils: batch stage 2 ({}) returned non-zero\n", stage[0]);
+                want.stderr.extend_from_slice(note.as_bytes());
             }
             if read(&mut batch) != (want, pos) {
                 failures.push((stage, offset));
@@ -1070,12 +1082,21 @@ fn batch() {
         0,
         b"a:one\na:last       2\n",
     );
-    expect(
+    expect_miss(
         c.j(&[
             "batch", "cat", "in", ":::", "grep", "-aF", "absent", "in", ":::", "cat", "in",
         ]),
-        1,
-        payload,
+        "2 (grep)",
+        &payload.repeat(2),
+    );
+    // A missing file is reported by the tool itself.
+    let r = c.j(&["batch", "cat", "absent", ":::", "cat", "in"]);
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!((r.status.code(), &r.stdout[..]), (Some(1), &payload[..]));
+    assert!(err.starts_with("cat: absent: No such file"), "{err}");
+    assert!(
+        err.ends_with("batch stage 1 (cat) returned non-zero\n"),
+        "{err}"
     );
     c.fast_on_file(&["grep", "-c", "a.*"]);
     let literal = "a file; echo literal";
@@ -1093,7 +1114,6 @@ fn batch() {
         &["sed", "s/./z/g", "in"],
         &["sed", "s/a/&&/g", "in"],
         &["awk", "-F", "[: ]", "{print $2}", "in"],
-        &["cat", "absent"],
         &["batch", "cat", "in"],
     ] {
         expect(
