@@ -443,8 +443,15 @@ fn newline_pairs(buf: &[u8], mut prev: bool) -> (usize, usize) {
 }
 
 fn record_count(tool: &str, f: impl Read, rows: Rows, out: &mut impl Write) -> Outcome {
+    count_rows(tool, f, rows, false, out)
+}
+
+fn count_rows(tool: &str, f: impl Read, rows: Rows, utf8: bool, out: &mut impl Write) -> Outcome {
     let (mut lines, mut empty, mut partial) = (0, 0, false);
-    match checked_blocks(f, true, |buf| {
+    let visit = |buf: &[u8]| {
+        if utf8 && std::str::from_utf8(buf).is_err() {
+            return Ok(false);
+        }
         if matches!(rows, Rows::All) {
             lines += memchr_iter(b'\n', buf).count();
         } else {
@@ -454,9 +461,17 @@ fn record_count(tool: &str, f: impl Read, rows: Rows, out: &mut impl Write) -> O
         }
         partial = !buf.ends_with(b"\n");
         Ok(true)
-    }) {
+    };
+    // Complete records cannot tear a scalar even when a read splits its bytes.
+    let valid = if utf8 {
+        scan_chunks(f, true, visit)
+    } else {
+        checked_blocks(f, true, visit)
+    };
+    match valid {
         Ok(true) => (),
         Ok(false) => return None,
+        Err(_) if utf8 => return None,
         Err(e) => return Some(Err(e)),
     }
     let total = lines + usize::from(partial);
@@ -1221,9 +1236,10 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         }
         libc::freelocale(locale);
     }
-    let data = text(regular(path)?)?;
-    std::str::from_utf8(&data).ok()?;
+    let file = regular(path)?;
     if let Some((from, to)) = replacement {
+        let data = text(file)?;
+        std::str::from_utf8(&data).ok()?;
         return Some(substitute(&data, from, to, out));
     }
     let rows = if opts == ["-c", "."] {
@@ -1231,7 +1247,7 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
     } else {
         Rows::All
     };
-    record_count(tool, &data[..], rows, out)
+    count_rows(tool, file, rows, true, out)
 }
 
 fn substitute(data: &[u8], from: &str, to: &str, out: &mut impl Write) -> io::Result<u8> {

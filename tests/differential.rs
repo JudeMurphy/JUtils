@@ -1620,6 +1620,13 @@ fn counts_stream_across_files_larger_than_the_text_limit() {
     ] {
         c.fast_on_file(cmd);
     }
+    expect(
+        run(c.command(&c.bin)
+            .env("LC_ALL", "en_US.UTF-8")
+            .args(["batch", "grep", "-c", ".", "in"])),
+        0,
+        b"800002\n",
+    );
     // One NUL in the final block invalidates a count without leaking a prefix.
     data.push(0);
     c.put(data);
