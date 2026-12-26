@@ -95,7 +95,13 @@ mod recursive {
     }
 
     // BSD grep visits each directory in readdir order, descending immediately.
-    fn walk(root: &Path, suffix: &str, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
+    fn walk(
+        root: &Path,
+        suffix: &str,
+        paths: &mut Vec<PathBuf>,
+        depth: usize,
+        devfs: u64,
+    ) -> Option<()> {
         if depth > 128 {
             return None;
         }
@@ -103,7 +109,10 @@ mod recursive {
             let entry = entry.ok()?;
             let kind = entry.file_type().ok()?;
             if kind.is_dir() {
-                walk(&entry.path(), suffix, paths, depth + 1)?;
+                if entry.metadata().ok()?.dev() == devfs {
+                    return None;
+                }
+                walk(&entry.path(), suffix, paths, depth + 1, devfs)?;
             } else if kind.is_file() {
                 let path = entry.path();
                 if path
@@ -304,12 +313,18 @@ mod recursive {
         }
         let mut paths = Vec::new();
         let meta = fs::symlink_metadata(root).ok()?;
+        // A devfs descriptor can look regular but opening it shares the caller's offset.
+        // Reject the filesystem before reading, including relative names from /dev/fd.
+        let devfs = fs::metadata("/dev/fd").ok()?.dev();
+        if meta.dev() == devfs {
+            return None;
+        }
         // A nonblocking descriptor lock needs no side file and dies with the process.
         let admission;
         if meta.is_dir() {
             admission = fs::File::open(std::env::current_exe().ok()?).ok()?;
             admission.try_lock().ok()?;
-            walk(Path::new(root), suffix, &mut paths, 0)?;
+            walk(Path::new(root), suffix, &mut paths, 0, devfs)?;
         } else if meta.is_file() && args.len() == 3 {
             // Recursive grep prints the path even for one explicit file.
             paths.push(PathBuf::from(root));

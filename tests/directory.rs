@@ -338,3 +338,57 @@ fn recursive_writers_preserve_append_and_shared_offsets() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recursive_descriptor_preserves_matches_and_shared_offset() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut input = tempfile::tempfile().unwrap();
+    let mut log = tempfile::tempfile().unwrap();
+    let mut failures = Vec::new();
+    for (path, flag, offset, redirected) in [
+        ("/dev/fd/0", "-rnF", 4, true),
+        ("./0", "-rlF", 0, false),
+        ("/dev//fd/0", "-rnF", 0, true),
+    ] {
+        input.rewind().unwrap();
+        input.set_len(0).unwrap();
+        if offset != 0 {
+            input.write_all(b"aaa\nhit first\nhit second\n").unwrap();
+        } else if flag == "-rlF" {
+            // Native grep stops after the first input block.
+            input.write_all(b"hit\n").unwrap();
+            input.set_len(640_000).unwrap();
+        } else {
+            // A single matched line that exceeds the output staging budget.
+            input.write_all(b"hit").unwrap();
+            input.write_all(&vec![b'x'; 2 << 20]).unwrap();
+        }
+        let mut run = |cmd: &mut Command| {
+            input.seek(SeekFrom::Start(offset)).unwrap();
+            cmd.current_dir("/dev/fd")
+                .env("LC_ALL", "C")
+                .args([flag, "hit", path])
+                .stdin(input.try_clone().unwrap());
+            if redirected {
+                log.rewind().unwrap();
+                log.set_len(0).unwrap();
+                cmd.stdout(log.try_clone().unwrap())
+                    .stderr(log.try_clone().unwrap());
+            }
+            let mut result = cmd.output().unwrap();
+            if redirected {
+                log.rewind().unwrap();
+                log.read_to_end(&mut result.stdout).unwrap();
+            }
+            (result, input.stream_position().unwrap())
+        };
+        let want = run(&mut Command::new("/usr/bin/grep"));
+        let got = run(Command::new(env!("CARGO_BIN_EXE_jutils")).arg("grep"));
+        assert!(want.0.status.success());
+        if got != want {
+            failures.push((path, got.0.status, got.0.stdout.len(), got.1, want.1));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
