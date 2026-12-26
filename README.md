@@ -87,7 +87,7 @@ Speed is one half, measured [below](#how-it-compares). The other half is work th
 |**Answers as JSON**|`understand` and the worker|ripgrep with `--json`|
 |**Reads without a shell**|Read-only MCP server|None|
 
-**Where they win:** ripgrep and GNU grep searched thousands of small files faster than `search-many`, and both take full regular expressions. They also run on Linux, JUtils only on macOS.
+**Where they win:** ripgrep and GNU grep take full regular expressions, and they run on Linux too, JUtils only on macOS. In a folder of thousands of small files, ripgrep is about as fast as `search-many`.
 
 ## How it compares
 
@@ -210,7 +210,7 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 ```
 
 ## Limits
-- `search-many`, measured under “Search 4,096 files”, was slower than GNU grep, macOS grep and ripgrep. It also leaves out files that Git ignores. If you want every file, `jutils grep -rnF` took 140 ms in the same run, level with ripgrep (159 ms) and GNU grep (143 ms).
+- `search-many`, measured under “Search 4,096 files”, had a higher median than ripgrep (85 and 75 ms). ripgrep won 20 of 31 rounds, too few to count as faster by our rule. `search-many` also leaves out files that Git ignores. If you want every file, `jutils grep -rnF` took 81 ms in the same run.
 - macOS head reads the first line faster, by about 2 ms.
 - Unsupported forms may call the system utility. A batch only reads: it takes `git status`, `diff`, `log`, `show` and `rev-parse`, but no scripts and no commands that write.
 - In a batch, uncommitted changes inside a Git submodule are left out without a message. A changed file that needs a clean filter, such as Git LFS, is an error. Use plain Git for both.
