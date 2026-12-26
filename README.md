@@ -2,7 +2,7 @@
 
 **The file commands you already know, rebuilt in Rust for speed on macOS.** Same input, same output, checked byte for byte.
 
-Get [21 numbered lines from the middle of a 32 MiB log](bench/utility-results.json#L64): **JUtils 11 ms** · uutils 60 ms · GNU 168 ms · macOS 1,488 ms
+Get [21 numbered lines from the middle of a 32 MiB log](bench/utility-results.json#L64): **JUtils 9.5 ms** · uutils 38 ms · GNU 99 ms · macOS 1,101 ms
 
 JUtils numbers only the lines you ask for. With macOS and GNU, `cat -n` numbers the whole log first.
 
@@ -99,37 +99,37 @@ macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **11** | **90** | **Fastest** |
-| macOS | 1,488 | 0.7 | 134× slower |
-| GNU | 168 | 5.9 | 15× slower |
-| uutils | 60 | 17 | 5.4× slower |
+| **JUtils** | **9.5** | **106** | **Fastest** |
+| macOS | 1,101 | 0.9 | 116× slower |
+| GNU | 99 | 10 | 10× slower |
+| uutils | 38 | 27 | 4.0× slower |
 
 ### [Search 4,096 files](bench/utility-results.json#L183)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **243** | **4.1** | Not first |
-| macOS | 166 | 6.0 | 1.5× faster |
-| GNU | 143 | 7.0 | 1.7× faster |
-| ripgrep | 159 | 6.3 | 1.5× faster |
+| **JUtils** | **85** | **12** | Tied |
+| macOS | 156 | 6.4 | 1.8× slower |
+| GNU | 125 | 8.0 | 1.5× slower |
+| ripgrep | 75 | 13 | tie |
 
 ### [Sort 262,144 paths, keep unique ones](bench/utility-results.json#L98)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **12** | **85** | **Fastest** |
-| macOS | 56 | 18 | 4.7× slower |
-| GNU | 32 | 31 | 2.7× slower |
-| uutils | 50 | 20 | 4.2× slower |
+| **JUtils** | **7.5** | **134** | **Fastest** |
+| macOS | 48 | 21 | 6.4× slower |
+| GNU | 24 | 42 | 3.2× slower |
+| uutils | 33 | 30 | 4.4× slower |
 
 ### [Count matches in a 32 MiB log](bench/utility-results.json#L149)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **10** | **99** | Tied |
-| macOS | 40 | 25 | 4.0× slower |
-| GNU | 10 | 96 | tie |
-| ripgrep | 12 | 83 | 1.2× slower |
+| **JUtils** | **9.1** | **110** | Tied |
+| macOS | 42 | 24 | 4.6× slower |
+| GNU | 12 | 83 | 1.3× slower |
+| ripgrep | 12 | 83 | tie |
 
 <details>
 <summary><strong>Six more tasks, including the one macOS wins</strong></summary>
@@ -138,63 +138,63 @@ macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **12** | **82** | **Fastest** |
-| macOS | 69 | 15 | 5.6× slower |
-| GNU | 69 | 15 | 5.6× slower |
-| uutils | 62 | 16 | 5.1× slower |
+| **JUtils** | **11** | **95** | **Fastest** |
+| macOS | 59 | 17 | 5.7× slower |
+| GNU | 63 | 16 | 6.0× slower |
+| uutils | 55 | 18 | 5.3× slower |
 
 ### [Count all lines](bench/utility-results.json#L115)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **15** | **68** | **Fastest** |
-| macOS | 44 | 23 | 3.0× slower |
-| GNU | 19 | 51 | 1.3× slower |
-| uutils | 21 | 47 | 1.5× slower |
+| **JUtils** | **10** | **100** | **Fastest** |
+| macOS | 37 | 27 | 3.7× slower |
+| GNU | 13 | 80 | 1.2× slower |
+| uutils | 17 | 59 | 1.7× slower |
 
 ### [Print numbered hits](bench/utility-results.json#L166)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **12** | **83** | Tied |
-| macOS | 43 | 23 | 3.6× slower |
-| GNU | 18 | 56 | 1.5× slower |
-| ripgrep | 16 | 63 | tie |
+| **JUtils** | **12** | **83** | **Fastest** |
+| macOS | 38 | 26 | 3.2× slower |
+| GNU | 15 | 66 | 1.3× slower |
+| ripgrep | 13 | 75 | 1.1× slower |
 
 ### [List Rust files in order](bench/utility-results.json#L202)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **11** | **92** | Tied |
-| macOS | 16 | 64 | 1.4× slower |
-| GNU | 10 | 99 | tie |
-| fd | 22 | 46 | 2.0× slower |
-| ripgrep | 14 | 70 | 1.3× slower |
+| **JUtils** | **14** | **73** | Tied |
+| macOS | 20 | 51 | 1.4× slower |
+| GNU | 14 | 70 | tie |
+| fd | 24 | 41 | 1.8× slower |
+| ripgrep | 15 | 65 | 1.1× slower |
 
 ### [Find every main.rs in a folder](bench/utility-results.json#L221)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **12** | **84** | Tied |
-| macOS | 16 | 62 | 1.3× slower |
-| GNU | 11 | 91 | tie |
-| fd | 22 | 46 | 1.8× slower |
-| ripgrep | 15 | 68 | tie |
+| **JUtils** | **13** | **78** | Tied |
+| macOS | 20 | 50 | 1.6× slower |
+| GNU | 13 | 75 | tie |
+| fd | 23 | 43 | 1.8× slower |
+| ripgrep | 15 | 65 | 1.2× slower |
 
 ### [Read the first line](bench/utility-results.json#L132)
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
-| **JUtils** | **6.6** | **151** | Not first |
-| macOS | 5.0 | 200 | 1.3× faster |
-| GNU | 6.5 | 154 | tie |
-| uutils | 13 | 79 | 1.9× slower |
+| **JUtils** | **9.4** | **106** | Not first |
+| macOS | 7.1 | 141 | 1.3× faster |
+| GNU | 9.8 | 102 | tie |
+| uutils | 19 | 53 | 2.0× slower |
 
 </details>
 
-[Apple M3 Ultra · macOS 27.0.1 · JUtils fa72594 · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 15.2.0 · fd 10.5.2](bench/utility-results.json)
+[Apple M3 Ultra · macOS 27.0.1 · JUtils 6be7855 · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 15.2.0 · fd 10.5.2](bench/utility-results.json)
 
-[31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 52 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
+[31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 162 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
 
 ## Install
 Install rustup and the Xcode Command Line Tools first.
