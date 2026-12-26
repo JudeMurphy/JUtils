@@ -2,7 +2,7 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -104,7 +104,6 @@ fn existing_parent(path: &Path) -> io::Result<File> {
     Err(io::Error::other("missing parent"))
 }
 fn watch_file(path: &Path, needle: Option<&[u8]>, deadline: Instant) -> io::Result<bool> {
-    let mut cursor: Option<((u64, u64), u64)> = None;
     loop {
         let q = Queue::new()?;
         let dir = existing_parent(path)?;
@@ -134,7 +133,6 @@ fn watch_file(path: &Path, needle: Option<&[u8]>, deadline: Instant) -> io::Resu
             .open(path)
         {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                cursor = None;
                 if !q.event(deadline)? {
                     return Ok(false);
                 }
@@ -147,13 +145,9 @@ fn watch_file(path: &Path, needle: Option<&[u8]>, deadline: Instant) -> io::Resu
         }
         q.file(&f)?;
         let m = f.metadata()?;
-        let key = (m.dev(), m.ino());
+        // Vnode events give no write offset, even when the file grew.
         let term = needle.unwrap();
-        let mut offset = match cursor {
-            Some((old, n)) if old == key && n <= m.len() => n.saturating_sub(term.len() as u64 - 1),
-            _ => 0,
-        };
-        f.seek(SeekFrom::Start(offset))?;
+        let mut offset = 0;
         let finder = memchr::memmem::Finder::new(term);
         let mut buffer = vec![0u8; 65536 + term.len()];
         let mut kept = 0;
@@ -174,7 +168,6 @@ fn watch_file(path: &Path, needle: Option<&[u8]>, deadline: Instant) -> io::Resu
                 return Ok(false);
             }
         }
-        cursor = Some((key, offset));
         if !q.event(deadline)? {
             return Ok(false);
         }

@@ -394,3 +394,43 @@ fn a4_worker_preserves_descriptor_data() {
         );
     }
 }
+
+#[test]
+fn a5_wait_rescans_overwritten_and_regrown_text() {
+    use std::io::Write;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let log = p.join("log");
+    for truncate in [false, true] {
+        fs::write(&log, [b'-'; 65536]).unwrap();
+        let mut child = cli(p)
+            .args(["wait", "--timeout", "1000", "text", "log", "READY"])
+            .spawn()
+            .unwrap();
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "first scan not observed"
+            );
+            let r = Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-a", "-p", &child.id().to_string(), "-o", "-Fo"])
+                .arg(&log)
+                .output()
+                .unwrap();
+            let pos = String::from_utf8_lossy(&r.stdout);
+            if pos.contains("65536") || pos.contains("0x10000") {
+                break;
+            }
+        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(truncate)
+            .open(&log)
+            .unwrap();
+        if truncate {
+            f.set_len(70000).unwrap();
+        }
+        f.write_all(b"READY").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
