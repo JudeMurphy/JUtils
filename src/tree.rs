@@ -22,6 +22,11 @@ impl Matcher<'_> {
         }
     }
 
+    /// The answer is sure to be that of ripgrep only for ASCII text.
+    pub(crate) fn only_ascii(&self) -> bool {
+        matches!(self, Self::Lines(lines) if lines.only_ascii)
+    }
+
     /// Fixed text that is nowhere in the bytes cannot match, whatever they decode to.
     pub(crate) fn absent(&self, bytes: &[u8]) -> bool {
         matches!(self, Self::Text(needle, _) if needle.find(bytes).is_none())
@@ -46,8 +51,8 @@ pub(crate) struct Request<'a> {
 const VALUED: &str = "ABCDdefm";
 
 /// The words of a grep command: option letters with their values, then the operands.
-type Words<'a> = (Vec<(char, &'a str)>, Vec<&'a str>, Vec<&'a str>);
-fn words<'a>(args: &[&'a str]) -> Option<Words<'a>> {
+pub(crate) type Words<'a> = (Vec<(char, &'a str)>, Vec<&'a str>, Vec<&'a str>);
+pub(crate) fn words<'a>(args: &[&'a str]) -> Option<Words<'a>> {
     let (mut short, mut long, mut plain) = (Vec::new(), Vec::new(), Vec::new());
     let mut rest = args.iter().copied();
     while let Some(word) = rest.next() {
@@ -132,8 +137,11 @@ impl<'a> Request<'a> {
             }
             patterns.push(roots.remove(0));
         }
-        if roots.is_empty()
-            || roots.iter().any(|root| {
+        // Without a folder macOS grep searches the current one.
+        if roots.is_empty() {
+            roots.push(".");
+        }
+        if roots.iter().any(|root| {
                 root.is_empty()
                     || root.starts_with('-')
                     || root.ends_with('/') && !folders.is_empty()
@@ -155,7 +163,7 @@ impl<'a> Request<'a> {
             single.extend(given(c).then_some(word));
         }
         single.push(match syntax {
-            Syntax::Extended => "-E",
+            Syntax::Extended | Syntax::Ripgrep => "-E",
             Syntax::Fixed => "-F",
             Syntax::Basic => "-G",
         });
@@ -174,7 +182,7 @@ impl<'a> Request<'a> {
         })
     }
 
-    fn matcher(
+    pub(crate) fn matcher(
         patterns: &[&'a str],
         syntax: Syntax,
         fold: bool,

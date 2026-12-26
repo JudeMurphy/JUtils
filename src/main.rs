@@ -14,6 +14,8 @@ mod files;
 #[cfg(target_os = "macos")]
 mod lines;
 mod mutations;
+#[cfg(target_os = "macos")]
+mod named;
 mod native_read;
 mod paths;
 #[cfg(target_os = "macos")]
@@ -603,6 +605,10 @@ fn grep_or_native(
     {
         return Ok(result);
     }
+    #[cfg(target_os = "macos")]
+    if c && let Some(result) = named::run("grep", args, out) {
+        return Ok(result);
+    }
     let mut cmd = Command::new("/usr/bin/grep");
     cmd.arg0("grep");
     if let (Some(mut file), Some((path, options))) = (original, args.split_last()) {
@@ -933,6 +939,10 @@ fn main() -> ExitCode {
         }
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
+        #[cfg(target_os = "macos")]
+        ("rg", Some(a)) if fast => {
+            files::run(tool, a, c, &mut out).or_else(|| named::run(tool, a, &mut out))
+        }
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
         _ => None,
     };
@@ -1123,6 +1133,12 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
                 .or_else(|| records::batch_text(tool, argv, out))
                 .or_else(|| descriptor_stage(tool, argv))
                 .or_else(|| recursive_stage(tool, argv, c, out))
+                .or_else(|| {
+                    // ripgrep does not follow the locale.
+                    (c || *tool == "rg")
+                        .then(|| named::run(tool, argv, out))
+                        .flatten()
+                })
                 .or_else(|| native_read::run(tool, argv, out))
                 .or_else(|| match *tool {
                     "git" | "rg" => stages::run(stage, out),

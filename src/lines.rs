@@ -36,6 +36,8 @@ pub(crate) enum Syntax {
     Fixed,
     Basic,
     Extended,
+    /// The part of ripgrep's syntax that means the same here.
+    Ripgrep,
 }
 enum Node {
     Set(Set, usize),
@@ -51,6 +53,8 @@ pub(crate) struct Lines {
     end: Vec<bool>,
     /// Finds texts of which every matching line has at least one.
     texts: Option<AhoCorasick>,
+    /// ripgrep can answer otherwise where a character has several bytes.
+    pub(crate) only_ascii: bool,
 }
 
 fn has(set: &Set, b: u8) -> bool {
@@ -77,6 +81,8 @@ struct Parser<'a> {
     text: &'a [u8],
     at: usize,
     extended: bool,
+    ripgrep: bool,
+    only_ascii: bool,
     fold: bool,
     depth: usize,
 }
@@ -185,8 +191,16 @@ impl Parser<'_> {
         let rest = &self.text[self.at..];
         Some(match b {
             b'\\' => return self.escape(),
-            b'.' => Ast::Set(self.set(|_| true)),
-            b'[' => Ast::Set(self.class()?),
+            b'.' => {
+                self.only_ascii |= !rest.starts_with(b"*");
+                Ast::Set(self.set(|_| true))
+            }
+            b'[' => {
+                let negated = rest.starts_with(b"^");
+                let set = self.class()?;
+                self.only_ascii |= self.fold || negated && self.peek() != Some(b'*');
+                Ast::Set(set)
+            }
             b'(' if self.extended => return self.group(),
             b'^' if self.extended || first => {
                 // `^*` is an error in one syntax and a plain star in the other.
@@ -203,7 +217,11 @@ impl Parser<'_> {
                 Ast::Assert(Assert::End)
             }
             b'*' | b'+' | b'?' | b'{' if self.extended || b == b'*' && first => return None,
-            _ => Ast::Set(self.set(|c| c == b)),
+            _ => {
+                // U+017F and U+212A fold to these letters.
+                self.only_ascii |= self.fold && matches!(b, b'k' | b'K' | b's' | b'S');
+                Ast::Set(self.set(|c| c == b))
+            }
         })
     }
 
@@ -220,6 +238,7 @@ impl Parser<'_> {
     fn escape(&mut self) -> Option<Ast> {
         let b = self.peek()?;
         self.at += 1;
+        self.only_ascii |= b.is_ascii_alphabetic() || matches!(b, b'<' | b'>');
         Some(match b {
             b'(' if !self.extended => return self.group(),
             b'<' => Ast::Assert(Assert::WordStart),
@@ -250,6 +269,10 @@ impl Parser<'_> {
                 break;
             }
             first = false;
+            // ripgrep has escapes, nested classes and set operators here.
+            if self.ripgrep && matches!(b, b'\\' | b'[' | b'&' | b'~' | b'-') {
+                return None;
+            }
             if b == b'[' && matches!(self.peek(), Some(b'.' | b'=')) || !b.is_ascii() {
                 return None;
             }
@@ -282,7 +305,7 @@ impl Parser<'_> {
             if self.peek() == Some(b'-') && self.text.get(self.at + 1) != Some(&b']') {
                 last = *self.text.get(self.at + 1)?;
                 self.at += 2;
-                if last < b || last == b'[' || !last.is_ascii() {
+                if last < b || last == b'[' || self.ripgrep && last == b'\\' || !last.is_ascii() {
                     return None;
                 }
                 // `a-b-c` is an error.
@@ -399,6 +422,8 @@ enum Before {
 impl Lines {
     /// A line matches when one of the patterns does.
     pub(crate) fn new(patterns: &[&str], syntax: Syntax, fold: bool, whole: bool) -> Option<Self> {
+        let ripgrep = syntax == Syntax::Ripgrep;
+        let mut only_ascii = false;
         let mut parts = Vec::new();
         for text in patterns {
             if text.is_empty() || text.contains(['\n', '\0']) {
@@ -407,7 +432,9 @@ impl Lines {
             let mut p = Parser {
                 text: text.as_bytes(),
                 at: 0,
-                extended: syntax == Syntax::Extended,
+                extended: matches!(syntax, Syntax::Extended | Syntax::Ripgrep),
+                ripgrep,
+                only_ascii: false,
                 fold,
                 depth: 0,
             };
@@ -420,6 +447,7 @@ impl Lines {
             if p.at != text.len() {
                 return None;
             }
+            only_ascii |= p.only_ascii || syntax == Syntax::Fixed && fold;
             parts.push(ast);
         }
         let mut ast = Ast::Any(parts);
@@ -439,11 +467,12 @@ impl Lines {
             });
         Some(Self {
             texts,
-            ..Self::table(&nodes, first)?
+            only_ascii,
+            ..Self::table(&nodes, first, ripgrep)?
         })
     }
 
-    fn table(nodes: &[Node], first: usize) -> Option<Self> {
+    fn table(nodes: &[Node], first: usize, ripgrep: bool) -> Option<Self> {
         let edges = nodes
             .iter()
             .any(|n| matches!(n, Node::Assert(kind, _) if !matches!(kind, Assert::Begin | Assert::End | Assert::Last)));
@@ -460,7 +489,7 @@ impl Lines {
                 let (left, right) = (before == Before::Word, after.is_some_and(word));
                 // macOS takes a NUL for the end, and both ends of a line for a word edge.
                 let last = after.is_none_or(|b| b == 0);
-                let edge = before == Before::Line || last || left != right;
+                let edge = !ripgrep && (before == Before::Line || last) || left != right;
                 let mut hit = false;
                 while let Some(n) = stack.pop() {
                     if std::mem::replace(&mut mark[n], round) == round {
@@ -566,6 +595,7 @@ impl Lines {
             next,
             end,
             texts: None,
+            only_ascii: false,
         })
     }
 
