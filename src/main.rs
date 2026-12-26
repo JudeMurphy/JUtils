@@ -862,7 +862,18 @@ fn main() -> ExitCode {
         return exec(format!("g{tool}").as_ref(), &args);
     }
 
-    let native = || exec(format!("{prefix}{tool}").as_ref(), &args);
+    let native = || {
+        #[cfg(target_os = "macos")]
+        if tool == "rg"
+            && let Some(threads) = stages::rg_threads()
+        {
+            let args: Vec<_> = std::iter::once(threads.into())
+                .chain(args.iter().cloned())
+                .collect();
+            return exec("rg".as_ref(), &args);
+        }
+        exec(format!("{prefix}{tool}").as_ref(), &args)
+    };
     if tool == "rg" {
         use std::os::unix::fs::FileTypeExt;
         let Ok(dst) = std::fs::metadata("/dev/fd/1") else {

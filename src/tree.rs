@@ -142,11 +142,8 @@ impl<'a> Request<'a> {
             roots.push(".");
         }
         if roots.iter().any(|root| {
-                root.is_empty()
-                    || root.starts_with('-')
-                    || root.ends_with('/') && !folders.is_empty()
-            })
-            || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096
+            root.is_empty() || root.starts_with('-') || root.ends_with('/') && !folders.is_empty()
+        }) || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096
         {
             return None;
         }
