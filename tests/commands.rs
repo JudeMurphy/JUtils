@@ -1234,13 +1234,22 @@ fn a_repository_below_the_current_folder_is_searched() {
         v["index"]["skipped"],
         serde_json::json!(["deep/sub/", "one/"])
     );
-    // Changes come from the repository that holds the root.
-    for name in ["two", "tree", "deep/sub"] {
-        let file = format!("{name}/src/a.rs");
-        fs::write(p.join(&file), "fn needle() {}\nfn other() {}\n").unwrap();
-        let r = run(&["impact", "--root", &format!("{name}/src")]);
-        let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
-        assert_eq!(v["changes"][0]["path"], file.as_str(), "{r:?}");
-        assert_eq!(v["definitions"][0]["name"], "other", "{r:?}");
+    // Git runs programs that a repository names, so changes need a step into it.
+    fs::write(p.join("hook"), "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
+    let mut mode = fs::metadata(p.join("hook")).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(p.join("hook"), mode).unwrap();
+    let hook = p.join("hook");
+    for name in ["one", "tree", "deep/sub"] {
+        let set = ["config", "core.fsmonitor", hook.to_str().unwrap()];
+        git(&p.join(name), &set);
+        fs::write(p.join(name).join("src/a.rs"), "fn needle() {}\n\n").unwrap();
+        let root = format!("{name}/src");
+        let r = run(&["impact", "--root", &root]);
+        assert_eq!((r.0, r.1.as_str()), (Some(2), ""));
+        assert!(r.2.contains(&format!("run impact inside {name}")), "{r:?}");
+        let r = run(&["search-many", "--root", &root, "needle"]);
+        assert_eq!(r.0, Some(0));
     }
+    assert!(!p.join("hook.ran").exists());
 }
