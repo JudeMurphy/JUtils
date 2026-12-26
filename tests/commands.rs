@@ -460,3 +460,43 @@ fn a6_replace_refuses_parent_links() {
     fs::write(&target, "old").unwrap();
     assert!(run(target.to_str().unwrap()));
 }
+
+fn batch_of(root: &std::path::Path, stages: &[&str]) -> std::process::Output {
+    let mut c = cli(root);
+    c.env_remove("COMMAND_MODE").arg("batch");
+    c.args(stages.join(" ::: ").split_whitespace());
+    c.output().unwrap()
+}
+#[test]
+fn batch_runs_every_stage_after_a_miss_or_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("a"), "one\ntwo\n").unwrap();
+    // failing stage, its exit code, a word its message must contain
+    for (bad, code, word) in [
+        ("grep -nF zzz a", 1, "(grep)"),
+        ("cat gone", 1, "gone"),
+        ("sed -n 1,2p gone", 1, "gone"),
+        ("grep -nE o|t gone", 2, "gone"),
+        ("tee x", 2, "(tee) unavailable"),
+    ] {
+        for at in 0..3 {
+            let mut stages = vec!["head -n 1 a", "tail -n 1 a"];
+            stages.insert(at, bad);
+            let r = batch_of(p, &stages);
+            let err = String::from_utf8(r.stderr).unwrap();
+            assert_eq!(r.stdout, b"one\ntwo\n", "{bad} at {at}: {err}");
+            assert_eq!(r.status.code(), Some(code), "{bad} at {at}: {err}");
+            assert!(err.contains(word), "{bad} at {at}: {err}");
+            assert!(err.contains(&format!("batch stage {} ", at + 1)), "{err}");
+        }
+    }
+    // The first non-zero code wins.
+    let r = batch_of(p, &["grep -nF zzz a", "tee x", "cat a"]);
+    assert_eq!(
+        (r.status.code(), &r.stdout[..]),
+        (Some(1), &b"one\ntwo\n"[..])
+    );
+    assert!(!p.join("x").exists());
+    assert!(batch_of(p, &["cat a", "wc -l a"]).stderr.is_empty());
+}

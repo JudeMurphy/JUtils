@@ -120,7 +120,7 @@ Redirect or capture stdout for standalone Rust commands and batches. Keep your u
 
 ### Compare two versions
 
-Use `diff -q` for an equality check or `diff -u` for a patch. A difference returns 1 and stops a batch. Run the comparison separately when later reads must happen either way.
+Use `diff -q` for an equality check or `diff -u` for a patch. A difference returns 1. A batch still runs its later reads and returns the first non-zero status at the end.
 
 ```sh
 J=./target/release/jutils

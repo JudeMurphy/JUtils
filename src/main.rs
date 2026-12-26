@@ -956,6 +956,7 @@ fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
 
 // Each stage opens its inputs afresh. Never pass a batch operand to a shell.
 fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
+    let mut first = None;
     for (i, stage) in args.split(|s| *s == ":::").enumerate() {
         let Some((tool, argv)) = stage.split_first() else {
             eprintln!("jutils: empty batch stage {}", i + 1);
@@ -973,17 +974,23 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             .or_else(|| native_read::run(tool, argv, out));
         let Some(status) = result else {
             eprintln!(
-                "jutils: batch stage {} unavailable, run this command separately",
+                "jutils: batch stage {} ({tool}) unavailable, run this command separately",
                 i + 1
             );
-            return ExitCode::from(2);
+            first.get_or_insert(ExitCode::from(2));
+            continue;
         };
         let code = finish(tool, status, out);
         if code != ExitCode::SUCCESS {
-            return code;
+            // The output itself is broken, more stages cannot help.
+            if out.flush().is_err() {
+                return code;
+            }
+            eprintln!("jutils: batch stage {} ({tool}) returned non-zero", i + 1);
+            first.get_or_insert(code);
         }
     }
-    ExitCode::SUCCESS
+    first.unwrap_or(ExitCode::SUCCESS)
 }
 
 #[cfg(target_os = "macos")]
