@@ -22,6 +22,8 @@ mod replace;
 mod sha256;
 mod stdio;
 mod streams;
+#[cfg(target_os = "macos")]
+mod wait;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -33,6 +35,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
        jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
+       jutils wait [--timeout MS] file PATH | text PATH TEXT | pid PID
        jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
@@ -644,6 +647,8 @@ fn main() -> ExitCode {
     let tool = name.as_deref().and_then(OsStr::to_str).unwrap_or("");
     let args: Vec<_> = argv.collect();
     let prefix = match tool {
+        #[cfg(target_os = "macos")]
+        "wait" if !gnu => return wait::command(&args),
         #[cfg(target_os = "macos")]
         "changes" if !gnu && args.is_empty() => {
             return match jcore::changes::summary(".")

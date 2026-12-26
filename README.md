@@ -165,3 +165,5 @@ Use `jutils replace < edits.json` for multiple files. Input example
 Each old value must appear exactly once in the original and spans cannot overlap. Locks and all matches are checked before publication. Each file is exchanged atomically. An interruption or I/O failure during publication can leave a completed prefix. Inspect the files before retrying. Success prints new lines with two lines of context. CLI only.
 
 In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porcelain v2 status, staged and unstaged diffs. Use the indicated Git command to expand shortened patches. Untracked files appear by name. MCP exposes `jutils_changes` with an optional relative root only on a trusted Git server.
+
+On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a growing log, or `pid PID` for process exit. The default timeout is 30 seconds. Status 0 means ready, 124 means timeout and 2 means error. Uses kqueue and rereads only the overlap on append. CLI only.

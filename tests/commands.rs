@@ -186,3 +186,40 @@ fn changes_includes_both_diffs_and_limits_each_file() {
     assert!(summary.contains("Run git diff --cached"));
     assert!(summary.len() < 20000);
 }
+
+#[test]
+fn wait_observes_ready_timeout_block_boundary_and_process_exit() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let check = |args: &[&str], code: i32| {
+        assert_eq!(
+            cli(p)
+                .args(["wait", "--timeout", "1"])
+                .args(args)
+                .status()
+                .unwrap()
+                .code(),
+            Some(code)
+        )
+    };
+    check(&["file", "absent"], 124);
+    let mut data = vec![b'x'; 65535];
+    data.extend(b"ready");
+    fs::write(p.join("log"), data).unwrap();
+    check(&["file", "log"], 0);
+    check(&["text", "log", "ready"], 0);
+    check(&["text", "log", "absent"], 124);
+    let mut child = Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    check(&["pid", &child.id().to_string()], 124);
+    let mut wait = cli(p)
+        .args(["wait", "--timeout", "2000", "pid", &child.id().to_string()])
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(wait.wait().unwrap().success());
+}
