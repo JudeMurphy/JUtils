@@ -84,3 +84,7 @@ Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD N
 Project queries respect .gitignore. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. Search-many reports oversized inputs at line zero. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
 
 Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Use jutils_read in MCP. The first nonzero CLI stage stops the batch. No writes or shell programs.
+
+Use `jutils replace < edits.json` for multiple files. Input example
+`[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
+Each old value must appear exactly once in the original and spans cannot overlap. Locks and all matches are checked before publication. Each file is exchanged atomically. An interruption or I/O failure during publication can leave a completed prefix. Inspect the files before retrying. Success prints new lines with two lines of context. CLI only.

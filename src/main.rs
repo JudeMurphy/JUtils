@@ -34,6 +34,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
        jutils git [ARG ...] | jutils apple-git [ARG ...]
+       jutils replace < edits.json  (array of {path, edits: [{old, new}]})
        jutils replace FILE [--all] [--files OLD NEW ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
        Batch supports multiple files for head tail grep wc ls cat and sed -n ranges.

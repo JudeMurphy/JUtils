@@ -105,3 +105,39 @@ fn grouped_native_reads_match_and_writers_stay_out() {
     }
     assert!(!p.join("bad").exists());
 }
+#[test]
+fn multi_replace_checks_every_target_before_publication() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let text = "x\ny\nfirst\nz\nlast\n";
+    for file in ["a", "b"] {
+        fs::write(p.join(file), text).unwrap();
+    }
+    let run = |find: &str| {
+        let input = serde_json::json!([{"path":"a","edits":[{"old":"first","new":"FIRST"},{"old":"last","new":"LAST"}]},{"path":"b","edits":[{"old":find,"new":"next"}]}]);
+        fs::write(p.join("in"), input.to_string()).unwrap();
+        cli(p)
+            .arg("replace")
+            .stdin(Stdio::from(fs::File::open(p.join("in")).unwrap()))
+            .output()
+            .unwrap()
+    };
+    let r = run("firsT");
+    assert!(!r.status.success());
+    assert!(
+        String::from_utf8_lossy(&r.stderr)
+            .contains("b: replacement 1: 0 matches on lines none, closest line 3")
+    );
+    assert_eq!(fs::read_to_string(p.join("a")).unwrap(), text);
+    let r = run("first");
+    assert!(r.status.success());
+    assert!(
+        r.stdout
+            .starts_with(b"a:1:x\na:2:y\na:3:FIRST\na:4:z\na:5:LAST\n")
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("b")).unwrap(),
+        text.replace("first", "next")
+    );
+}
