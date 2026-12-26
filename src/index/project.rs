@@ -1,5 +1,8 @@
-//! Physical reads. Use Git's ignore parser against an empty private index so
-//! tracked generated files obey the same exclusions as untracked files.
+//! Physical reads. Tracked generated files obey the same ignore rules as untracked
+//! ones. For rules that `ignored` leaves open, Git's own parser reads them against an
+//! empty private index.
+#[path = "ignored.rs"]
+mod ignored;
 use super::*;
 use serde_json::json;
 use std::{process::Command, thread};
@@ -39,12 +42,29 @@ pub(crate) fn private(p: &str) -> bool {
             .any(|e| n.ends_with(e))
     })
 }
-fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
-    validate_root(root)?;
-    open(Path::new(root), true)?;
-    if private(root) {
-        return Err(io::Error::other("private path"));
-    }
+/// Folder names that are never read.
+fn left_out() -> Vec<&'static str> {
+    EXCLUDED
+        .iter()
+        .copied()
+        .chain([
+            "build",
+            "derivedData",
+            "DerivedData",
+            "Pods",
+            ".gradle",
+            "coverage",
+            "vendor",
+            "out",
+            ".cache",
+            ".turbo",
+            ".swiftpm",
+        ])
+        .collect()
+}
+
+/// The files below `root`, seen from the folder `base`.
+fn listed(base: &str, root: &str) -> io::Result<Vec<u8>> {
     let scratch = tempfile::tempdir()?;
     for d in ["objects", "refs"] {
         std::fs::create_dir(scratch.path().join(d))?;
@@ -65,35 +85,35 @@ fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
             "-z",
             "--exclude-per-directory=.gitignore",
         ]);
-    for d in EXCLUDED.iter().copied().chain([
-        "build",
-        "derivedData",
-        "DerivedData",
-        "Pods",
-        ".gradle",
-        "coverage",
-        "vendor",
-        "out",
-        ".cache",
-        ".turbo",
-        ".swiftpm",
-    ]) {
+    for d in left_out() {
         git.arg(format!("--exclude={d}/"));
     }
-    let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
-    if explicit {
-        git.current_dir(root);
-    }
-    let output = git
-        .arg("--")
-        .arg(if explicit { "." } else { root })
-        .output()?;
+    let output = git.current_dir(base).arg("--").arg(root).output()?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(io::Error::other("cannot enumerate project files"));
     }
+    Ok(output.stdout)
+}
+
+fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
+    validate_root(root)?;
+    open(Path::new(root), true)?;
+    if private(root) {
+        return Err(io::Error::other("private path"));
+    }
+    let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
+    let (base, below) = if explicit { (root, ".") } else { (".", root) };
+    let names = match ignored::files(base, below, &left_out()) {
+        Some(names) => names,
+        None => listed(base, below)?
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|raw| std::str::from_utf8(raw).map(str::to_owned))
+            .collect::<Result<_, _>>()
+            .map_err(|_| io::Error::other("non-UTF8 project path"))?,
+    };
     let mut paths = Vec::new();
-    for raw in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let p = std::str::from_utf8(raw).map_err(|_| io::Error::other("non-UTF8 project path"))?;
+    for p in &names {
         if private(p)
             || p.ends_with('/')
             || p.contains(".min.")
@@ -135,6 +155,122 @@ fn paths(root: &str, source: bool) -> io::Result<Vec<PathBuf>> {
     }
     paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignore_rules_mean_the_same_as_in_git() {
+        // JUTILS_CASES=2000 for the long comparison.
+        let cases: usize = std::env::var("JUTILS_CASES").map_or(12, |v| v.parse().unwrap());
+        let mut seed = std::env::var("JUTILS_SEED").map_or(3u64, |v| v.parse().unwrap());
+        let mut pick = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        const NAMES: &[&str] = &[
+            "a",
+            "b",
+            "lib",
+            "x.log",
+            "y.py",
+            "z.pyc",
+            ".env",
+            "out",
+            "build",
+            "A",
+            "a b",
+            "node18",
+            "keep.log",
+            ".hidden",
+            "caf\u{e9}",
+            "a.b.c",
+        ];
+        const RULES: &[&str] = &[
+            "a",
+            "b/",
+            "/lib",
+            "*.log",
+            "!keep.log",
+            "*.py[cod]",
+            "lib/*",
+            "!lib/a",
+            "/a/b",
+            "a/b/",
+            "node[0-9]*",
+            ".*",
+            "# note",
+            "",
+            "**/lib",
+            "a/*.py",
+            "x.*",
+            "b ",
+            "!b/",
+            "*",
+            "!/a",
+            "*/",
+            "?",
+            "a?b",
+            "lib/a/",
+            "!*.py",
+            "a/**",
+            "a\\b",
+            "[!a]",
+            "*b*",
+            "/*.log",
+            "caf\u{e9}\r",
+        ];
+        let mut own = 0;
+        for case in 0..cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut folders = vec![dir.path().to_path_buf()];
+            for _ in 0..pick(9) {
+                let folder = folders[pick(folders.len())].join(NAMES[pick(NAMES.len())]);
+                let _ = std::fs::create_dir(&folder);
+                folders.push(folder);
+            }
+            folders.retain(|folder| folder.is_dir());
+            for _ in 0..20 {
+                let path = folders[pick(folders.len())].join(NAMES[pick(NAMES.len())]);
+                if !path.exists() && pick(9) == 0 {
+                    let _ = std::os::unix::fs::symlink("a", path);
+                } else if !path.is_dir() {
+                    let _ = std::fs::write(path, "");
+                }
+            }
+            for folder in &folders {
+                if pick(3) == 0 {
+                    let text: Vec<_> = (0..1 + pick(4)).map(|_| RULES[pick(RULES.len())]).collect();
+                    std::fs::write(folder.join(".gitignore"), text.join("\n")).unwrap();
+                }
+            }
+            if pick(20) == 0 {
+                let _ = std::fs::create_dir(folders[pick(folders.len())].join(".git"));
+            }
+            let base = dir.path().to_str().unwrap();
+            let root = folders[pick(folders.len())].strip_prefix(base).unwrap();
+            let root = root.to_str().filter(|r| !r.is_empty()).unwrap_or(".");
+            let Some(mut got) = ignored::files(base, root, &left_out()) else {
+                continue;
+            };
+            own += 1;
+            got.sort();
+            let raw = String::from_utf8(listed(base, root).unwrap()).unwrap();
+            let mut want: Vec<_> = raw.split_terminator('\0').collect();
+            want.sort();
+            assert_eq!(
+                got,
+                want,
+                "case {case} root {root} in {}",
+                dir.keep().display()
+            );
+        }
+        assert!(own * 4 > cases, "{own} of {cases}");
+    }
 }
 fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
     let mut file = match open(p, false) {
