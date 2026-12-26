@@ -16,7 +16,7 @@ export CARGO_ENCODED_RUSTFLAGS="-C${sep}link-arg=-Wl,-no_adhoc_codesign${sep}--r
 cargo build --locked --release --lib --bins --target aarch64-apple-darwin --target x86_64-apple-darwin
 mkdir -p dist
 binaries="jutils jutils-aarch64 jutils-x86_64 jutils-agent jutils-agent-aarch64 jutils-agent-x86_64 libjcore.dylib libjcore-aarch64.dylib libjcore-x86_64.dylib"
-for file in $binaries SHA256SUMS; do
+for file in $binaries install SHA256SUMS; do
     if [ -d "dist/$file" ]; then
         echo "dist/$file is a directory" >&2
         exit 1
@@ -24,18 +24,47 @@ for file in $binaries SHA256SUMS; do
 done
 work=$(mktemp -d "$PWD/dist/.release.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-for name in jutils jutils-agent libjcore; do
+for name in jutils jutils-agent libjcore install; do
     ext=""
     if [ "$name" = libjcore ]; then ext=.dylib; fi
     for arch in aarch64 x86_64; do
         target="$arch-apple-darwin"
-        cp "$target_dir/$target/release/$name$ext" "$work/$name-$arch$ext"
+        if [ "$name" = install ]; then
+            rustc --edition 2024 --target "$target" -C opt-level=s -C strip=symbols \
+                -C link-arg=-Wl,-no_adhoc_codesign --remap-path-prefix="$PWD=." \
+                scripts/install.rs -o "$work/$name-$arch"
+        else
+            cp "$target_dir/$target/release/$name$ext" "$work/$name-$arch$ext"
+        fi
         "$helper" "$work/$name-$arch$ext"
         codesign --force --sign - --timestamp=none --identifier "local.$name" "$work/$name-$arch$ext"
     done
     lipo -create "$work/$name-aarch64$ext" "$work/$name-x86_64$ext" -output "$work/$name$ext"
-    lipo "$work/$name$ext" -verify_arch arm64 x86_64
+    case "$(lipo -archs "$work/$name$ext")" in
+        "arm64 x86_64"|"x86_64 arm64") ;;
+        *) echo "Expected universal $name$ext" >&2; exit 1 ;;
+    esac
+    if [ "$name" = libjcore ]; then
+        for arch in arm64 x86_64; do
+            nm -arch "$arch" -gjU "$work/libjcore.dylib" > "$work/exports"
+            for op in open read free close share; do
+                grep -qx "_jcore_${op}_v1" "$work/exports"
+            done
+        done
+        # Bind release identity into the installer, never read pins from its neighbours.
+        pin() {
+            hash=$(shasum -a 256 "$work/$1") || return 1
+            printf '%s' "${hash%% *}"
+        }
+        CLI_DIGEST=$(pin jutils)
+        AGENT_DIGEST=$(pin jutils-agent)
+        CORE_DIGEST=$(pin libjcore.dylib)
+        export CLI_DIGEST AGENT_DIGEST CORE_DIGEST
+        rustc --edition 2024 --test scripts/install.rs -o "$work/test-install"
+        (umask 077 && cd "$work" && ./test-install)
+    fi
 done
+binaries="$binaries install"
 cd "$work"
 for bin in $binaries; do
     codesign --verify --strict --all-architectures "$bin"

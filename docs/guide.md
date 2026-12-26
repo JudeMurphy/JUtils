@@ -77,6 +77,10 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
+The build only writes the package. After checking the release and the installer digest against a trusted source, run `./dist/install` as the account owner. It takes the home directory from the account database. It installs both universal commands in `~/.local/bin` and the signed universal core in `~/.local/lib/libjcore.dylib`. Ordinary Cargo builds work without that file.
+
+The installer checks ownership, modes and ACLs, refuses symlinks, and verifies every staged file against the signatures and SHA-256 digests pinned at package build time. It keeps each replaced file as a hidden sibling, for example `.libjcore.dylib.previous`. Each replacement is an atomic rename. If interrupted between files, rerun the same trusted package. An identical rerun preserves the backups. Ad-hoc signing requires independent verification of the installer itself.
+
 | File | Architecture | Validation |
 | --- | --- | --- |
 | `dist/jutils` · `dist/jutils-agent` · `dist/libjcore.dylib` | Universal Mach-O | Both slices and signatures checked. Executed on M4. |
@@ -160,6 +164,8 @@ A literal grep that encounters binary data or invalid text after opening a file 
 **Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes most nonliteral regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The prefix also works for `diff`, `cp`, `mkdir` and `rm`. Neither `ps` nor `rg` has a GNU mode. `jutils rg` uses ripgrep on PATH for fallback. A missing executable returns 127.
 
 The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. JUtils selects compatible operations automatically. Paths, supported find and process queries, numbered excerpts, byte cuts, line ranges, copies, byte and line counts, and case-sensitive literal searches work in UTF-8 locales. Fixed-string grep matches valid UTF-8 bytes without normalization. For example, `grep -n -F 'café' notes` and `grep -nF 'café' notes` use the same search. In UTF-8 locales invalid text, NUL bytes and case folding go to native grep or stop a batch before printing that stage. Other optimized operations require C or POSIX semantics. Use `LC_ALL=C` only when byte semantics are appropriate. Standalone commands retain native fallback and batches stop on unsupported stages.
+
+On macOS, regular-file batches also accept `grep -c '^'`, `grep -c '.'`, `awk 'END {print NR}'` and literal substitutions such as `sed 's/hit/found/g'` in validated UTF-8 locales. Counts validate complete records as they stream. Substitution validates the entire input up to 32 MiB. Unsupported text or locales keep the usual batch refusal.
 
 When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
 
