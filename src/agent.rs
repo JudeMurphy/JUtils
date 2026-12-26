@@ -3,6 +3,7 @@ const SESSION: bool = true;
 const EMBEDDED: bool = false;
 mod alternatives;
 mod bridge;
+pub mod changes;
 pub mod context;
 mod diff;
 mod excerpts;

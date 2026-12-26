@@ -88,3 +88,5 @@ Group multi-file head, tail, wc, grep context or sed -n ranges with batch and ::
 Use `jutils replace < edits.json` for multiple files. Input example
 `[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
 Each old value must appear exactly once in the original and spans cannot overlap. Locks and all matches are checked before publication. Each file is exchanged atomically. An interruption or I/O failure during publication can leave a completed prefix. Inspect the files before retrying. Success prints new lines with two lines of context. CLI only.
+
+In a trusted checkout use `jutils changes` for branch, HEAD, five commits, porcelain v2 status, staged and unstaged diffs. Use the indicated Git command to expand shortened patches. Untracked files appear by name. MCP exposes `jutils_changes` with an optional relative root only on a trusted Git server.

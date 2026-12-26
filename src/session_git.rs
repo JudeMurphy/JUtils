@@ -43,7 +43,7 @@ impl Git {
         }
     }
 
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut cmd = Command::new(&self.path);
         cmd.args(["--no-pager", "--no-optional-locks"])
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -55,7 +55,7 @@ impl Git {
         cmd
     }
 
-    fn capture(
+    pub(crate) fn capture(
         mut cmd: Command,
         input: Vec<u8>,
     ) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {

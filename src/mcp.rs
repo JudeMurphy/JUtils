@@ -159,6 +159,7 @@ impl Server {
                     json!({"name":"jutils_search_many","description":"Search a project for any literal","inputSchema":{"type":"object","properties":{"root":{"type":"string"},"terms":{"type":"array","items":{"type":"string"}}},"required":["terms"],"additionalProperties":false}}),
                 ];
                 if session.trusted_mcp {
+                    tools.push(json!({"name":"jutils_changes","description":"Branch, HEAD, five commits, status and shortened diffs in a trusted checkout","inputSchema":{"type":"object","properties":{"root":{"type":"string"}},"additionalProperties":false}}));
                     tools.push(json!({"name":"jutils_impact","description":"Impact of changes in the trusted checkout","inputSchema":{"type":"object","properties":{"root":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}}));
                 }
                 json!({"tools":tools})
@@ -169,6 +170,12 @@ impl Server {
                     Some("jutils_search_many") if valid(args, "terms") => {
                         search(args, session, buf)
                     }
+                    Some("jutils_changes") if session.trusted_mcp && valid(args, "root") => Ok(
+                        match crate::changes::summary(args["root"].as_str().unwrap_or(".")) {
+                            Ok(s) => text_result(s, false),
+                            Err(e) => text_result(e.to_string(), true),
+                        },
+                    ),
                     Some("jutils_impact")
                         if session.trusted_mcp
                             && valid(args, "query")

@@ -33,6 +33,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
        jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
+       jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
        jutils replace FILE [--all] [--files OLD NEW ...]
@@ -643,6 +644,18 @@ fn main() -> ExitCode {
     let tool = name.as_deref().and_then(OsStr::to_str).unwrap_or("");
     let args: Vec<_> = argv.collect();
     let prefix = match tool {
+        #[cfg(target_os = "macos")]
+        "changes" if !gnu && args.is_empty() => {
+            return match jcore::changes::summary(".")
+                .and_then(|s| io::stdout().write_all(s.as_bytes()))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("jutils changes: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         #[cfg(target_os = "macos")]
         "replace" if !gnu => {
             return match replace::run(&args) {

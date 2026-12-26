@@ -141,3 +141,48 @@ fn multi_replace_checks_every_target_before_publication() {
         text.replace("first", "next")
     );
 }
+
+#[test]
+fn changes_includes_both_diffs_and_limits_each_file() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let git = |args: &[&str]| {
+        let o = Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(p)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        String::from_utf8(o.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    fs::write(p.join("a"), "before\n").unwrap();
+    git(&["add", "a"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "first",
+    ]);
+    fs::write(p.join("a"), "middle\n").unwrap();
+    git(&["add", "a"]);
+    fs::write(p.join("a"), "after\n").unwrap();
+    fs::write(p.join("big"), "hello\n".repeat(5000)).unwrap();
+    git(&["add", "big"]);
+    let r = cli(p).arg("changes").output().unwrap();
+    assert!(r.status.success(), "{:?}", r.stderr);
+    let summary = String::from_utf8(r.stdout).unwrap();
+    for args in [
+        &["status", "--porcelain=v2", "--branch"][..],
+        &["log", "-5", "--format=%h %s"],
+        &["diff", "--cached", "--", "a"],
+        &["diff", "--", "a"],
+    ] {
+        assert!(summary.contains(&git(args)));
+    }
+    assert!(summary.contains("Run git diff --cached"));
+    assert!(summary.len() < 20000);
+}
