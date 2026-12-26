@@ -2,7 +2,7 @@
 
 **The file commands you already know, rebuilt in Rust for speed on macOS.** Same input, same output, checked byte for byte.
 
-Get [21 numbered lines from the middle of a 32 MiB log](bench/utility-results.json#L58): **JUtils 11 ms** · uutils 41 ms · GNU 127 ms · macOS 1,109 ms
+Get [21 numbered lines from the middle of a 32 MiB log](bench/utility-results.json#L58): **JUtils 11 ms** · uutils 41 ms · GNU 127 ms · macOS 1,109 ms
 
 JUtils numbers only the lines you ask for. With macOS and GNU, `cat -n` numbers the whole log first.
 
@@ -15,19 +15,19 @@ Read 21 lines from a 32 MiB log with or without line numbers, or sort 262,144 pa
 
 | Tool | Numbered lines | Plain lines | Sort paths |
 |---|---:|---:|---:|
-| **JUtils** | **11 ms** | **10 ms** | **8.5 ms** |
-| macOS | 1,109 ms | 58 ms | 51 ms |
-| GNU | 127 ms | 59 ms | 28 ms |
-| uutils | 41 ms | 45 ms | 42 ms |
+| **JUtils** | **11 ms** | **10 ms** | **8.5 ms** |
+| macOS | 1,109 ms | 58 ms | 51 ms |
+| GNU | 127 ms | 59 ms | 28 ms |
+| uutils | 41 ms | 45 ms | 42 ms |
 
 Count all lines or read only the first one.
 
 | Tool | Count lines | First line |
 |---|---:|---:|
-| **JUtils** | **11 ms** | 6.7 ms |
-| macOS | 40 ms | **5.5 ms** |
-| GNU | 15 ms | 6.4 ms |
-| uutils | 18 ms | 13 ms |
+| **JUtils** | **11 ms** | 6.7 ms |
+| macOS | 40 ms | **5.5 ms** |
+| GNU | 15 ms | 6.4 ms |
+| uutils | 18 ms | 13 ms |
 
 ### [Search text](bench/utility-results.json#L138)
 
@@ -35,10 +35,10 @@ Count matches in a 32 MiB log, print numbered hits or search 4,096 files. macOS 
 
 | Tool | Count | Hits | Folder |
 |---|---:|---:|---:|
-| **JUtils** | **9.4 ms** | 12 ms | 75 ms |
-| macOS | 34 ms | 34 ms | 84 ms |
-| GNU | 9.6 ms | 14 ms | 74 ms |
-| ripgrep | 11 ms | **11 ms** | **56 ms** |
+| **JUtils** | **9.4 ms** | 12 ms | 75 ms |
+| macOS | 34 ms | 34 ms | 84 ms |
+| GNU | 9.6 ms | 14 ms | 74 ms |
+| ripgrep | 11 ms | **11 ms** | **56 ms** |
 
 ### [Find files](bench/utility-results.json#L186)
 
@@ -46,11 +46,11 @@ List Rust files in sorted order or count files named `main.rs`. macOS and GNU us
 
 | Tool | Rust files | By name |
 |---|---:|---:|
-| **JUtils** | **8.3 ms** | **7.9 ms** |
-| macOS | 12 ms | 12 ms |
-| GNU | 8.7 ms | 8.1 ms |
-| fd | 20 ms | 19 ms |
-| ripgrep | 13 ms | 13 ms |
+| **JUtils** | **8.3 ms** | **7.9 ms** |
+| macOS | 12 ms | 12 ms |
+| GNU | 8.7 ms | 8.1 ms |
+| fd | 20 ms | 19 ms |
+| ripgrep | 13 ms | 13 ms |
 
 [Apple M3 Ultra · macOS 27.0.1 · JUtils af6c3cd · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 15.2.0 · fd 10.5.2](bench/utility-results.json)
 
