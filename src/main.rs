@@ -741,29 +741,88 @@ fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode 
     }
 }
 
-// Only a regular descriptor can delegate a batch stage. Never forward arbitrary
+#[cfg(target_os = "macos")]
+fn descriptor_grep(opts: &[&str]) -> bool {
+    if env::var_os("GREP_OPTIONS").is_some() {
+        return false;
+    }
+    let anchored = |s: &str| {
+        let s = s.strip_prefix('^').unwrap_or(s);
+        let s = s.strip_suffix('$').unwrap_or(s);
+        !s.is_empty() && records::literal(s)
+    };
+    match opts {
+        ["-c", "^" | "$"] | ["-c" | "-cv" | "-vc", "^$" | "." | "^."] => true,
+        ["-E" | "-nE" | "-En", expr] if !expr.starts_with('-') => {
+            expr.len() <= 8192 && expr.split('|').count() <= 128 && expr.split('|').all(anchored)
+        }
+        ["-F", "-e", ..] => {
+            let (pairs, rest) = opts[1..].as_chunks::<2>();
+            rest.is_empty()
+                && pairs.len() <= 128
+                && pairs
+                    .iter()
+                    .all(|[flag, s]| *flag == "-e" && !s.is_empty() && !s.contains('\n'))
+                && pairs.iter().map(|pair| pair[1].len()).sum::<usize>() <= 8192
+        }
+        [flags @ .., needle] if !needle.starts_with('-') => {
+            records::grep_flag(flags).is_some_and(|flag| {
+                flag.contains('F')
+                    || records::literal(needle)
+                    || (!flag.contains(['i', 'v']) && anchored(needle))
+            })
+        }
+        _ => false,
+    }
+}
+
+// Only inherited descriptors can delegate a batch stage. Never forward arbitrary
 // scripts or options (e.g. sed w, sort -o or a second filename for uniq).
 #[cfg(target_os = "macos")]
 fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
+    use std::os::unix::fs::FileTypeExt;
     use std::os::unix::process::ExitStatusExt;
     let (&path, opts) = args.split_last()?;
-    if path.starts_with(['-', '+']) {
-        return None;
-    }
+    let mut paths = std::slice::from_ref(&path);
     match (tool, opts) {
         ("cat", [] | ["-n"])
-        | ("wc", [] | ["-l" | "-c" | "-lc" | "-cl" | "-w"])
+        | ("wc", [] | ["-c" | "-lc" | "-cl" | "-w"])
         | ("sort", [] | ["-r" | "-u"])
         | ("uniq", [] | ["-c"])
         | ("nl", [] | ["-ba"] | ["-b", "a"])
         | ("rev" | "head" | "tail", [])
         | ("sed", ["-n", "$p" | "$="]) => (),
-        ("grep", [flags @ .., needle])
-            if !needle.starts_with('-')
-                && env::var_os("GREP_OPTIONS").is_none()
-                && (records::grep_flag(flags)?.contains('F') || records::literal(needle)) => {}
-        ("sed", ["-n", range]) => {
-            files::sed_range(range)?;
+        ("wc", ["-l", ..]) => paths = &args[1..],
+        ("grep", _) if descriptor_grep(opts) => {}
+        ("awk", ["END {print NR}" | "END { print NR }" | "END{print NR}"])
+            if !path.contains('=') => {}
+        ("sed", ["-n", scripts @ ..]) if !scripts.is_empty() => {
+            let mut budget = 128usize;
+            let mut rest = scripts;
+            while !rest.is_empty() {
+                if scripts.len() > 1 {
+                    rest = rest.strip_prefix(&["-e"])?;
+                }
+                let (script, tail) = rest.split_first()?;
+                for range in script.split(';') {
+                    budget = budget.checked_sub(1)?;
+                    files::sed_range(range)?;
+                }
+                rest = tail;
+            }
+        }
+        ("sed", [script]) => {
+            let (from, to) = script
+                .strip_prefix("s/")?
+                .strip_suffix("/g")?
+                .split_once('/')?;
+            if from.is_empty()
+                || from.len() > 128
+                || !records::literal(from)
+                || !records::literal(to)
+            {
+                return None;
+            }
         }
         ("head" | "tail", [short]) => {
             files::number(short.strip_prefix('-')?)?;
@@ -776,8 +835,19 @@ fn descriptor_stage(tool: &str, args: &[&str]) -> files::Outcome {
         }
         _ => return None,
     }
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || !files::on_devfs(&meta)? {
+    let mut descriptor = false;
+    for name in paths {
+        if name.starts_with(['-', '+']) {
+            return None;
+        }
+        let meta = std::fs::metadata(name).ok()?;
+        let devfs = files::on_devfs(&meta)?;
+        if !(meta.is_file() || devfs && meta.file_type().is_fifo()) {
+            return None;
+        }
+        descriptor |= devfs;
+    }
+    if !descriptor {
         return None;
     }
     let dir = if tool == "cat" { "/bin" } else { "/usr/bin" };

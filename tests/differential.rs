@@ -912,6 +912,72 @@ fn descriptor_alias_at_parallel_threshold_respects_the_shared_offset() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn batch_descriptor_forms_keep_stage_order_and_cursor() {
+    use std::io::{Seek, SeekFrom};
+    let c = Case::new();
+    let data = b"hit:1\nhit:1\nsecond:2\nthird:3\n";
+    c.put(data);
+    let dir = c.dir.path();
+    symlink("/dev/fd/0", dir.join("alias")).unwrap();
+    fs::write(dir.join("begin"), b"begin-").unwrap();
+    fs::write(dir.join("end"), b"-END\n").unwrap();
+    let mut input = File::open(&c.file).unwrap();
+    let mut failures = Vec::new();
+    for stage in [
+        &["grep", "-c", "^"][..],
+        &["grep", "-c", "."],
+        &["grep", "-n", "^hit"],
+        &["grep", "-nE", "hit|third"],
+        &["grep", "-F", "-e", "hit", "-e", "third"],
+        &["sed", "-n", "1p;3p"],
+        &["sed", "-n", "-e", "1p", "-e", "3p"],
+        &["awk", "END {print NR}"],
+        &["wc", "-l", "begin"],
+        &["sed", "s/hit/found/g"],
+    ] {
+        let mut native = c.command(format!("/usr/bin/{}", stage[0]));
+        native.args(&stage[1..]).arg("alias");
+        let mut batch = c.command(&c.bin);
+        batch
+            .args(["batch", "cat", "begin", ":::"])
+            .args(stage)
+            .args(["alias", ":::", "cat", "end"]);
+        for offset in [0, data.len() / 2, data.len()] {
+            let mut read = |cmd: &mut Command| {
+                input.seek(SeekFrom::Start(offset as u64)).unwrap();
+                let result = run(cmd.stdin(input.try_clone().unwrap()));
+                (result, input.stream_position().unwrap())
+            };
+            let (mut want, pos) = read(&mut native);
+            want.stdout.splice(..0, b"begin-".iter().copied());
+            if want.status.success() {
+                want.stdout.extend_from_slice(b"-END\n");
+            }
+            if read(&mut batch) != (want, pos) {
+                failures.push((stage, offset));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn batch_descriptor_process_substitution_reads_pipe() {
+    use std::io::Write;
+    let c = Case::new();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"a\nb\n").unwrap();
+    drop(writer);
+    let result = run(c
+        .command(&c.bin)
+        .args(["batch", "grep", "-c", "^", "/dev/fd/0"])
+        .stdin(reader));
+    expect(result, 0, b"2\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn descriptor_batch_reads_once_and_rejects_write_options() {
     let c = Case::new();
     c.put("first\nsecond\n");
@@ -929,6 +995,11 @@ fn descriptor_batch_reads_once_and_rejects_write_options() {
     expect(c.invoke(&read, false, true), 0, b"first\nsecond\n");
     for stage in [
         &["sed", "-n", "w created", "alias"][..],
+        &["sed", "-n", "-e", "1p", "-e", "w created", "alias"],
+        &["sed", "s/first/hit/g;w created", "alias"],
+        &["awk", "END {print NR > \"created\"}", "alias"],
+        &["grep", "-F", "-e", "first", "-f", "in", "alias"],
+        &["wc", "-l", "-c", "alias"],
         &["sort", "-o", "created", "alias"],
         &["uniq", "alias", "created"],
     ] {
