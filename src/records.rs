@@ -3,7 +3,7 @@ use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem::Finder, memrchr
 use std::{
     env,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
 };
 
 pub fn run(
@@ -12,6 +12,18 @@ pub fn run(
     out: &mut impl Write,
     snapshot: Option<&[u8]>,
     c: bool,
+) -> Outcome {
+    run_retaining_grep(tool, args, out, snapshot, c, &mut None)
+}
+
+// The caller can rewind the very same open file if text validation declines.
+pub(crate) fn run_retaining_grep(
+    tool: &str,
+    args: &[&str],
+    out: &mut impl Write,
+    snapshot: Option<&[u8]>,
+    c: bool,
+    original: &mut Option<File>,
 ) -> Outcome {
     match (tool, args) {
         ("rg", [flags @ .., needle, path]) => {
@@ -60,7 +72,7 @@ pub fn run(
             ],
         ) if !path.contains('=') => last_record(regular(path)?, true, out),
         ("grep", ["-c", "^" | "$" | "", path]) if c && env::var_os("GREP_OPTIONS").is_none() => {
-            record_count(tool, regular(path)?, Rows::All, out)
+            record_count(tool, original.insert(regular(path)?), Rows::All, out)
         }
         (
             "grep",
@@ -73,7 +85,7 @@ pub fn run(
             let empty = (*re == "^$") != flag.contains('v');
             record_count(
                 tool,
-                regular(path)?,
+                original.insert(regular(path)?),
                 if empty { Rows::Empty } else { Rows::Nonempty },
                 out,
             )
@@ -118,7 +130,7 @@ pub fn run(
                 Mode::Print
             };
             if !c {
-                if ignore_case || !utf8_locale() {
+                if ignore_case || (!crate::EMBEDDED && !utf8_locale()) {
                     return None;
                 }
                 search.validate_utf8 = true;
@@ -129,7 +141,8 @@ pub fn run(
                 }
                 return search.in_memory(data, &finder, mode, out);
             }
-            let (f, meta) = crate::files::regular_info(path)?;
+            let (file, meta) = crate::files::regular_info(path)?;
+            let f = original.insert(file);
             if c && flag.contains('a') {
                 return Some(grep(f, finder, mode, out));
             }
@@ -148,7 +161,7 @@ pub fn run(
             if matches!(mode, Mode::Count) || (!search.invert && (size > MAX_TEXT || fits)) {
                 return search.collect(f, finder, mode, tool, out);
             }
-            search.in_memory(&text(f)?, &finder, mode, out)
+            search.in_memory(&read_text(f)?, &finder, mode, out)
         }
         ("cut", ["-b" | "-c", range, path]) => slice(range, path, out),
         ("cut", [arg, path]) if arg.starts_with("-b") || arg.starts_with("-c") => {
@@ -463,7 +476,11 @@ fn record_count(tool: &str, f: impl Read, rows: Rows, out: &mut impl Write) -> O
     Some(writeln!(out, "{count}").map(|_| u8::from(tool == "grep" && count == 0)))
 }
 
-fn text(f: File) -> Option<Vec<u8>> {
+fn text(mut f: File) -> Option<Vec<u8>> {
+    read_text(&mut f)
+}
+
+fn read_text(f: &mut File) -> Option<Vec<u8>> {
     let size = f.metadata().ok()?.len();
     if size > MAX_TEXT {
         return None;
@@ -652,17 +669,20 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     };
     if env::var_os("COMMAND_MODE").is_none()
         && let Some(finder) = pattern(needle)
-        && let Some(file) = regular(path)
+        && let Some(mut file) = regular(path)
     {
         if c {
             return Some(grep(file, finder, mode, out));
         }
         if utf8_locale()
-            && let Some(data) = text(file)
+            && let Some(data) = read_text(&mut file)
             && std::str::from_utf8(&data).is_ok()
         {
             return Some(grep(&data[..], finder, mode, out));
         }
+        return Some(file.rewind().and_then(|()| {
+            native_pipeline(false, path, needle, matches!(mode, Mode::Wc), Some(file))
+        }));
     }
     if path.starts_with('-') && path != "-" || needle.starts_with('-') {
         return None;
@@ -672,6 +692,7 @@ pub fn pipeline(args: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         path,
         needle,
         matches!(mode, Mode::Wc),
+        None,
     ))
 }
 
@@ -699,7 +720,13 @@ fn native_numbered(nl: bool, path: &str, script: &str) -> io::Result<u8> {
 }
 
 // Restrict fallback to the same grammar, including when a literal operand is "::".
-fn native_pipeline(cat: bool, path: &str, needle: &str, count: bool) -> io::Result<u8> {
+fn native_pipeline(
+    cat: bool,
+    path: &str,
+    needle: &str,
+    count: bool,
+    input: Option<File>,
+) -> io::Result<u8> {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     let mut grep = Command::new("/usr/bin/grep");
@@ -707,7 +734,10 @@ fn native_pipeline(cat: bool, path: &str, needle: &str, count: bool) -> io::Resu
     if count {
         grep.stdout(Stdio::piped());
     }
-    let mut source = if cat {
+    let mut source = if let Some(file) = input {
+        grep.stdin(file);
+        None
+    } else if cat {
         let mut child = Command::new("/bin/cat")
             .arg(path)
             .stdout(Stdio::piped())
@@ -899,7 +929,7 @@ impl Search {
     // Hold only the requested output until the final block passes validation.
     fn collect(
         mut self,
-        f: File,
+        f: impl Read,
         finder: Finder<'_>,
         mode: Mode,
         tool: &str,

@@ -32,4 +32,6 @@ Keep data out of awk programs and shell source. Use plain positive decimal line 
 
 ## Keep delegation explicit
 
+A compatible macOS JBash can execute `jutils batch head -n 2 file ::: wc -l file` in the shell for bounded regular files. `jutils batch ls -l dir` still requires a separate supported command. The embedded reader handles no writes. Replacing a file during native grep fallback leaves the open input and its original label intact.
+
 `jutils --gnu TOOL ...` requests a corresponding installed GNU tool. Use it only for requested GNU semantics. `jutils git` invokes PATH Git. Prefer the intended Git directly. Use `jutils apple-git` only for approved reads with `DEVELOPER_DIR` unset and `xcrun --find git` resolving to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Both wrappers can execute mutations. Preserve normal Git approval checks.

@@ -1,5 +1,6 @@
 //! One permission domain per stdio session. No socket, shell or native fallback.
 const SESSION: bool = true;
+const EMBEDDED: bool = false;
 mod bridge;
 pub mod context;
 mod diff;

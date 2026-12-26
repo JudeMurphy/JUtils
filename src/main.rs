@@ -1,5 +1,12 @@
 //! Explicit multicall entry point. Never parse a shell command or install shims.
 const SESSION: bool = false;
+const EMBEDDED: bool = false;
+
+// Identify a compatible read dispatcher without launching it or loading any code.
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__TEXT,__jutils_read1")]
+static READ_ABI: u8 = 1;
 mod diff;
 mod files;
 mod mutations;
@@ -10,7 +17,7 @@ mod records;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::{self, BufWriter, IsTerminal, Seek, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
@@ -28,16 +35,70 @@ Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
 See README.md for supported fast paths and delegated operations.";
 
 fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
-    let err = Command::new(program)
-        .arg0(std::path::Path::new(program).file_name().unwrap_or(program))
-        .args(args)
-        .exec();
+    execute(
+        Command::new(program)
+            .arg0(std::path::Path::new(program).file_name().unwrap_or(program))
+            .args(args),
+    )
+}
+
+fn execute(command: &mut Command) -> ExitCode {
+    let err = command.exec();
+    let program = command.get_program();
     eprintln!("jutils: {}: {err}", program.to_string_lossy());
     ExitCode::from(if err.kind() == io::ErrorKind::NotFound {
         127
     } else {
         126
     })
+}
+
+fn grep_or_native(
+    args: &[&str],
+    c: bool,
+    out: &mut impl Write,
+) -> Result<io::Result<u8>, Box<Command>> {
+    let mut original = None;
+    if let Some(result) = records::run_retaining_grep("grep", args, out, None, c, &mut original) {
+        return Ok(result);
+    }
+    let mut cmd = Command::new("/usr/bin/grep");
+    cmd.arg0("grep");
+    if let (Some(mut file), Some((path, options))) = (original, args.split_last()) {
+        if let Err(e) = file.rewind() {
+            return Ok(Err(e));
+        }
+        cmd.arg(format!("--label={path}"))
+            .args(options)
+            .arg("-")
+            .stdin(file);
+    } else {
+        cmd.args(args);
+    }
+    Err(Box::new(cmd))
+}
+
+#[test]
+fn grep_fallback_keeps_the_file_open_across_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("label with spaces");
+    let other = dir.path().join("other");
+    let args = ["-n", "-F", "hit", path.to_str().unwrap()];
+    for data in [b"hit first\0\n".as_slice(), b"hit first\nhit last\0\n"] {
+        std::fs::write(&path, data).unwrap();
+        let expected = Command::new("/usr/bin/grep").args(args).output().unwrap();
+        let mut out = Vec::new();
+        let mut fallback = grep_or_native(&args, true, &mut out).unwrap_err();
+        assert!(out.is_empty());
+        // Interpose exactly between the failed scan and the native launch.
+        std::fs::write(&other, "hit replacement\n").unwrap();
+        if data.starts_with(b"hit first\n") {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::rename(&other, &path).unwrap();
+        }
+        assert_eq!(fallback.output().unwrap(), expected);
+    }
 }
 
 fn main() -> ExitCode {
@@ -47,7 +108,7 @@ fn main() -> ExitCode {
     let name = if gnu { argv.next() } else { first };
     let tool = name.as_deref().and_then(OsStr::to_str).unwrap_or("");
     let args: Vec<_> = argv.collect();
-    let native = match tool {
+    let prefix = match tool {
         "--version" => {
             println!("jutils {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -56,12 +117,12 @@ fn main() -> ExitCode {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        "ls" | "cat" | "pwd" | "realpath" | "cp" | "mkdir" | "rm" => format!("/bin/{tool}"),
+        "ls" | "cat" | "pwd" | "realpath" | "cp" | "mkdir" | "rm" => "/bin/",
         "grep" | "cut" | "head" | "tail" | "sed" | "find" | "wc" | "sort" | "uniq" | "tr"
-        | "awk" | "nl" | "basename" | "dirname" | "readlink" | "stat" => format!("/usr/bin/{tool}"),
-        "ps" if !gnu => String::from("/bin/ps"),
-        "diff" => String::from("/usr/bin/diff"),
-        "rg" if !gnu => String::from("rg"),
+        | "awk" | "nl" | "basename" | "dirname" | "readlink" | "stat" => "/usr/bin/",
+        "ps" if !gnu => "/bin/",
+        "diff" => "/usr/bin/",
+        "rg" if !gnu => "",
         "git" if !gnu => return exec("git".as_ref(), &args),
         "apple-git" if !gnu => {
             // Recognize only known global options, forwarding the original argv unchanged.
@@ -89,7 +150,7 @@ fn main() -> ExitCode {
         "understand" | "impact" | "search-many" if !gnu => {
             return jcore::context::command(tool, &args);
         }
-        "pipe" | "batch" if !gnu => String::new(),
+        "pipe" | "batch" if !gnu => "",
         _ => {
             eprintln!("{HELP}");
             return ExitCode::from(2);
@@ -99,10 +160,11 @@ fn main() -> ExitCode {
         return exec(format!("g{tool}").as_ref(), &args);
     }
 
+    let native = || exec(format!("{prefix}{tool}").as_ref(), &args);
     // ripgrep treats a closed reader specially. Keep its pipe and terminal
     // behavior intact. Explicit batches use the same SIGPIPE for every stage.
     if tool == "rg" && !std::fs::metadata("/dev/fd/1").is_ok_and(|m| m.is_file()) {
-        return exec(native.as_ref(), &args);
+        return native();
     }
     // Rust ignores SIGPIPE by default. Match the Unix command line convention.
     unsafe {
@@ -124,11 +186,15 @@ fn main() -> ExitCode {
         {
             return ExitCode::from(status);
         }
-        return exec(native.as_ref(), &args);
+        return native();
     }
     let fast = standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let result = match (tool, parsed.as_deref()) {
+        ("grep", Some(a)) if fast => match grep_or_native(a, c, &mut out) {
+            Ok(result) => Some(result),
+            Err(mut cmd) => return execute(&mut cmd),
+        },
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
         ("pipe", Some(a)) => records::pipeline(a, c, &mut out),
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
@@ -146,7 +212,7 @@ fn main() -> ExitCode {
             eprintln!("jutils: unsupported pipeline (see jutils --help)");
             ExitCode::from(2)
         }
-        None => exec(native.as_ref(), &args),
+        None => native(),
     }
 }
 

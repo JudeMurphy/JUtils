@@ -20,6 +20,9 @@ pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
         return None;
     }
     let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+    if crate::EMBEDDED {
+        flags |= libc::O_NOFOLLOW;
+    }
     if crate::SESSION {
         // The worker only accepts physical paths under its fixed working directory.
         if std::path::Path::new(path).components().any(|c| {
@@ -36,6 +39,10 @@ pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
         }
         #[cfg(not(target_os = "macos"))]
         return None;
+    } else if crate::EMBEDDED {
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
     } else if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -45,7 +52,7 @@ pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() {
+    if !meta.is_file() || (crate::EMBEDDED && meta.len() > (8 << 20)) {
         return None;
     }
     // No need to duplicate and close stdout on every input in a batch.
@@ -131,61 +138,8 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             };
             find_named(path, pattern, kind, max_depth, terminator, out)
         }
-        ("tr", ["a-z", "A-Z"] | ["A-Z", "a-z"])
-            if c && fs::metadata("/dev/fd/0").ok()?.is_file() =>
-        {
-            Some(
-                blocks(io::stdin().lock(), |buf| {
-                    if args[0] == "a-z" {
-                        buf.make_ascii_uppercase();
-                    } else {
-                        buf.make_ascii_lowercase();
-                    }
-                    out.write_all(buf)
-                })
-                .map(|_| 0),
-            )
-        }
-        ("tr", ["-d", set]) if c && fs::metadata("/dev/fd/0").ok()?.is_file() => {
-            let byte = match *set {
-                "\\r" => b'\r',
-                "\\n" => b'\n',
-                "\\t" => b'\t',
-                "\\000" => 0,
-                s if literal(s) => s.as_bytes()[0],
-                _ => return None,
-            };
-            Some(
-                blocks(io::stdin().lock(), |buf| {
-                    let mut start = 0;
-                    for hit in memchr_iter(byte, buf) {
-                        out.write_all(&buf[start..hit])?;
-                        start = hit + 1;
-                    }
-                    out.write_all(&buf[start..])
-                })
-                .map(|_| 0),
-            )
-        }
-        ("tr", [from, to])
-            if c && literal(from) && literal(to) && fs::metadata("/dev/fd/0").ok()?.is_file() =>
-        {
-            let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
-            Some(
-                blocks(io::stdin().lock(), |buf| {
-                    // Fixed-size groups let LLVM vectorize the conditional stores.
-                    let (lanes, rest) = buf.as_chunks_mut::<64>();
-                    let translate = |x| if x == a { b } else { x };
-                    for lane in lanes {
-                        *lane = lane.map(translate);
-                    }
-                    for x in rest {
-                        *x = translate(*x);
-                    }
-                    out.write_all(buf)
-                })
-                .map(|_| 0),
-            )
+        ("tr", _) if c && fs::metadata("/dev/fd/0").ok()?.is_file() => {
+            translate(args, io::stdin().lock(), out)
         }
         ("cat", ["-n", path]) => {
             let mut prefix = records::LineNumber::new(1);
@@ -210,12 +164,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         }
         ("wc", ["-w", path]) if c => Some(count(regular(path)?, "-w", Some(path), out)),
         ("wc", [flag @ ("-l" | "-c" | "-lc" | "-cl"), path]) => {
-            let file = regular(path)?;
-            if *flag == "-c" {
-                let bytes = file.metadata().ok()?.len();
-                return Some(writeln!(out, " {bytes:7} {path}").map(|_| 0));
-            }
-            Some(count(file, flag, Some(path), out))
+            file_count(regular(path)?, flag, path, out)
         }
         ("wc", ["-l"]) if fs::metadata("/dev/fd/0").ok()?.is_file() => {
             Some(count(io::stdin().lock(), "-l", None, out))
@@ -270,6 +219,62 @@ pub(crate) fn sed_range(s: &str) -> Option<(usize, usize)> {
     let (start, end) = range.split_once(',').unwrap_or((range, range));
     let (start, end) = (number(start)?, number(end)?);
     (start <= end).then_some((start, end))
+}
+
+pub(crate) fn translate(args: &[&str], input: impl Read, out: &mut impl Write) -> Outcome {
+    match args {
+        ["a-z", "A-Z"] | ["A-Z", "a-z"] => Some(
+            blocks(input, |buf| {
+                if args[0] == "a-z" {
+                    buf.make_ascii_uppercase();
+                } else {
+                    buf.make_ascii_lowercase();
+                }
+                out.write_all(buf)
+            })
+            .map(|_| 0),
+        ),
+        ["-d", set] => {
+            let byte = match *set {
+                "\\r" => b'\r',
+                "\\n" => b'\n',
+                "\\t" => b'\t',
+                "\\000" => 0,
+                s if literal(s) => s.as_bytes()[0],
+                _ => return None,
+            };
+            Some(
+                blocks(input, |buf| {
+                    let mut start = 0;
+                    for hit in memchr_iter(byte, buf) {
+                        out.write_all(&buf[start..hit])?;
+                        start = hit + 1;
+                    }
+                    out.write_all(&buf[start..])
+                })
+                .map(|_| 0),
+            )
+        }
+        [from, to] if literal(from) && literal(to) => {
+            let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
+            Some(
+                blocks(input, |buf| {
+                    // Fixed-size groups let LLVM vectorize the conditional stores.
+                    let (lanes, rest) = buf.as_chunks_mut::<64>();
+                    let translate = |x| if x == a { b } else { x };
+                    for lane in lanes {
+                        *lane = lane.map(translate);
+                    }
+                    for x in rest {
+                        *x = translate(*x);
+                    }
+                    out.write_all(buf)
+                })
+                .map(|_| 0),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn literal(s: &str) -> bool {
@@ -369,7 +374,20 @@ pub(crate) fn word_counts<const AWK: bool>(buf: &[u8], prev_space: &mut bool) ->
     (words, lines)
 }
 
-fn count(input: impl Read, flag: &str, path: Option<&str>, out: &mut impl Write) -> io::Result<u8> {
+pub(crate) fn file_count(file: File, flag: &str, path: &str, out: &mut impl Write) -> Outcome {
+    if flag == "-c" {
+        let bytes = file.metadata().ok()?.len();
+        return Some(writeln!(out, " {bytes:7} {path}").map(|_| 0));
+    }
+    Some(count(file, flag, Some(path), out))
+}
+
+pub(crate) fn count(
+    input: impl Read,
+    flag: &str,
+    path: Option<&str>,
+    out: &mut impl Write,
+) -> io::Result<u8> {
     let mut n = 0u64;
     let mut bytes = 0u64;
     let mut words = 0u64;

@@ -227,6 +227,10 @@ Both commands handle nonadjacent duplicates. Use them for **one path per line**.
 
 ## Compatibility
 
+On macOS a matching [JBash](https://github.com/JudeMurphy/JBash) build links the read-only `reads/` crate from this checkout. With captured output, `jbash -c 'jutils batch head -n 2 README.md ::: wc -l README.md'` can run without starting a child. The shell checks the executable on every call. Older binaries, wrappers, unsupported forms and mutations still run separately. Use `jbash --no-fuse` for process-level auditing.
+
+A literal grep that encounters binary data or invalid text after opening a file rewinds that descriptor for native grep. This preserves the original file and its display name across replacement or removal.
+
 **Standalone commands fall back to the macOS utility** when JUtils cannot handle the requested form. This includes most nonliteral regular expressions, complex programs and most terminal formatting. Delegation adds startup time. For GNU behavior, `jutils --gnu sort ...` runs `gsort` from PATH. The prefix also works for `diff`, `cp`, `mkdir` and `rm`. Neither `ps` nor `rg` has a GNU mode. `jutils rg` uses ripgrep on PATH for fallback. A missing executable returns 127.
 
 The Rust paths below normally expect one regular file or directory, non-terminal stdout, and `COMMAND_MODE` unset. JUtils selects compatible operations automatically. Paths, supported find and process queries, numbered excerpts, byte cuts, line ranges, copies, byte and line counts, and case-sensitive literal searches work in UTF-8 locales. Fixed-string grep matches valid UTF-8 bytes without normalization. For example, `grep -n -F 'café' notes` and `grep -nF 'café' notes` use the same search. In UTF-8 locales invalid text, NUL bytes and case folding go to native grep or stop a batch before printing that stage. Other optimized operations require C or POSIX semantics. Use `LC_ALL=C` only when byte semantics are appropriate. Standalone commands retain native fallback and batches stop on unsupported stages.
