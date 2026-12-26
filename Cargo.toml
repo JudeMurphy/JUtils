@@ -15,6 +15,7 @@ path = "src/agent.rs"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+tempfile = { version = "3.27", default-features = false }
 memchr = "2.8.4"
 libc = "0.2.192"
 serde_json = "1.0.150"
@@ -33,7 +34,6 @@ strip = true
 
 [dev-dependencies]
 rand_mt = { version = "6.1", default-features = false }
-tempfile = { version = "3.27", default-features = false }
 wait-timeout = "0.2"
 
 [[example]]

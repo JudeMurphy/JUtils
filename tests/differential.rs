@@ -1684,3 +1684,66 @@ fn sed_overlapping_ranges_emit_in_input_order() {
     c.fast_on_file(&["sed", "-n", "1,2p;2p"]);
     c.on_file(&["sed", "-n", "1p;BAD"]);
 }
+
+#[test]
+fn replace_is_exact_atomic_and_cli_only() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let c = Case::new();
+    let root = c.dir.path();
+    c.put("start\r\nx\r\nx\r\nend");
+    fs::set_permissions(&c.file, fs::Permissions::from_mode(0o751)).unwrap();
+    for (name, text) in [
+        ("old", "start"),
+        ("new", "first"),
+        ("many", "x"),
+        ("none", "absent"),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    for (name, expected) in [("many", "2 matches on lines 2, 3"), ("none", "0 matches")] {
+        let result = c.j(&[
+            "replace", "in", "--files", "old", "new", "--files", name, "new",
+        ]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+        assert_eq!(fs::read(&c.file).unwrap(), b"start\r\nx\r\nx\r\nend");
+    }
+    symlink("in", root.join("link")).unwrap();
+    fs::write(root.join("binary"), b"start\0").unwrap();
+    for path in ["link", "binary", "."] {
+        assert!(
+            !c.j(&["replace", path, "--files", "old", "new"])
+                .status
+                .success()
+        );
+    }
+    assert_eq!(
+        c.j(&["batch", "replace", "in", "--files", "old", "new"])
+            .status
+            .code(),
+        Some(2)
+    );
+    expect(
+        c.j(&["replace", "in", "--all", "--files", "many", "new"]),
+        0,
+        b"",
+    );
+    fs::write(
+        root.join("instructions"),
+        r#"[{"old":"start","new":"A"},{"old":"end","new":"B"}]"#,
+    )
+    .unwrap();
+    let mut cmd = c.command(&c.bin);
+    expect(
+        run(cmd
+            .args(["replace", "in"])
+            .stdin(File::open(root.join("instructions")).unwrap())),
+        0,
+        b"",
+    );
+    assert_eq!(fs::read(&c.file).unwrap(), b"A\r\nfirst\r\nfirst\r\nB");
+    assert_eq!(
+        fs::metadata(&c.file).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+}

@@ -15,6 +15,7 @@ mod paths;
 #[cfg(target_os = "macos")]
 mod ps;
 mod records;
+mod replace;
 #[cfg(target_os = "macos")]
 mod sha256;
 
@@ -29,6 +30,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils impact --git /path/to/git [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
        jutils git [ARG ...] | jutils apple-git [ARG ...]
+       jutils replace FILE [--all] [--files OLD NEW ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
@@ -112,6 +114,15 @@ fn main() -> ExitCode {
     let tool = name.as_deref().and_then(OsStr::to_str).unwrap_or("");
     let args: Vec<_> = argv.collect();
     let prefix = match tool {
+        "replace" if !gnu => {
+            return match replace::run(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("jutils replace: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         "--version" => {
             println!("jutils {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
