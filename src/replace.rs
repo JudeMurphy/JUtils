@@ -569,15 +569,16 @@ fn held_writer_changes_bytes_after_last_check() -> io::Result<()> {
     use std::fs;
     use std::os::unix::fs::FileExt;
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("target");
     let new = dir.path().join("new");
     fs::write(&new, "replacement")?;
-    let args = [
-        "--files".into(),
-        path.clone().into_os_string(),
-        new.into_os_string(),
-    ];
-    for value in [b"edited".as_slice(), b"new"] {
+    // A concurrent process launch can briefly retain the preceding inode's lock.
+    for (name, value) in [("longer", b"edited".as_slice()), ("same-length", b"new")] {
+        let path = dir.path().join(name);
+        let args = [
+            "--files".into(),
+            path.clone().into_os_string(),
+            new.clone().into_os_string(),
+        ];
         fs::write(&path, "old")?;
         let writer = OpenOptions::new().write(true).open(&path)?;
         let saved = writer.metadata()?.modified()?;
@@ -585,7 +586,10 @@ fn held_writer_changes_bytes_after_last_check() -> io::Result<()> {
             writer.write_all_at(value, 0)?;
             writer.set_modified(saved)
         });
-        assert!(result.unwrap_err().to_string().contains("changed"));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "input changed during replacement"
+        );
         assert_eq!(fs::read(&path)?, value);
         assert_eq!(path.metadata()?.ino(), writer.metadata()?.ino());
     }
