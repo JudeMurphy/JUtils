@@ -6,14 +6,19 @@ The [summary](utility-results.json) gives the input commands, machine, executabl
 
 Use a clean directory for results. The script writes `utility-results.json` and `utility-rounds.csv` there. It creates temporary fixtures and never reads a project as input.
 
-1. Use macOS with Python 3, Xcode Command Line Tools and a release build of JUtils at `~/.local/bin/jutils`. The recorded build was `af6c3cd`.
+1. Use macOS with Python 3, Xcode Command Line Tools and Rust. This run compared release build a797c93 with the installed af6c3cd release from before the documentation updates. The baseline executable matched the hash in the previous results.
 2. Put GNU `gcat`, `ghead`, `gsort`, `ggrep`, `gsed`, `gwc`, `gfind`, uutils `uu-head`, `uu-tail`, `uu-nl`, `uu-sort`, `uu-wc`, ripgrep `rg` and `fd` on PATH. The [version list](utility-results.json#L8) identifies the tested builds. The Homebrew bottles were unpacked privately for this run.
 3. From the JUtils checkout, run the following. Set `--revision` to the build you actually used.
 
 ```sh
+cargo build --release --locked --bin jutils
 script="$PWD/bench/compare_utilities.py"
-work=$(mktemp -d) && cd "$work" && python3 -I "$script" --revision af6c3cd
+candidate="$PWD/target/release/jutils"
+work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
+  --revision a797c93 --jutils "$candidate" --before "$HOME/.local/bin/jutils"
 ```
+
+The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
 ## What was timed
 
