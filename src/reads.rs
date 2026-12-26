@@ -50,14 +50,13 @@ pub fn read(
     let (&tool, args) = argv.split_first()?;
     let mut out = Buffer::default();
     let code = if tool == "jutils" && args.first() == Some(&"batch") {
-        let mut status = 0;
         for stage in args[1..].split(|s| *s == ":::") {
-            status = one(cwd, stage, c, &mut out, &mut None)?;
-            if status != 0 {
-                break;
+            // The CLI runs all stages and names the failed one on stderr.
+            if one(cwd, stage, c, &mut out, &mut None)? != 0 {
+                return None;
             }
         }
-        status
+        0
     } else if tool == "jutils" {
         one(cwd, args, c, &mut out, original)?
     } else {
@@ -196,4 +195,21 @@ pub fn filter(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
     }
     .ok()?;
     Some((code, out.0))
+}
+
+#[cfg(test)]
+#[test]
+fn batch_with_a_miss_goes_to_the_cli_before_output() {
+    let dir = std::env::temp_dir().join(format!("jutils-reads-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), "one\ntwo\n").unwrap();
+    let run = |line: &str| {
+        let argv: Vec<_> = line.split(' ').collect();
+        read(&dir, &argv, true, &mut None)
+    };
+    let hit = run("jutils batch grep -nF two a ::: head -n 1 a");
+    let miss = run("jutils batch grep -nF zzz a ::: head -n 1 a");
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(hit, Some((0, b"2:two\none\n".to_vec())));
+    assert_eq!(miss, None);
 }
