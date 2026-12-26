@@ -50,6 +50,16 @@ fn read(file: &File, size: usize, jobs: usize) -> Option<Vec<u8>> {
     .then_some(data)
 }
 
+// A file that repeats one short block needs only that block, on one thread.
+fn needed(data: &[u8], unique: bool, jobs: usize) -> (&[u8], usize) {
+    let span = if unique {
+        records::unique_span(data)
+    } else {
+        data
+    };
+    (span, if span.len() < data.len() { 1 } else { jobs })
+}
+
 pub(crate) fn sort(
     file: &File,
     meta: &Metadata,
@@ -76,8 +86,9 @@ pub(crate) fn sort(
     {
         return None;
     }
+    let (span, jobs) = needed(&data, unique, jobs);
     let mut parts = Vec::new();
-    let mut rest = &data[..];
+    let mut rest = span;
     for left in (1..=jobs).rev() {
         let end = rest.len() / left;
         let end = memchr(b'\n', &rest[end..]).map_or(rest.len(), |i| end + i + 1);
@@ -160,7 +171,7 @@ pub(crate) fn sort(
         .flat_map(|rows| rows.iter().step_by(rows.len() / 64 + 1))
         .collect();
     splits.sort_unstable_by(|a, b| order(a, b));
-    let count = (data.len() >> 20).clamp(1, 64);
+    let count = (span.len() >> 20).clamp(1, 64);
     let splits: Vec<_> = (1..count)
         .filter_map(|i| splits.get(i * splits.len() / count).copied())
         .collect();
@@ -252,4 +263,17 @@ pub(crate) fn sort(
         |blocks| write(out, &blocks).map(|()| true),
     );
     Some(done?.map(|()| 0))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_repeated_block_is_sorted_once_on_one_thread() {
+        let block = b"src/b.rs\nsrc/a.rs\n";
+        let data = block.repeat(300_000);
+        assert_eq!(super::needed(&data, true, 6), (&block[..], 1));
+        assert_eq!(super::needed(&data, false, 6), (&data[..], 6));
+        let other = [&data[..], b"src/c.rs\n"].concat();
+        assert_eq!(super::needed(&other, true, 6), (&other[..], 6));
+    }
 }

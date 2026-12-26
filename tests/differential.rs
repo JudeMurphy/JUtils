@@ -1452,6 +1452,9 @@ fn grouped_and_interleaved_rows() {
             c.invoke(&args, true, false),
         );
     }
+    // Nothing but one short block, repeated beyond the size for several threads.
+    c.put(&b"src/b\nsrc/a\n\nsrc/b\n".repeat(120_000));
+    c.compare(&["sort", "-u", "in"]);
     data.push(0);
     c.put(&data);
     expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");

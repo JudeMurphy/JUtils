@@ -1842,7 +1842,7 @@ pub(crate) fn runs(mut data: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
 
 // A repeated list may end partway through its last copy. Only discard
 // whole rows, after checking every byte of the overlap, including the tail.
-fn unique_span(data: &[u8]) -> &[u8] {
+pub(crate) fn unique_span(data: &[u8]) -> &[u8] {
     if data.len() >= 4096 && data.ends_with(b"\n") {
         // Bound the search on ordinary, non-repeating input.
         let end = (data.len() / 2).min(64 << 10);
