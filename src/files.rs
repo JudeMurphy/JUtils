@@ -667,8 +667,10 @@ fn find_named(
     terminator: u8,
     out: &mut impl Write,
 ) -> Outcome {
-    let suffix = pattern.strip_prefix('*');
-    let key = suffix.unwrap_or(pattern);
+    let key = pattern
+        .strip_prefix('*')
+        .or_else(|| pattern.strip_suffix('*'))
+        .unwrap_or(pattern);
     if path.starts_with(['-', '!', '('])
         || path.ends_with('/')
         || pattern.is_empty()
@@ -679,8 +681,7 @@ fn find_named(
         return None;
     }
     let mut walk = Walk {
-        key: key.as_bytes(),
-        suffix: suffix.is_some(),
+        pattern: pattern.as_bytes(),
         kind,
         max_depth,
         terminator,
@@ -697,8 +698,7 @@ fn find_named(
 
 #[cfg(target_os = "macos")]
 struct Walk<'a> {
-    key: &'a [u8],
-    suffix: bool,
+    pattern: &'a [u8],
     kind: Option<u8>,
     max_depth: usize,
     terminator: u8,
@@ -709,10 +709,10 @@ struct Walk<'a> {
 #[cfg(target_os = "macos")]
 impl Walk<'_> {
     fn matches(&self, name: &[u8]) -> bool {
-        if self.suffix {
-            name.ends_with(self.key)
-        } else {
-            name == self.key
+        match self.pattern {
+            [b'*', suffix @ ..] => name.ends_with(suffix),
+            [prefix @ .., b'*'] => name.starts_with(prefix),
+            exact => name == exact,
         }
     }
 

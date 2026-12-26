@@ -352,7 +352,21 @@ fn ripgrep_reads_only_explicit_files() {
         b"2:fn test\n4:fn other\n",
     );
     expect(c.j(&["batch", "rg", "absent", "in"]), 1, b"");
-    // No rg on this PATH. A regular output file must still use the Rust path.
+    // No rg on this PATH. All three ordinary output destinations must work in Rust.
+    for (destination, expected) in [
+        (Stdio::piped(), &b"2:fn test\n4:fn other\n"[..]),
+        (Stdio::null(), &b""[..]),
+    ] {
+        expect(
+            run(c
+                .command(&c.bin)
+                .args(["rg", "-nF", "fn ", "in"])
+                .env("PATH", c.dir.path())
+                .stdout(destination)),
+            0,
+            expected,
+        );
+    }
     let captured = c.dir.path().join("matches");
     expect(
         run(c
@@ -813,6 +827,10 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
         &["grep", "-c", "."],
         &["awk", "END {print NR}"],
         &["sed", "s/hit/found/g"],
+        &["sed", "-n", "/^hit/p"],
+        &["sed", "-n", "/hit$/="],
+        &["cut", "-di", "-f2"],
+        &["awk", "/^hit/ {print NR}"],
     ];
     let mut data = vec![b'x'; (128 << 10) - 1];
     data.extend_from_slice("😀\r\n\nhit文hit\nhit".as_bytes());
@@ -1861,6 +1879,24 @@ fn git() {
             }
         }
     }
+}
+
+#[test]
+fn anchored_literal_followed_by_space() {
+    let mut c = Case::new();
+    let pattern = "^ab[[:space:]]+";
+    c.put(b"ab\nab a\nxab b\nab\t\nab\r\nab\x0b\nab\x0c\nab");
+    expect(
+        c.j(&["batch", "rg", "-n", pattern, "in"]),
+        0,
+        b"2:ab a\n4:ab\t\n5:ab\r\n6:ab\x0b\n7:ab\x0c\n",
+    );
+    for locale in ["C", "en_US.UTF-8"] {
+        c.locale = locale;
+        c.fast_on_file(&["grep", "-nE", pattern]);
+    }
+    c.put("ab \nab\u{2002}x\n");
+    c.on_file(&["grep", "-nE", pattern]);
 }
 
 #[test]
