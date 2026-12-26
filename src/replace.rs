@@ -39,7 +39,7 @@ fn open(path: &Path) -> io::Result<File> {
 fn rules(mut args: &[OsString]) -> io::Result<Vec<(String, String)>> {
     let usage = || {
         io::Error::other(
-            "expected [{\"old\":\"...\",\"new\":\"...\"}] on stdin or --files OLD NEW pairs",
+            "expected [{\"old\":\"...\",\"new\":\"...\"}] on stdin or --files OLD_FILE NEW_FILE pairs",
         )
     };
     let mut edits = Vec::new();
@@ -59,10 +59,16 @@ fn rules(mut args: &[OsString]) -> io::Result<Vec<(String, String)>> {
             if flag != "--files" {
                 return Err(usage());
             }
-            edits.push((
-                io::read_to_string(open(Path::new(old))?)?,
-                io::read_to_string(open(Path::new(new))?)?,
-            ));
+            let read = |name: &OsString| {
+                open(Path::new(name))
+                    .and_then(io::read_to_string)
+                    .map_err(|e| {
+                        let name = name.to_string_lossy();
+                        let name: String = name.chars().take(60).collect();
+                        io::Error::new(e.kind(), format!("--files takes file names, {name:?}: {e}"))
+                    })
+            };
+            edits.push((read(old)?, read(new)?));
             args = rest;
         }
         if !args.is_empty() {
@@ -97,16 +103,33 @@ fn same_version(a: &Metadata, b: &Metadata) -> bool {
 }
 
 pub(super) fn run(args: &[OsString]) -> io::Result<()> {
-    if args.is_empty() {
+    // The grouped form always shows its changes.
+    if args.is_empty() || args == ["--show"] {
         return multi();
     }
     let (path, args) = args
         .split_first()
         .ok_or_else(|| io::Error::other("missing file"))?;
-    let all = args.first().is_some_and(|a| a == "--all");
-    apply(Path::new(path), all, &args[usize::from(all)..], || Ok(()))
+    let (mut all, mut show, mut args) = (false, false, args);
+    while let [flag, rest @ ..] = args {
+        match flag.to_str() {
+            Some("--all") if !all => all = true,
+            Some("--show") if !show => show = true,
+            _ => break,
+        }
+        args = rest;
+    }
+    let plan = prepare(Path::new(path), all, rules(args)?)?;
+    plan.commit(|| Ok(()))?;
+    if show {
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        plan.report(&mut out)?;
+        out.flush()?;
+    }
+    Ok(())
 }
 
+#[cfg(test)]
 fn apply(
     path: &Path,
     all: bool,
@@ -244,6 +267,7 @@ impl Plan<'_> {
         }
         let mut spans = self.lines.iter().peekable();
         let mut end = 0;
+        let mut shown = 0;
         for (index, line) in self.changed.split('\n').enumerate() {
             let num = index + 1;
             while let Some(&&(a, b)) = spans.peek() {
@@ -254,6 +278,14 @@ impl Plan<'_> {
                 spans.next();
             }
             if num <= end {
+                shown += 1;
+                if shown > 400 {
+                    return writeln!(
+                        out,
+                        "{}: … changes continue at line {num}",
+                        self.path.display()
+                    );
+                }
                 writeln!(out, "{}:{num}:{line}", self.path.display())?
             }
         }

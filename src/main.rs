@@ -20,6 +20,8 @@ mod records;
 mod replace;
 #[cfg(target_os = "macos")]
 mod sha256;
+#[cfg(target_os = "macos")]
+mod stages;
 mod stdio;
 mod streams;
 #[cfg(target_os = "macos")]
@@ -35,14 +37,17 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils understand [--root DIR] [--full] [--git /path/to/git] QUERY
        jutils impact [--git /path/to/git] [--root DIR] [--full] [QUERY]
        jutils search-many [--root DIR] TEXT ...
-       jutils wait [--timeout MS] file PATH | text PATH TEXT | pid PID
+       jutils wait [--timeout MS] [--tail N] file PATH | text PATH TEXT | pid PID
+       jutils grep [-nFEiw] --block TEXT FILE ...  (each hit with its function, 400 lines at most)
        jutils failures LOG  (Jest, Playwright, pytest, cargo, Gradle)
        jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
-       jutils replace FILE [--all] [--files OLD NEW ...]
+       jutils replace FILE [--all] [--show] [--files OLD_FILE NEW_FILE ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
-       Batch supports multiple files for head tail grep wc ls cat and sed -n ranges.
+       Batch supports multiple files for head tail grep wc ls cat and sed -n ranges,
+       rg, git [-C DIR] status|diff|log|show|rev-parse, and filters after :: such as
+       jutils batch git log -9 --oneline :: cut -c1-80 ::: cat LOG :: rg '^FAIL' :: tail -n 8
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
@@ -668,6 +673,12 @@ fn main() -> ExitCode {
     let name = if gnu { argv.next() } else { first };
     let tool = name.as_deref().and_then(OsStr::to_str).unwrap_or("");
     let args: Vec<_> = argv.collect();
+    if tool == "grep"
+        && !gnu
+        && let Some(code) = jcore::block::command(&args)
+    {
+        return code;
+    }
     let prefix = match tool {
         #[cfg(target_os = "macos")]
         "wait" if !gnu => return wait::command(&args),
@@ -990,16 +1001,30 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
             eprintln!("jutils: empty batch stage {}", i + 1);
             return ExitCode::from(2);
         };
+        #[cfg(target_os = "macos")]
+        let filtered = *tool != "pipe" && stages::has_filter(stage);
+        #[cfg(not(target_os = "macos"))]
+        let filtered = false;
         let result = if *tool == "pipe" {
             records::pipeline(argv, c, out)
+        } else if filtered {
+            None
         } else {
             files::run(tool, argv, c, out)
         };
         #[cfg(target_os = "macos")]
-        let result = result
-            .or_else(|| records::batch_text(tool, argv, out))
-            .or_else(|| descriptor_stage(tool, argv))
-            .or_else(|| native_read::run(tool, argv, out));
+        let result = if filtered {
+            stages::run(stage, out)
+        } else {
+            result
+                .or_else(|| records::batch_text(tool, argv, out))
+                .or_else(|| descriptor_stage(tool, argv))
+                .or_else(|| native_read::run(tool, argv, out))
+                .or_else(|| match *tool {
+                    "git" | "rg" => stages::run(stage, out),
+                    _ => None,
+                })
+        };
         let Some(status) = result else {
             eprintln!(
                 "jutils: batch stage {} ({tool}) unavailable, run this command separately",

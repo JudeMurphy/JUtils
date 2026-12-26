@@ -173,20 +173,30 @@ fn watch_file(path: &Path, needle: Option<&[u8]>, deadline: Instant) -> io::Resu
         }
     }
 }
-const HELP: &str = "jutils wait [--timeout MS] file PATH | text PATH TEXT | pid PID (default 30000 ms, exit 0 ready, 124 timeout, 2 error)";
+const HELP: &str = "jutils wait [--timeout MS] [--tail N] file PATH | text PATH TEXT | pid PID (default 30000 ms, exit 0 ready, 124 timeout, 2 error; --tail prints the last N lines of PATH in both cases)";
 fn run(args: &[OsString]) -> io::Result<bool> {
     let usage = || io::Error::other(HELP);
-    let (ms, args) = match args {
-        [opt, n, rest @ ..] if opt == "--timeout" => (
-            n.to_str().and_then(|s| s.parse().ok()).ok_or_else(usage)?,
-            rest,
-        ),
-        _ => (30000, args),
-    };
+    let (mut ms, mut tail, mut args) = (30000u64, 0u64, args);
+    while let [opt, n, rest @ ..] = args
+        && (opt == "--timeout" || opt == "--tail")
+    {
+        let n = n.to_str().and_then(|s| s.parse().ok()).ok_or_else(usage)?;
+        if opt == "--timeout" {
+            ms = n
+        } else if (1..=1000).contains(&n) {
+            tail = n
+        } else {
+            return Err(usage());
+        }
+        args = rest;
+    }
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(ms))
         .ok_or_else(usage)?;
-    match args {
+    if tail > 0 && !matches!(args, [m, ..] if m == "file" || m == "text") {
+        return Err(usage());
+    }
+    let ready = match args {
         [m] if m == "--help" => {
             println!("{HELP}");
             Ok(true)
@@ -209,7 +219,19 @@ fn run(args: &[OsString]) -> io::Result<bool> {
             }
         }
         _ => Err(usage()),
+    }?;
+    // On a timeout the end of the log says how far the job got.
+    if tail > 0 && Path::new(&args[1]).metadata().is_ok_and(|m| m.is_file()) {
+        let status = std::process::Command::new("/usr/bin/tail")
+            .args(["-n", &tail.to_string(), "--"])
+            .arg(&args[1])
+            .stdin(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("tail {status}")));
+        }
     }
+    Ok(ready)
 }
 pub fn command(args: &[OsString]) -> ExitCode {
     match run(args) {
