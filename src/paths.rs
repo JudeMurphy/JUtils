@@ -8,6 +8,10 @@ use std::{
 };
 
 pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
+    run_in(Path::new(""), tool, args, out)
+}
+
+pub(crate) fn run_in(cwd: &Path, tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
     let (paths, suffix) = match (tool, args) {
         ("pwd", [] | ["-L"] | ["-P"]) => {
             let cwd = env::current_dir().ok()?;
@@ -21,14 +25,16 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                     .map(|_| 0),
             );
         }
-        ("readlink", [path] | ["-n", path]) | ("realpath", [path]) if !path.starts_with('-') => {
+        ("readlink", [path] | ["-n", path]) | ("realpath", [path])
+            if !path.is_empty() && !path.starts_with('-') =>
+        {
             let value = if tool == "readlink" {
-                fs::read_link(path).ok()?
+                fs::read_link(cwd.join(path)).ok()?
             } else {
                 if !Path::new("/bin/realpath").is_file() {
                     return None;
                 }
-                fs::canonicalize(path).ok()?
+                fs::canonicalize(cwd.join(path)).ok()?
             };
             return Some(out.write_all(value.as_os_str().as_bytes()).and_then(|()| {
                 if args.len() == 1 {
@@ -48,10 +54,10 @@ pub fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             // A missing late operand must delegate before any partial listing.
             let mut result = Vec::new();
             for &path in paths {
-                if path.starts_with('-') {
+                if path.is_empty() || path.starts_with('-') {
                     return None;
                 }
-                let meta = fs::symlink_metadata(path).ok()?;
+                let meta = fs::symlink_metadata(cwd.join(path)).ok()?;
                 match *format {
                     "%z" => writeln!(result, "{}", meta.size()),
                     "%m" => writeln!(result, "{}", meta.mtime()),

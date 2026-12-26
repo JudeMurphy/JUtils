@@ -5,7 +5,7 @@ const EMBEDDED: bool = false;
 // Identify a compatible read dispatcher without launching it or loading any code.
 #[cfg(target_os = "macos")]
 #[used]
-#[unsafe(link_section = "__TEXT,__jutils_read1")]
+#[unsafe(link_section = "__TEXT,__jutils_read2")]
 static READ_ABI: u8 = 1;
 mod alternatives;
 mod diff;
@@ -18,6 +18,7 @@ mod records;
 mod replace;
 #[cfg(target_os = "macos")]
 mod sha256;
+mod streams;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -36,7 +37,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
        jutils pipe {nl -ba|cat -n} FILE :: sed -n START,ENDp
 Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
-       pwd basename dirname realpath readlink stat rg diff shasum cp mkdir rm ps
+       pwd basename dirname realpath readlink stat rg diff shasum date comm rev cp mkdir rm ps
 See README.md for supported fast paths and delegated operations.";
 
 fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
@@ -136,7 +137,15 @@ fn main() -> ExitCode {
         | "awk" | "nl" | "basename" | "dirname" | "readlink" | "stat" => "/usr/bin/",
         "ps" if !gnu => "/bin/",
         "diff" => "/usr/bin/",
-        "shasum" if !gnu => "/usr/bin/",
+        "shasum" | "comm" | "rev" if !gnu => "/usr/bin/",
+        "date"
+            if !gnu
+                && args.len() == 2
+                && args[0] == "-u"
+                && args[1].as_encoded_bytes().starts_with(b"+") =>
+        {
+            "/bin/"
+        }
         "rg" if !gnu => "",
         "git" if !gnu => return exec("git".as_ref(), &args),
         "apple-git" if !gnu => {
@@ -203,7 +212,11 @@ fn main() -> ExitCode {
         }
         return native();
     }
-    let fast = standard && !io::stdout().is_terminal();
+    // Rust stdout suppresses EBADF. Let native commands report their own write errors.
+    // SAFETY: F_GETFL reads descriptor flags without a third argument.
+    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+    let writable = flags >= 0 && flags & libc::O_ACCMODE != libc::O_RDONLY;
+    let fast = writable && standard && !io::stdout().is_terminal();
     let mut out = BufWriter::with_capacity(128 * 1024, io::stdout().lock());
     let result = match (tool, parsed.as_deref()) {
         ("grep", Some(a)) if fast => match grep_or_native(a, c, &mut out) {
@@ -211,7 +224,7 @@ fn main() -> ExitCode {
             Err(mut cmd) => return execute(&mut cmd),
         },
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
-        ("pipe", Some(a)) => records::pipeline(a, c, &mut out),
+        ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
         _ => None,
     };

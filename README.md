@@ -298,6 +298,26 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 
 **Deduplication** with `awk '!seen[$0]++'` or large `sort -u` streams complete records, retaining at most 262,144 distinct lines and 16 MiB of key bytes. Each record must fit within 32 MiB and contain no NUL. Larger sets delegate when invoked separately.
 
+### Read several forms in one call
+
+Use captured output for the fast paths. The CLI, batch, agent and `jutils_read` share the following read operations. The agent and MCP still require physical paths inside the session root.
+
+| Example | Limits and fallback |
+| --- | --- |
+| `grep -nE '^Error\|failed$' log`, `grep -F -e foo -e bar log` | One text file, up to 128 literal alternatives with optional anchors for ERE. Flags include `-n`, `-v`, `-c`, `-h` and byte-locale `-i`. Expressions such as `a.*b` use native grep. |
+| `shasum -a 256 a b` | Streams regular files through macOS CommonCrypto. Other algorithms delegate. |
+| `sed -n '10,20p;15p' log`, `sed -n -e 1p -e 3,5p log` | Decimal addresses in input order. Overlaps print once per matching command. Relative addresses delegate. |
+| `head -6 log`, `tail -1 log`, `wc -l a b` | Positive short counts without leading zeros. Multiple paths print the BSD total. |
+| `ls -t src` | Byte locale, one physical directory, no color overrides. Use standalone `ls -l` or `ls -ld` for long listings. |
+
+Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, `comm -23 left right` on sorted newline-terminated text. Uncertain forms such as timezone names and unterminated sort input on a 4 KiB boundary delegate or stop a batch. A batch never launches a fallback program.
+
+### Replace exact text with the standalone CLI
+
+Run `jutils replace notes.txt --files old.txt new.txt` or `jutils replace notes.txt < edits.json` with a JSON array such as `[{"old":"first","new":"second"}]`. Repeat `--files OLD NEW` for more pairs. All rules match the original UTF-8 text. Missing or ambiguous matches report counts and line numbers with status 1. Place `--all` after the target for all nonoverlapping matches. Links, directories, NUL bytes and overlapping edits are refused. Batch, the embedded library, the agent and MCP cannot invoke this write.
+
+The CLI holds an advisory lock, writes a temporary file beside the original, preserves permission bits, checks identity and timestamps, then renames it. Supply replacement newlines exactly as wanted. Other bytes, including CRLF and a missing last newline, stay intact. Avoid concurrent editors that ignore locks. A change between the final check and rename can still race. The new inode does not preserve hard-link relationships, ownership, ACLs or extended attributes.
+
 ### Batch short reads
 
 In `batch`, each command opens its named input afresh and shares one output buffer. JUtils concatenates the results byte for byte without adding separators. A nonzero status stops the batch, like shell `&&`. For example, a grep with no matches returns 1. Earlier output stays visible. Commands that read stdin advance the same stream.

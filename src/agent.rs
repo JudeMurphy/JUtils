@@ -17,6 +17,7 @@ mod records;
 mod session_git;
 #[cfg(target_os = "macos")]
 mod sha256;
+mod streams;
 mod symbols;
 
 use serde_json::{Value, json};
@@ -128,9 +129,8 @@ impl Session {
             "index" => Some(self.index.run(args, out)),
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
-            | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename" | "dirname" => {
-                files::run(tool, args, true, out)
-            }
+            | "rev" | "comm" | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename"
+            | "dirname" => files::run(tool, args, true, out),
             _ => None,
         };
         match read {

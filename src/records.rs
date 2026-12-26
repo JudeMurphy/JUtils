@@ -166,28 +166,7 @@ pub(crate) fn run_retaining_grep(
             }
             search.in_memory(&read_text(f)?, &finder, mode, out)
         }
-        ("cut", ["-b" | "-c", range, path]) => slice(range, path, out),
-        ("cut", [arg, path]) if arg.starts_with("-b") || arg.starts_with("-c") => {
-            slice(&arg[2..], path, out)
-        }
-        ("cut", [options @ .., path]) => {
-            let (sep, field) = match options {
-                ["-d", sep, "-f", field] => (*sep, *field),
-                ["-f", field] => ("\t", *field),
-                [delim, field] => (delim.strip_prefix("-d")?, field.strip_prefix("-f")?),
-                [field] => ("\t", field.strip_prefix("-f")?),
-                _ => return None,
-            };
-            if sep.len() != 1 || sep == "\n" {
-                return None;
-            }
-            let field = number(field)?;
-            if field > 2048 {
-                return None;
-            }
-            let sep = sep.as_bytes()[0];
-            Some(cut(regular(path)?, sep, field, out))
-        }
+        ("cut", [options @ .., path]) => cut_input(options, regular(path)?, out),
         ("sed", ["-n", script, path]) => {
             let (needle, cmd) = script.strip_prefix('/')?.split_once('/')?;
             let mode = match cmd {
@@ -308,53 +287,70 @@ pub(crate) fn run_retaining_grep(
             let unique = args.len() == 2 && args[0] == "-u";
             let f = regular(path)?;
             if unique && f.metadata().ok()?.len() > MAX_TEXT {
+                use std::os::unix::fs::FileExt;
+                let len = f.metadata().ok()?.len();
+                if len.is_multiple_of(4096) {
+                    let mut end = [0];
+                    f.read_exact_at(&mut end, len.checked_sub(1)?).ok()?;
+                    if end != [b'\n'] {
+                        return None;
+                    }
+                }
                 return distinct(f, true, out);
             }
             let data = text(f)?;
-            let data = if unique { unique_span(&data) } else { &data };
-            let count = memchr_iter(b'\n', data).count();
-            if count > 1_000_000 {
-                return if unique {
-                    distinct(data, true, out)
-                } else {
-                    None
-                };
-            }
-            if unique {
-                let mut lines = Vec::with_capacity(count + 1);
-                lines.extend(runs(data).map(|(row, _)| body(row)));
-                lines.sort_unstable();
-                lines.dedup();
-                return Some(write_lines(lines.into_iter(), out));
-            }
-            // Sample first so high-cardinality inputs can keep the smaller line index.
-            let sample: Vec<_> = split(data).map(body).take(129).collect();
-            if sample.windows(2).filter(|p| p[0] == p[1]).count() >= 32 {
-                let mut runs: Vec<_> = runs(data).map(|(row, n)| (body(row), n)).collect();
-                runs.sort_unstable_by_key(|r| r.0);
-                if args.len() == 2 {
-                    runs.reverse();
-                }
-                Some(write_lines(
-                    runs.into_iter()
-                        .flat_map(|(row, n)| std::iter::repeat_n(row, n)),
-                    out,
-                ))
-            } else {
-                let mut lines = Vec::with_capacity(count + 1);
-                lines.extend(split(data).map(body));
-                lines.sort_unstable();
-                if args.len() == 2 {
-                    lines.reverse();
-                }
-                Some(write_lines(lines.into_iter(), out))
-            }
+            ordered(&data, unique, args.first() == Some(&"-r"), out)
         }
         ("uniq", [path]) | ("uniq", ["-c", path]) => {
             let data = text(regular(path)?)?;
             Some(uniq(&data, args.len() == 2, out))
         }
         _ => None,
+    }
+}
+
+pub(crate) fn ordered(data: &[u8], unique: bool, reverse: bool, out: &mut impl Write) -> Outcome {
+    // BSD sort can treat an unterminated final block differently at a 4 KiB boundary.
+    if !data.is_empty() && data.len().is_multiple_of(4096) && !data.ends_with(b"\n") {
+        return None;
+    }
+    let data = if unique { unique_span(data) } else { data };
+    let count = memchr_iter(b'\n', data).count();
+    if count > 1_000_000 {
+        return if unique {
+            distinct(data, true, out)
+        } else {
+            None
+        };
+    }
+    if unique {
+        let mut lines = Vec::with_capacity(count + 1);
+        lines.extend(runs(data).map(|(row, _)| body(row)));
+        lines.sort_unstable();
+        lines.dedup();
+        return Some(write_lines(lines.into_iter(), out));
+    }
+    // Sample first so high-cardinality inputs can keep the smaller line index.
+    let sample: Vec<_> = split(data).map(body).take(129).collect();
+    if sample.windows(2).filter(|p| p[0] == p[1]).count() >= 32 {
+        let mut runs: Vec<_> = runs(data).map(|(row, n)| (body(row), n)).collect();
+        runs.sort_unstable_by_key(|r| r.0);
+        if reverse {
+            runs.reverse();
+        }
+        Some(write_lines(
+            runs.into_iter()
+                .flat_map(|(row, n)| std::iter::repeat_n(row, n)),
+            out,
+        ))
+    } else {
+        let mut lines = Vec::with_capacity(count + 1);
+        lines.extend(split(data).map(body));
+        lines.sort_unstable();
+        if reverse {
+            lines.reverse();
+        }
+        Some(write_lines(lines.into_iter(), out))
     }
 }
 
@@ -560,14 +556,39 @@ fn scan_chunks(
     Ok(valid)
 }
 
-fn slice(range: &str, path: &str, out: &mut impl Write) -> Outcome {
+pub(crate) fn cut_input(options: &[&str], input: impl Read, out: &mut impl Write) -> Outcome {
+    match options {
+        ["-b" | "-c", range] => return slice(range, input, out),
+        [arg] if arg.starts_with("-b") || arg.starts_with("-c") => {
+            return slice(&arg[2..], input, out);
+        }
+        _ => {}
+    }
+    let (sep, field) = match options {
+        ["-d", sep, "-f", field] => (*sep, *field),
+        ["-f", field] => ("\t", *field),
+        [delim, field] => (delim.strip_prefix("-d")?, field.strip_prefix("-f")?),
+        [field] => ("\t", field.strip_prefix("-f")?),
+        _ => return None,
+    };
+    if sep.len() != 1 || sep == "\n" {
+        return None;
+    }
+    let field = number(field)?;
+    if field > 2048 {
+        return None;
+    }
+    let sep = sep.as_bytes()[0];
+    Some(cut(input, sep, field, out))
+}
+
+fn slice(range: &str, input: impl Read, out: &mut impl Write) -> Outcome {
     let (lo, hi) = range.split_once('-').unwrap_or((range, range));
     let first = number(lo)?;
     let last = if hi.is_empty() { first } else { number(hi)? };
     if first > last || last > 2048 {
         return None;
     }
-    let input = regular(path)?;
     Some(
         chunks(input, |buf| {
             for row in split(buf) {
@@ -601,7 +622,7 @@ fn column(line: &[u8], sep: u8, field: usize) -> Option<&[u8]> {
     Some(&line[start..end])
 }
 
-fn cut(input: File, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u8> {
+fn cut(input: impl Read, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u8> {
     chunks(input, |buf| {
         if memchr(sep, buf).is_none() {
             return out.write_all(buf);
@@ -625,7 +646,7 @@ fn literal(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
 }
 
-fn utf8_locale() -> bool {
+pub(crate) fn utf8_locale() -> bool {
     ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .find_map(|key| env::var_os(key).filter(|s| !s.is_empty()))
@@ -1440,7 +1461,7 @@ fn distinct(input: impl Read, sorted: bool, out: &mut impl Write) -> Outcome {
     Some(write_lines(rows.iter().map(|(row, _)| row.as_ref()), out))
 }
 
-fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
+pub(crate) fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
     for (row, n) in runs(data) {
         if count {
             write_number(out, n as u64, 4, b' ')?;

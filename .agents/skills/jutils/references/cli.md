@@ -35,3 +35,11 @@ Keep data out of awk programs and shell source. Use plain positive decimal line 
 A compatible macOS JBash can execute `jutils batch head -n 2 file ::: wc -l file` in the shell for bounded regular files. `jutils batch ls -l dir` still requires a separate supported command. The embedded reader handles no writes. Replacing a file during native grep fallback leaves the open input and its original label intact.
 
 `jutils --gnu TOOL ...` requests a corresponding installed GNU tool. Use it only for requested GNU semantics. `jutils git` invokes PATH Git. Prefer the intended Git directly. Use `jutils apple-git` only for approved reads with `DEVELOPER_DIR` unset and `xcrun --find git` resolving to `/Applications/Xcode.app/Contents/Developer/usr/bin/git`. Both wrappers can execute mutations. Preserve normal Git approval checks.
+
+## Several patterns, ranges and files
+
+Use `grep -nE '^Error|failed$' FILE` for anchored alternatives, or `grep -F -e abc -e xyz FILE` for literal strings. Use byte order for `grep -viE 'foo|bar' FILE`, `ls -t DIR` and `comm -23 left right`. The two comm inputs should be sorted and newline-terminated. Complex expressions such as `a.*b`, locale-sensitive folding and `ls -ld DIR` need the standalone tool.
+
+Use `sed -n -e 1,4p -e 3p FILE` or `sed -n '1,4p;3p' FILE` to print line 3 twice. Short positive `head -6 FILE`, `tail -1 FILE`, `wc -l A B` and `shasum -a 256 A B` share the batch, agent and MCP readers. Other hash algorithms delegate.
+
+After write approval, use `jutils replace FILE < edits.json` with `[{"old":"a","new":"b"}]`, or repeat `--files OLD NEW` pairs after FILE. Only use `--all` after FILE for intentional multiple matches. Missing or overlapping matches, ambiguous targets by default, links, NUL data and concurrent changes detected before rename fail without a replacement. Avoid competing writers and files requiring metadata beyond mode bits. This is a standalone write and is refused by every read interface.

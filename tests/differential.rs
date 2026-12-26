@@ -228,7 +228,7 @@ impl Case {
             } else {
                 args[0]
             };
-            let dir = if matches!(tool, "ls" | "cat" | "realpath" | "pwd") {
+            let dir = if matches!(tool, "ls" | "cat" | "realpath" | "pwd" | "date") {
                 "/bin"
             } else {
                 "/usr/bin"
@@ -1770,4 +1770,60 @@ fn short_reads_and_totals_in_batch() {
     c.locale = "en_US.UTF-8";
     c.fast_on_file(&["tail", "-2"]);
     c.fast_on_file(&["head", "-1"]);
+}
+
+#[test]
+fn byte_filters_and_utc_batch_match_native() {
+    let c = Case::new();
+    c.put("a\r\nb\nb\nc\n");
+    fs::write(c.dir.path().join("other"), b"a\r\nb\nd\n").unwrap();
+    for args in [
+        &["rev", "in"][..],
+        &["comm", "in", "other"],
+        &["comm", "-12", "in", "other"],
+        &["comm", "-23", "in", "other"],
+        &["date", "-u", "+UTC%%"],
+    ] {
+        same(
+            args,
+            c.j(&[&["batch"][..], args].concat()),
+            c.invoke(args, true, false),
+        );
+    }
+    for pair in [["-d", "\\r\\n"], ["\\n", ","], ["[:lower:]", "[:upper:]"]] {
+        c.check(&["tr", pair[0], pair[1]], true);
+    }
+    c.put("rév😀\nlast");
+    c.fast_on_file(&["rev"]);
+}
+
+#[test]
+fn inherited_read_only_stdout_matches_native() {
+    let c = Case::new();
+    c.put(b"fn\n");
+    for (native, args) in [
+        ("/usr/bin/grep", &["grep", "-F", "fn", "in"][..]),
+        ("/bin/cat", &["cat", "in"]),
+    ] {
+        let capture = |cmd: &mut Command| {
+            cmd.stdout(File::open("/dev/null").unwrap())
+                .output()
+                .unwrap()
+        };
+        same(
+            args,
+            capture(c.command(&c.bin).args(args)),
+            capture(c.command(native).arg0(args[0]).args(&args[1..])),
+        );
+    }
+}
+
+#[test]
+fn sort_delegates_unterminated_block_boundary() {
+    let c = Case::new();
+    let mut bytes = b"ab\n".repeat(1365);
+    bytes.push(b'z');
+    c.put(bytes);
+    c.compare(&["sort", "-r", "in"]);
+    expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
 }

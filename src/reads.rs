@@ -11,6 +11,7 @@ mod ps;
 mod records;
 #[cfg(target_os = "macos")]
 mod sha256;
+mod streams;
 
 use std::{
     fs,
@@ -83,6 +84,18 @@ fn one(
     if tool == "shasum" {
         return sha256::run(cwd, args, out)?.ok();
     }
+    if matches!(
+        tool,
+        "basename" | "dirname" | "stat" | "readlink" | "realpath"
+    ) {
+        return paths::run_in(cwd, tool, args, out)?.ok();
+    }
+    if tool == "date" {
+        return streams::date(args, out)?.ok();
+    }
+    if tool == "comm" && c {
+        return streams::comm(cwd, args, out)?.ok();
+    }
     if tool == "wc"
         && let ["-l", names @ ..] = args
         && names.len() > 1
@@ -105,7 +118,7 @@ fn one(
     }
     if !matches!(
         tool,
-        "grep" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl"
+        "grep" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl" | "rev" | "sort" | "uniq"
     ) {
         return None;
     }
@@ -137,9 +150,49 @@ pub fn count_lines(cwd: &Path, name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Apply the same byte translations as the CLI to an already bounded pipeline.
-pub fn translate(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+/// A stage with no file arguments reads only the previous stage's bounded bytes.
+/// Returning None hands the entire pipeline back to the shell before output.
+pub fn filter(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
     let mut out = Buffer::default();
-    files::translate(args, input, &mut out)?.ok()?;
-    Some(out.0)
+    let code = match argv {
+        ["tr", args @ ..] if c => files::translate(args, input, &mut out)?,
+        // An ASCII separator cannot occur inside another UTF-8 character.
+        ["tr", args @ ..]
+            if matches!(
+                args,
+                ["-d", " " | "\\t" | "\\n" | "\\r" | "\\r\\n" | "\\n\\r"]
+                    | ["\\n" | "\\t" | "\\r", "," | " " | "\\n" | "\\t"]
+            ) && std::str::from_utf8(input).is_ok() =>
+        {
+            files::translate(args, input, &mut out)?
+        }
+        ["rev"] => streams::reverse(input, c, &mut out)?,
+        ["cut", opts @ ..]
+            if c || opts.first().is_some_and(|s| s.starts_with("-b"))
+                || (input.is_ascii() && !input.contains(&0)) =>
+        {
+            records::cut_input(opts, input, &mut out)?
+        }
+        ["sort"] | ["sort", "-u" | "-r"] if c && !input.contains(&0) => records::ordered(
+            input,
+            argv.last() == Some(&"-u"),
+            argv.last() == Some(&"-r"),
+            &mut out,
+        )?,
+        ["uniq"] | ["uniq", "-c"] if c && !input.contains(&0) => {
+            records::uniq(input, argv.len() == 2, &mut out)
+        }
+        ["wc", "-l"] => files::count(input, "-l", None, &mut out),
+        ["sed", "-n", script] => {
+            let (start, end) = files::sed_range(script)?;
+            out.write_all(files::line_range(input, &mut 1, start, end))
+                .map(|_| 0)
+        }
+        ["grep", flag @ ("-nF" | "-Fn" | "-F" | "-Fc"), needle] => {
+            records::run("grep", &[flag, needle, "-"], &mut out, Some(input), c)?
+        }
+        _ => return None,
+    }
+    .ok()?;
+    Some((code, out.0))
 }

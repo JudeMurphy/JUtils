@@ -82,6 +82,11 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
     match (tool, args) {
         #[cfg(target_os = "macos")]
         ("shasum", args) => crate::sha256::run(std::path::Path::new(""), args, out),
+        ("date", args) => crate::streams::date(args, out),
+        ("comm", args) if c => crate::streams::comm(std::path::Path::new(""), args, out),
+        ("rev", [path]) => {
+            crate::streams::reverse(&records::read_text(&mut regular(path)?)?, c, out)
+        }
         ("diff", args) if c => crate::diff::run(args, out),
         #[cfg(target_os = "macos")]
         ("ps", args) => crate::ps::run(args, out),
@@ -291,9 +296,23 @@ pub(crate) fn sed_range(s: &str) -> Option<(usize, usize)> {
 
 pub(crate) fn translate(args: &[&str], input: impl Read, out: &mut impl Write) -> Outcome {
     match args {
-        ["a-z", "A-Z"] | ["A-Z", "a-z"] => Some(
+        ["-d", "\\r\\n" | "\\n\\r"] => Some(
             blocks(input, |buf| {
-                if args[0] == "a-z" {
+                let mut from = 0;
+                for at in memchr::memchr2_iter(b'\r', b'\n', buf) {
+                    out.write_all(&buf[from..at])?;
+                    from = at + 1;
+                }
+                out.write_all(&buf[from..])
+            })
+            .map(|_| 0),
+        ),
+        ["a-z", "A-Z"]
+        | ["A-Z", "a-z"]
+        | ["[:lower:]", "[:upper:]"]
+        | ["[:upper:]", "[:lower:]"] => Some(
+            blocks(input, |buf| {
+                if matches!(args[0], "a-z" | "[:lower:]") {
                     buf.make_ascii_uppercase();
                 } else {
                     buf.make_ascii_lowercase();
@@ -303,14 +322,7 @@ pub(crate) fn translate(args: &[&str], input: impl Read, out: &mut impl Write) -
             .map(|_| 0),
         ),
         ["-d", set] => {
-            let byte = match *set {
-                "\\r" => b'\r',
-                "\\n" => b'\n',
-                "\\t" => b'\t',
-                "\\000" => 0,
-                s if literal(s) => s.as_bytes()[0],
-                _ => return None,
-            };
+            let byte = translation_byte(set)?;
             Some(
                 blocks(input, |buf| {
                     let mut start = 0;
@@ -323,8 +335,8 @@ pub(crate) fn translate(args: &[&str], input: impl Read, out: &mut impl Write) -
                 .map(|_| 0),
             )
         }
-        [from, to] if literal(from) && literal(to) => {
-            let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
+        [from, to] => {
+            let (a, b) = (translation_byte(from)?, translation_byte(to)?);
             Some(
                 blocks(input, |buf| {
                     // Fixed-size groups let LLVM vectorize the conditional stores.
@@ -343,6 +355,17 @@ pub(crate) fn translate(args: &[&str], input: impl Read, out: &mut impl Write) -
         }
         _ => None,
     }
+}
+
+fn translation_byte(s: &str) -> Option<u8> {
+    Some(match s {
+        "\\r" => b'\r',
+        "\\n" => b'\n',
+        "\\t" => b'\t',
+        "\\000" => 0,
+        s if literal(s) => s.as_bytes()[0],
+        _ => return None,
+    })
 }
 
 fn literal(s: &str) -> bool {
