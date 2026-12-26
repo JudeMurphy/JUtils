@@ -1,8 +1,10 @@
 #![cfg(target_os = "macos")]
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{fd::FromRawFd, unix::process::CommandExt},
     process::{Command, Output, Stdio},
+    ptr::null_mut,
 };
 fn cli(dir: &std::path::Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_jutils"));
@@ -134,4 +136,80 @@ fn a_flood_of_failures_stays_readable() {
         "{out}"
     );
     assert!(out.lines().count() < 230);
+}
+#[test]
+fn a_full_log_does_not_change_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    for code in [0, 3] {
+        let script = format!("yes | head -c 100000 2>/dev/null; exit {code}");
+        let mut run = cli(dir.path(), &["/bin/sh", "-c", &script]);
+        // Writing past this file size fails like writing to a full disk.
+        unsafe {
+            run.pre_exec(|| {
+                let max = libc::rlimit {
+                    rlim_cur: 8192,
+                    rlim_max: 8192,
+                };
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                match libc::setrlimit(libc::RLIMIT_FSIZE, &max) {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            })
+        };
+        let r = run.output().unwrap();
+        let out = text(&r);
+        assert_eq!(r.status.code(), Some(code), "{r:?}");
+        assert!(out.contains(&format!("\nexit {code}, ")), "{out}");
+        assert!(out.contains("log incomplete: "), "{out}");
+    }
+}
+#[test]
+fn one_interrupt_reaches_the_command_once() {
+    for terminal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        // It goes on after the signal, so that a second one would be noted too.
+        let script = "trap 'echo int >> note' INT; echo ready > ready
+            i=0; while [ $i -lt 8 ]; do sleep 0.05; i=$((i+1)); done; exit 9";
+        let mut run = cli(dir.path(), &["/bin/sh", "-c", script]);
+        let (mut master, mut slave) = (0, 0);
+        let made =
+            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(made, 0);
+        // Without echo: macOS waits at the close of a terminal until its output is read.
+        unsafe {
+            let mut mode = std::mem::zeroed::<libc::termios>();
+            assert_eq!(libc::tcgetattr(slave, &mut mode), 0);
+            mode.c_lflag &= !libc::ECHO;
+            assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &mode), 0);
+        }
+        let mut keys = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        run.stdin(slave).stdout(Stdio::null());
+        unsafe {
+            run.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        };
+        let mut run = run.spawn().unwrap();
+        let ready = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(dir.path())
+            .args(["wait", "--timeout", "30000", "file", "ready"])
+            .status()
+            .unwrap();
+        assert!(ready.success());
+        if terminal {
+            keys.write_all(b"\x03").unwrap();
+        } else {
+            unsafe { libc::kill(run.id() as i32, libc::SIGINT) };
+        }
+        let code = run.wait().unwrap().code();
+        drop(keys);
+        assert_eq!(code, Some(9), "terminal {terminal}");
+        let note = fs::read_to_string(dir.path().join("note")).unwrap_or_default();
+        assert_eq!(note, "int\n", "terminal {terminal}");
+    }
 }

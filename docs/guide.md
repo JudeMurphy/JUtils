@@ -262,7 +262,7 @@ The CLI verifies the displaced file against the original input. On a mismatch it
 
 Output up to 6 KB is then shown whole. For longer output the answer has the report of `jutils failures`, at most 200 lines, and always the last 20 lines, because a stopped runner may leave no summary. The last line has the exit code, the time and the size of the log.
 
-The exit code of the command is returned, or 128 plus the signal number. 127 and 126 mean that it could not start, 2 means wrong use. An existing log is never overwritten. SIGTERM, SIGINT and SIGHUP are passed on to the command. Logs are readable only by you and stay in the temporary folder until macOS removes them. They can hold whatever the command prints, so keep them private.
+The exit code of the command is returned, or 128 plus the signal number. 127 and 126 mean that it could not start, 2 means wrong use. An existing log is never overwritten. A full disk does not change the exit code, the answer then says `log incomplete`. SIGTERM, SIGINT and SIGHUP sent to JUtils are passed on to the command. Ctrl-C in a terminal reaches it only once. A program that signals the whole process group with `killpg` reaches the command twice, because JUtils cannot tell this from a signal to itself alone, and a signal that is lost would be worse. Logs are readable only by you and stay in the temporary folder until macOS removes them. They can hold whatever the command prints, so keep them private.
 
 ### Batch short reads
 

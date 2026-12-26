@@ -27,7 +27,11 @@ static CHILD: AtomicI32 = AtomicI32::new(0);
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
 
 /// A stopped run also stops its command, which this process started and still holds.
-extern "C" fn forward(signal: libc::c_int) {
+/// A terminal sends Ctrl-C to the command itself, a second one would cut off its cleanup.
+extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    if !info.is_null() && unsafe { (*info).si_pid } == 0 {
+        return;
+    }
     CAUGHT.store(signal, Ordering::SeqCst);
     let pid = CHILD.load(Ordering::SeqCst);
     if pid > 0 {
@@ -93,11 +97,15 @@ fn run(args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
     let (path, mut file) = log(path)?;
     // Shown first, so a run that moves to the background can be followed.
     let _ = writeln!(out, "log {}", path.display()).and_then(|()| out.flush());
-    let action = forward as *const () as libc::sighandler_t;
+    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    action.sa_sigaction = forward as *const () as libc::sighandler_t;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // A caller such as nohup that ignores a signal keeps it ignored.
         unsafe {
-            if libc::signal(signal, action) == libc::SIG_IGN {
+            let mut old = std::mem::zeroed::<libc::sigaction>();
+            libc::sigaction(signal, &action, &mut old);
+            if old.sa_sigaction == libc::SIG_IGN {
                 libc::signal(signal, libc::SIG_IGN);
             }
         }
@@ -110,7 +118,7 @@ fn run(args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         .stderr(file.try_clone()?);
     let (code, why) = match command.spawn() {
         Err(e) => {
-            writeln!(file, "{}: {e}", program.display())?;
+            let _ = writeln!(file, "{}: {e}", program.display());
             let missing = e.kind() == io::ErrorKind::NotFound;
             (if missing { 127 } else { 126 }, String::new())
         }
@@ -139,12 +147,32 @@ fn run(args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         }
     };
     let took = start.elapsed().as_secs_f64();
-    let size = file.metadata()?.len();
+    // From here on nothing may hide the exit code, not even a full disk.
+    let size = file.metadata().map_or(0, |m| m.len());
+    let mut text =
+        answer(&path, &mut file, size).unwrap_or_else(|e| format!("log unreadable: {e}\n"));
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // The end mark lets `jutils wait text LOG` see that the run is over.
+    if let Err(e) = writeln!(file, "\njutils run: exit {code}{why}") {
+        text.push_str(&format!("log incomplete: {e}\n"));
+    }
+    // The command has finished. A reader that left early must not change its status.
+    let _ = write!(
+        out,
+        "{text}exit {code}{why}, {took:.1} s, {size} bytes in log\n"
+    )
+    .and_then(|()| out.flush());
+    Ok(code)
+}
+
+fn answer(path: &std::path::Path, file: &mut File, size: u64) -> io::Result<String> {
     let mut text = String::new();
     if size <= SHORT {
         file.rewind()?;
         let mut data = Vec::new();
-        (&file).take(SHORT).read_to_end(&mut data)?;
+        file.take(SHORT).read_to_end(&mut data)?;
         text = String::from_utf8_lossy(&data).into_owned();
     } else {
         if let Some(report) = path.to_str().and_then(|p| failures::command(p).ok()) {
@@ -161,20 +189,9 @@ fn run(args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         }
         // Always shown: the report can miss a runner that was stopped.
         text.push_str("last lines:\n");
-        text.push_str(&tail(&mut file, size)?);
+        text.push_str(&tail(file, size)?);
     }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    // The end mark lets `jutils wait text LOG` see that the run is over.
-    writeln!(file, "\njutils run: exit {code}{why}")?;
-    // The command has finished. A reader that left early must not change its status.
-    let _ = write!(
-        out,
-        "{text}exit {code}{why}, {took:.1} s, {size} bytes in log\n"
-    )
-    .and_then(|()| out.flush());
-    Ok(code)
+    Ok(text)
 }
 
 pub fn command(args: &[OsString]) -> ExitCode {
