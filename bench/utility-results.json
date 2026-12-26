@@ -1,5 +1,5 @@
 {
-  "utc": "2026-12-26T02:22:40.544627+00:00",
+  "utc": "2026-12-26T02:35:09.990741+00:00",
   "machine": "Apple M3 Ultra",
   "macOS": "27.0.1",
   "python": "3.15.3",
@@ -12,12 +12,19 @@
     "sed": "text_cmds-199",
     "grep": "text_cmds-199",
     "find": "shell_cmds-334",
+    "wc": "text_cmds-199",
+    "awk": "awk-40",
     "gcat": "cat (GNU coreutils) 9.13",
     "gsort": "sort (GNU coreutils) 9.13",
     "ghead": "head (GNU coreutils) 9.13",
     "gsed": "gsed (GNU sed) 4.10",
     "ggrep": "ggrep (GNU grep) 3.12",
+    "gwc": "wc (GNU coreutils) 9.13",
+    "gfind": "find (GNU findutils) 4.11.0",
     "uu-head": "head (uutils coreutils) 0.13.0",
+    "uu-tail": "tail (uutils coreutils) 0.13.0",
+    "uu-nl": "nl (uutils coreutils) 0.13.0",
+    "uu-wc": "wc (uutils coreutils) 0.13.0",
     "uu-sort": "sort (uutils coreutils) 0.13.0",
     "rg": "ripgrep 15.2.0",
     "fd": "fd 10.5.2"
@@ -30,12 +37,19 @@
     "sed": "bb1cb46089269d91ba83ef291364e6e7121e7b27f12037629fe8daaf5238a559",
     "grep": "afc3903988afaa5be7a19d595e66a95ead29cbb5102ff4dd2e4522089871f64a",
     "find": "419f5b358926c458cdd439c5d50067de6a27b28f91ff6964d03f628be7c873e3",
+    "wc": "adcd3578fe789c4411723dd601adef2a83d2d475c58f3a8f4820a3f17be4cb8d",
+    "awk": "3dc6dc8f94de3d1597645e1da608a0b097bbfd186a793ab5c4a63ef417a2f072",
     "gcat": "e2d1ad0aeb6c0519ca5da15b43c7895723e78333673404cde734eb08c3fbe761",
     "gsort": "598450a699366ad573105f2212c1d60da1adaac7802cf32a7920a6dc392892c7",
     "ghead": "7f069cfcd0ce8fb5f857f43ce4bd3c5a68991071c7338a43db37f7f33625e665",
     "gsed": "9029b96a86a9065f76de6e49e4419cee7b202bdacf1feac30d0b67ec531297f8",
     "ggrep": "d44217b6c992b20229093a15b584fb3cc5c6482b39483af36ef25f0c42792c41",
+    "gwc": "01caa0c68e8dbc5f37663f3e50e207aafed27ac35d7e99cfa095d837a3d6806d",
+    "gfind": "ae74e79cc229d88bd516b9d10c13868f5cf119de193d68b78e569a025b4e7d6b",
     "uu-head": "60d7ef72081a7b3589ab3fdd4b9a3692f30fe4128877b9c61e960546df5c21ee",
+    "uu-tail": "60d7ef72081a7b3589ab3fdd4b9a3692f30fe4128877b9c61e960546df5c21ee",
+    "uu-nl": "60d7ef72081a7b3589ab3fdd4b9a3692f30fe4128877b9c61e960546df5c21ee",
+    "uu-wc": "60d7ef72081a7b3589ab3fdd4b9a3692f30fe4128877b9c61e960546df5c21ee",
     "uu-sort": "60d7ef72081a7b3589ab3fdd4b9a3692f30fe4128877b9c61e960546df5c21ee",
     "rg": "bd9f4c328a191f387c84f5d867a0a3e539560002489a0a97d3fc16de8190bd67",
     "fd": "7eeac34eb24d2c25fa0f10db29ea4b5cf330a630f0fb23ad43ddaddcb215bdbd"
@@ -45,44 +59,32 @@
       "commands": {
         "JUtils": "jutils pipe cat -n log :: sed -n 480001,480021p",
         "macOS": "cat -n log | sed -n 480001,480021p",
-        "GNU": "gcat -n log | gsed -n 480001,480021p"
+        "GNU": "gcat -n log | gsed -n 480001,480021p",
+        "uutils": "uu-head -n 480021 log | uu-tail -n 21 | uu-nl -b a -v 480001"
       },
       "stdout_sha256": "fa171d3378e7f149ce117000d165c657e0a907c8fe62e049de9c142898bba92e",
       "bytes": 1491,
       "median_us": {
-        "JUtils": 8317,
-        "macOS": 1089216,
-        "GNU": 81516
+        "JUtils": 10660,
+        "macOS": 1108585,
+        "GNU": 127486,
+        "uutils": 41254
       }
     },
     "excerpt": {
       "commands": {
         "JUtils": "jutils sed -n 480001,480021p log",
         "macOS": "sed -n 480001,480021p log",
-        "GNU": "gsed -n 480001,480021p log"
+        "GNU": "gsed -n 480001,480021p log",
+        "uutils": "uu-head -n 480021 log | uu-tail -n 21"
       },
       "stdout_sha256": "ade72eb45a8254b5b755cdb4cc17a13c77072f6a58876031e946eb7167c15a68",
       "bytes": 1344,
       "median_us": {
-        "JUtils": 8425,
-        "macOS": 55114,
-        "GNU": 55296
-      }
-    },
-    "count": {
-      "commands": {
-        "JUtils": "jutils grep -cF fail log",
-        "macOS": "grep -cF fail log",
-        "GNU": "ggrep -cF fail log",
-        "rg": "rg -cF fail log"
-      },
-      "stdout_sha256": "240269e94afb4bbc4c643851e366bf4f0d870ff0753d250b854f748cf3516285",
-      "bytes": 4,
-      "median_us": {
-        "JUtils": 9998,
-        "macOS": 35983,
-        "GNU": 9460,
-        "rg": 10102
+        "JUtils": 10219,
+        "macOS": 58396,
+        "GNU": 59241,
+        "uutils": 44843
       }
     },
     "unique": {
@@ -95,26 +97,26 @@
       "stdout_sha256": "1d93df6569308d08aa931d9f940180e142e62029b117d203bef00824c4c5b3e8",
       "bytes": 24576,
       "median_us": {
-        "JUtils": 6375,
-        "macOS": 45133,
-        "GNU": 20388,
-        "uutils": 23038
+        "JUtils": 8537,
+        "macOS": 50635,
+        "GNU": 28335,
+        "uutils": 41675
       }
     },
-    "discover": {
+    "lines": {
       "commands": {
-        "JUtils": "jutils find tree -name *.rs -type f | sort",
-        "macOS": "find tree -name *.rs -type f | sort",
-        "fd": "fd --hidden --no-ignore -t f -e rs . tree | sort",
-        "rg": "rg --files --hidden --no-ignore -g *.rs tree | sort"
+        "JUtils": "jutils wc -l log | awk '{print $1}'",
+        "macOS": "wc -l log | awk '{print $1}'",
+        "GNU": "gwc -l log | awk '{print $1}'",
+        "uutils": "uu-wc -l log | awk '{print $1}'"
       },
-      "stdout_sha256": "44121e913a57a50fdfd0337ece1cdd63b6b26e981f4b10209ea82cef70ec37a1",
-      "bytes": 14144,
+      "stdout_sha256": "4f6635fab154104736e0968c922ca1ecddf0a43758e4bbf89005b1208689251e",
+      "bytes": 7,
       "median_us": {
-        "JUtils": 7481,
-        "macOS": 10914,
-        "fd": 18413,
-        "rg": 10921
+        "JUtils": 11153,
+        "macOS": 40144,
+        "GNU": 14794,
+        "uutils": 18431
       }
     },
     "first": {
@@ -127,10 +129,94 @@
       "stdout_sha256": "6ec7649f4198080f0a2ccb98df8223b69431aae04eedacfbfa9794ae21e79439",
       "bytes": 64,
       "median_us": {
-        "JUtils": 4769,
-        "macOS": 3619,
-        "GNU": 4264,
-        "uutils": 9259
+        "JUtils": 6672,
+        "macOS": 5533,
+        "GNU": 6407,
+        "uutils": 12654
+      }
+    },
+    "count": {
+      "commands": {
+        "JUtils": "jutils grep -cF fail log",
+        "macOS": "grep -cF fail log",
+        "GNU": "ggrep -cF fail log",
+        "rg": "rg -cF fail log"
+      },
+      "stdout_sha256": "240269e94afb4bbc4c643851e366bf4f0d870ff0753d250b854f748cf3516285",
+      "bytes": 4,
+      "median_us": {
+        "JUtils": 9353,
+        "macOS": 33849,
+        "GNU": 9589,
+        "rg": 10556
+      }
+    },
+    "numbered-hits": {
+      "commands": {
+        "JUtils": "jutils grep -nF fail log",
+        "macOS": "grep -nF fail log",
+        "GNU": "ggrep -nF fail log",
+        "rg": "rg -nF fail log"
+      },
+      "stdout_sha256": "650b24cb68af6820c62347bac9af4ccc9d834151831a17e6757c06052707f848",
+      "bytes": 36241,
+      "median_us": {
+        "JUtils": 11979,
+        "macOS": 34263,
+        "GNU": 13533,
+        "rg": 11389
+      }
+    },
+    "folder": {
+      "commands": {
+        "JUtils": "jutils search-many --root tree fail | sort",
+        "macOS": "grep -rnF fail tree | sort",
+        "GNU": "ggrep -rnF fail tree | sort",
+        "rg": "rg --hidden --no-ignore -nF fail tree | sort"
+      },
+      "stdout_sha256": "e2935aade061caa598808bd14648d27ab79f051e08f37463d7b5e5ab60d529b3",
+      "bytes": 6928,
+      "median_us": {
+        "JUtils": 74582,
+        "macOS": 83924,
+        "GNU": 74038,
+        "rg": 56428
+      }
+    },
+    "discover": {
+      "commands": {
+        "JUtils": "jutils find tree -name '*.rs' -type f | sort",
+        "macOS": "find tree -name '*.rs' -type f | sort",
+        "GNU": "gfind tree -name '*.rs' -type f | sort",
+        "fd": "fd --hidden --no-ignore -t f -e rs . tree | sort",
+        "rg": "rg --files --hidden --no-ignore -g '*.rs' tree | sort"
+      },
+      "stdout_sha256": "fb85afde70ecdffcf0fe29cd2fa9dbf03125b7fa208f1779a98a5d3b5d174f43",
+      "bytes": 14240,
+      "median_us": {
+        "JUtils": 8305,
+        "macOS": 12480,
+        "GNU": 8737,
+        "fd": 19897,
+        "rg": 12785
+      }
+    },
+    "by-name": {
+      "commands": {
+        "JUtils": "jutils find tree -name main.rs -type f | wc -l",
+        "macOS": "find tree -name main.rs -type f | wc -l",
+        "GNU": "gfind tree -name main.rs -type f | wc -l",
+        "fd": "fd --hidden --no-ignore -t f -g main.rs tree | wc -l",
+        "rg": "rg --files --hidden --no-ignore -g main.rs tree | wc -l"
+      },
+      "stdout_sha256": "d04accece859831fb4fd48c7faf7fe94460968cebe63767bc29297c8d3393f43",
+      "bytes": 9,
+      "median_us": {
+        "JUtils": 7879,
+        "macOS": 11830,
+        "GNU": 8057,
+        "fd": 19380,
+        "rg": 12889
       }
     }
   }

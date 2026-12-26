@@ -7,6 +7,7 @@ import os
 import platform
 import random
 import resource
+import shlex
 import shutil
 import statistics
 import subprocess as sp
@@ -24,17 +25,16 @@ def cases(root):
     lines = range(480001, 480022)
     number = b"".join(f"{n:6}\t".encode() + block for n in lines)
     sed = "-n 480001,480021p"
+    window = "uu-head -n 480021 log | uu-tail -n 21"
     yield "number", number, {
         "JUtils": f"jutils pipe cat -n log :: sed {sed}",
         "macOS": f"cat -n log | sed {sed}",
         "GNU": f"gcat -n log | gsed {sed}",
+        "uutils": window + " | uu-nl -b a -v 480001",
     }
     yield "excerpt", block * len(lines), {
-        "JUtils": f"jutils sed {sed} log", "macOS": f"sed {sed} log", "GNU": f"gsed {sed} log",
-    }
-    yield "count", b"512\n", {
-        "JUtils": "jutils grep -cF fail log", "macOS": "grep -cF fail log",
-        "GNU": "ggrep -cF fail log", "rg": "rg -cF fail log",
+        "JUtils": f"jutils sed {sed} log", "macOS": f"sed {sed} log",
+        "GNU": f"gsed {sed} log", "uutils": window,
     }
     paths = b"".join(f"src/module-{n:04}/file.rs\n".encode() for n in range(1024))
     (root / "paths").write_bytes(paths * 256)
@@ -42,24 +42,59 @@ def cases(root):
         "JUtils": "jutils sort -u paths", "macOS": "sort -u paths",
         "GNU": "gsort -u paths", "uutils": "uu-sort -u paths",
     }
-    names = []
-    for d in range(32):
-        folder = root / "tree" / str(d)
-        folder.mkdir(parents=True)
-        for n in range(128):
-            file = folder / f"{n}.{'txt' if n % 4 else 'rs'}"
-            file.touch()
-            if file.suffix == ".rs":
-                names.append(str(file.relative_to(root)) + "\n")
-    yield "discover", "".join(sorted(names)).encode(), {
-        "JUtils": "jutils find tree -name *.rs -type f | sort",
-        "macOS": "find tree -name *.rs -type f | sort",
-        "fd": "fd --hidden --no-ignore -t f -e rs . tree | sort",
-        "rg": "rg --files --hidden --no-ignore -g *.rs tree | sort",
+    # Match count bytes despite different wc padding conventions.
+    yield "lines", b"524288\n", {
+        label: wc + " -l log | awk '{print $1}'"
+        for label, wc in [("JUtils", "jutils wc"), ("macOS", "wc"), ("GNU", "gwc"), ("uutils", "uu-wc")]
     }
     yield "first", chunk[:64], {
         "JUtils": "jutils head -n 1 log", "macOS": "head -n 1 log",
         "GNU": "ghead -n 1 log", "uutils": "uu-head -n 1 log",
+    }
+    yield "count", b"512\n", {
+        "JUtils": "jutils grep -cF fail log", "macOS": "grep -cF fail log",
+        "GNU": "ggrep -cF fail log", "rg": "rg -cF fail log",
+    }
+    hits = b"".join(f"{i * 1024 + 1}:".encode() + chunk[:64] for i in range(512))
+    yield "numbered-hits", hits, {
+        "JUtils": "jutils grep -nF fail log", "macOS": "grep -nF fail log",
+        "GNU": "ggrep -nF fail log", "rg": "rg -nF fail log",
+    }
+    names = []
+    matches = []
+    for d in range(32):
+        folder = root / "tree" / str(d)
+        folder.mkdir(parents=True)
+        for n in range(128):
+            name = "main.rs" if n == 0 else f"{n}.{'txt' if n % 4 else 'rs'}"
+            file = folder / name
+            relative = str(file.relative_to(root))
+            data = block * 16
+            if n % 16 == 0:
+                data += b"fail here\n"
+                matches.append(f"{relative}:17:fail here\n")
+            file.write_bytes(data)
+            if file.suffix == ".rs":
+                names.append(relative + "\n")
+    yield "folder", "".join(sorted(matches)).encode(), {
+        "JUtils": "jutils search-many --root tree fail | sort",
+        "macOS": "grep -rnF fail tree | sort",
+        "GNU": "ggrep -rnF fail tree | sort",
+        "rg": "rg --hidden --no-ignore -nF fail tree | sort",
+    }
+    yield "discover", "".join(sorted(names)).encode(), {
+        "JUtils": "jutils find tree -name '*.rs' -type f | sort",
+        "macOS": "find tree -name '*.rs' -type f | sort",
+        "GNU": "gfind tree -name '*.rs' -type f | sort",
+        "fd": "fd --hidden --no-ignore -t f -e rs . tree | sort",
+        "rg": "rg --files --hidden --no-ignore -g '*.rs' tree | sort",
+    }
+    yield "by-name", b"      32\n", {
+        "JUtils": "jutils find tree -name main.rs -type f | wc -l",
+        "macOS": "find tree -name main.rs -type f | wc -l",
+        "GNU": "gfind tree -name main.rs -type f | wc -l",
+        "fd": "fd --hidden --no-ignore -t f -g main.rs tree | wc -l",
+        "rg": "rg --files --hidden --no-ignore -g main.rs tree | wc -l",
     }
 
 
@@ -92,9 +127,10 @@ def main():
     parser.add_argument("--revision", required=True)
     args = parser.parse_args()
     tools = {"jutils": str(Path.home() / ".local/bin/jutils"), "cat": "/bin/cat"}
-    for name in ("sort", "head", "sed", "grep", "find"):
+    for name in ("sort", "head", "sed", "grep", "find", "wc", "awk"):
         tools[name] = "/usr/bin/" + name
-    for name in ("gcat", "gsort", "ghead", "gsed", "ggrep", "uu-head", "uu-sort", "rg", "fd"):
+    for name in ("gcat", "gsort", "ghead", "gsed", "ggrep", "gwc", "gfind",
+                 "uu-head", "uu-tail", "uu-nl", "uu-wc", "uu-sort", "rg", "fd"):
         tools[name] = shutil.which(name)
         if not tools[name]:
             raise SystemExit(f"Missing {name}")
@@ -126,7 +162,7 @@ def main():
                 for label, command in variants.items():
                     pipeline = []
                     for stage in command.split(" | "):
-                        name, *argv = stage.split()
+                        name, *argv = shlex.split(stage)
                         child_env = dict(env, LC_ALL="C") if name == "jutils" else env
                         pipeline.append(([tools[name], *argv], child_env))
                     runs[label] = pipeline
