@@ -195,6 +195,12 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             number(n)?,
             out,
         )),
+        ("sed", ["-n", scripts @ .., path])
+            if scripts.first() == Some(&"-e")
+                || scripts.first().is_some_and(|s| s.contains(';')) =>
+        {
+            ranges(scripts, path, out)
+        }
         ("sed", ["-n", range, path])
             if range.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
         {
@@ -214,6 +220,47 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         _ if c => records::run(tool, args, out, None, c),
         _ => None,
     }
+}
+
+// BSD sed executes every matching p for the current line before advancing.
+fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
+    let mut events = Vec::new();
+    let repeated = scripts.first() == Some(&"-e");
+    while !scripts.is_empty() {
+        if repeated {
+            scripts = scripts.strip_prefix(&["-e"])?;
+        } else if scripts.len() != 1 {
+            return None;
+        }
+        let (script, rest) = scripts.split_first()?;
+        for part in script.split(';') {
+            let (first, last) = sed_range(part)?;
+            if events.len() >= 256 {
+                return None;
+            }
+            events.push((first, 1i32));
+            events.push((last + 1, -1));
+        }
+        scripts = rest;
+    }
+    events.sort_unstable();
+    let data = records::read_text(&mut regular(path)?)?;
+    let mut active = 0;
+    let mut edits = events.into_iter().peekable();
+    for (i, line) in records::split(&data).enumerate() {
+        while let Some((_, delta)) = edits.next_if(|&(at, _)| at == i + 1) {
+            active += delta;
+        }
+        if edits.peek().is_none() {
+            break;
+        }
+        for _ in 0..active {
+            if let Err(e) = out.write_all(line) {
+                return Some(Err(e));
+            }
+        }
+    }
+    Some(Ok(0))
 }
 
 pub(crate) fn sed_range(s: &str) -> Option<(usize, usize)> {

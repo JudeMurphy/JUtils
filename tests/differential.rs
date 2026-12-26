@@ -1670,3 +1670,17 @@ fn sha256_streams_multiple_files_and_escapes_names() {
     );
     c.compare(&["shasum", "-a", "256", "in", "missing"]);
 }
+
+#[test]
+fn sed_overlapping_ranges_emit_in_input_order() {
+    let mut c = Case::new();
+    for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
+        c.locale = locale;
+        c.put("one\r\nzwei ä\n😀\nlast");
+        c.fast_on_file(&["sed", "-n", "4p;1,3p;2,4p;2p"]);
+        c.fast_on_file(&["sed", "-n", "-e", "3,4p", "-e", "1,3p;1p"]);
+    }
+    c.put([vec![b'a'; 131072], b"\nx".to_vec()].concat());
+    c.fast_on_file(&["sed", "-n", "1,2p;2p"]);
+    c.on_file(&["sed", "-n", "1p;BAD"]);
+}
