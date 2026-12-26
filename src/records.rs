@@ -13,7 +13,7 @@ pub fn run(
     snapshot: Option<&[u8]>,
     c: bool,
 ) -> Outcome {
-    run_retaining_grep(tool, args, out, snapshot, c, &mut None)
+    run_retaining_grep(tool, args, out, snapshot, c, None)
 }
 
 // The caller can rewind the very same open file if text validation declines.
@@ -23,8 +23,11 @@ pub(crate) fn run_retaining_grep(
     out: &mut impl Write,
     snapshot: Option<&[u8]>,
     c: bool,
-    original: &mut Option<File>,
+    original: Option<&mut Option<File>>,
 ) -> Outcome {
+    let can_delegate = original.is_some() && !crate::EMBEDDED;
+    let mut local = None;
+    let original = original.unwrap_or(&mut local);
     match (tool, args) {
         ("rg", [flags @ .., needle, path]) => {
             let flags = match flags {
@@ -152,6 +155,13 @@ pub(crate) fn run_retaining_grep(
             // Stream sparse matches without changing the bounded-output contract.
             // Each numbered match needs at most eight digits and a colon.
             let size = meta.len();
+            if can_delegate
+                && size >= 4 << 20
+                && (matches!(mode, Mode::Count) || (!search.invert && matches!(mode, Mode::Number)))
+                && let Some(split) = middle_record(f, size)
+            {
+                return search.parallel_grep(f, &meta, split, &finder, mode, out);
+            }
             let fits = (128 << 10..MAX_TEXT).contains(&size) && {
                 let rows = size / (needle.len() as u64 + 1) + 1;
                 let prefixes = if matches!(mode, Mode::Number) {
@@ -876,7 +886,7 @@ fn pair_mask(buf: &[u8], end: usize, first: u8, last: u8) -> u16 {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Search {
     equals: Option<(Option<u8>, usize)>,
     prefix: bool,
@@ -888,7 +898,100 @@ struct Search {
     index: u64,
 }
 
+// Positional reads let both halves use the same open descriptor without
+// moving its cursor. Only split on a complete record, including for UTF-8.
+fn middle_record(file: &File, size: u64) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut probe = [0; 8192];
+    let start = size / 2;
+    let n = file.read_at(&mut probe, start).ok()?;
+    Some(start + memchr(b'\n', &probe[..n])? as u64 + 1)
+}
+
+struct Region<'a> {
+    file: &'a File,
+    at: u64,
+    end: u64,
+    last: Option<u8>,
+}
+
+impl Read for Region<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let len = buf.len().min((self.end - self.at) as usize);
+        if len == 0 {
+            return Ok(0);
+        }
+        let n = self.file.read_at(&mut buf[..len], self.at)?;
+        self.at += n as u64;
+        self.last = buf[..n].last().copied();
+        Ok(n)
+    }
+}
+
 impl Search {
+    fn parallel_grep(
+        &self,
+        file: &File,
+        meta: &std::fs::Metadata,
+        boundary: u64,
+        finder: &Finder<'_>,
+        mode: Mode,
+        out: &mut impl Write,
+    ) -> Outcome {
+        let scan = |at, end| {
+            let mut selected = Vec::new();
+            let mut part = Region {
+                file,
+                at,
+                end,
+                last: None,
+            };
+            let mut search = self.clone();
+            let valid = scan_chunks(&mut part, true, |buf| {
+                if search.validate_utf8 && std::str::from_utf8(buf).is_err() {
+                    return Ok(false);
+                }
+                search.scan(buf, finder, mode, &mut selected)?;
+                Ok(search.matches <= i32::MAX as u64
+                    && search.index <= i32::MAX as u64
+                    && selected.len() <= MAX_TEXT as usize / 2)
+            })
+            .ok()?;
+            (valid && part.at == end && (at != 0 || part.last == Some(b'\n')))
+                .then_some((search, selected))
+        };
+        let ((mut left, mut result), (right, tail)) = std::thread::scope(|scope| {
+            let first = std::thread::Builder::new()
+                .spawn_scoped(scope, || scan(0, boundary))
+                .ok()?;
+            let second = scan(boundary, meta.len())?;
+            Some((first.join().unwrap()?, second))
+        })?;
+        left.matches += right.matches;
+        if left.matches > i32::MAX as u64
+            || left.index + right.index > i32::MAX as u64
+            || !crate::diff::unchanged(file, meta)
+        {
+            return None;
+        }
+        // Only numbered matches have output. Their right-hand line numbers
+        // are relative until the left scan finishes. Preserve arbitrary bytes.
+        for row in split(&tail) {
+            let colon = memchr(b':', row)?;
+            let number = std::str::from_utf8(&row[..colon])
+                .ok()?
+                .parse::<u64>()
+                .ok()?;
+            write_number(&mut result, left.index + number, 0, b':').ok()?;
+            result.extend_from_slice(&row[colon + 1..]);
+            if result.len() > MAX_TEXT as usize {
+                return None;
+            }
+        }
+        Some(out.write_all(&result).and_then(|()| left.finish(mode, out)))
+    }
+
     fn in_memory(
         mut self,
         data: &[u8],

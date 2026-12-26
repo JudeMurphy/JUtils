@@ -13,7 +13,10 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const MAX_TEXT: usize = 64 << 20;
@@ -129,7 +132,7 @@ impl Index {
         run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut tree = self.tree(root, true)?;
-        tree.verify(None)?;
+        tree.verify(None, 1)?;
         let mut remaining = 32usize << 20;
         for s in tree.files.iter().filter_map(|d| d.symbols.as_ref()) {
             remaining = remaining.saturating_sub(s.weight());
@@ -167,7 +170,13 @@ impl Index {
         run(&mut Sources { inputs, stats })
     }
 
-    fn many(&self, root: &str, keys: &[&str], out: &mut impl Write) -> io::Result<u8> {
+    pub(crate) fn many(
+        &self,
+        root: &str,
+        keys: &[&str],
+        out: &mut impl Write,
+        workers: usize,
+    ) -> io::Result<u8> {
         if keys.is_empty()
             || keys.len() > 512
             || keys
@@ -180,7 +189,7 @@ impl Index {
             ));
         }
         let mut tree = self.tree(root, false)?;
-        tree.verify(Some(&Finder::new("")))?;
+        tree.verify(Some(&Finder::new("")), workers)?;
         if tree
             .automaton
             .as_ref()
@@ -204,7 +213,7 @@ impl Index {
 
     pub fn run(&self, args: &[&str], out: &mut impl Write) -> io::Result<u8> {
         if let ["many", root, terms @ ..] = args {
-            return self.many(root, terms, out);
+            return self.many(root, terms, out, 1);
         }
         self.run_many(&[args], &mut [out]).map(|codes| codes[0])
     }
@@ -267,7 +276,7 @@ impl Index {
         }
 
         let name = Finder::new(filter);
-        tree.verify(Some(&name))?;
+        tree.verify(Some(&name), 1)?;
         let ids = tree.intern(&keys);
         let Tree { files, terms, .. } = &mut *tree;
         for doc in files {
@@ -405,17 +414,52 @@ impl Tree {
         Ok(true)
     }
 
-    fn verify(&mut self, name: Option<&Finder<'_>>) -> io::Result<()> {
-        if let Err(err) = self.refresh(name) {
+    fn verify(&mut self, name: Option<&Finder<'_>>, workers: usize) -> io::Result<()> {
+        if let Err(err) = self.refresh(name, workers) {
             *self = Self::default();
             return Err(err);
         }
         Ok(())
     }
 
-    fn refresh(&mut self, name: Option<&Finder<'_>>) -> io::Result<()> {
-        let mut remaining = MAX_TEXT;
-        for doc in &mut self.files {
+    fn refresh(&mut self, name: Option<&Finder<'_>>, workers: usize) -> io::Result<()> {
+        let remaining = AtomicUsize::new(MAX_TEXT);
+        // Keep small queries and descriptor-constrained sessions serial. Workers
+        // own disjoint slices. Only emit in path order after all checks pass.
+        if workers > 1 && self.files.len() >= 128 && self.watch.is_some() {
+            let chunk = self.files.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                let mut groups = self.files.chunks_mut(chunk);
+                let first = groups.next().unwrap();
+                for files in groups {
+                    let budget = &remaining;
+                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        Self::refresh_files(files, name, &mut Vec::new(), budget)
+                    })?);
+                }
+                Self::refresh_files(first, name, &mut self.scratch, &remaining)?;
+                for job in jobs {
+                    job.join().unwrap()?;
+                }
+                Ok::<_, io::Error>(())
+            })?;
+        } else {
+            Self::refresh_files(&mut self.files, name, &mut self.scratch, &remaining)?;
+        }
+        if !self.current()? {
+            return Err(io::Error::other(CHANGED));
+        }
+        Ok(())
+    }
+
+    fn refresh_files(
+        files: &mut [Document],
+        name: Option<&Finder<'_>>,
+        scratch: &mut Vec<u8>,
+        remaining: &AtomicUsize,
+    ) -> io::Result<()> {
+        for doc in files {
             if let Some(name) = name {
                 if name.find(doc.path.as_os_str().as_bytes()).is_none() {
                     doc.data = Vec::new();
@@ -433,18 +477,19 @@ impl Tree {
                 return Err(io::Error::other(CHANGED));
             }
             let size = meta.len() as usize;
-            remaining = remaining
-                .checked_sub(size)
-                .ok_or_else(|| io::Error::other(LIMIT))?;
+            remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_sub(size)
+                })
+                .map_err(|_| io::Error::other(LIMIT))?;
             let mut changed = size != doc.data.len();
             if changed {
                 doc.data = vec![0; size];
                 f.read_exact(&mut doc.data)?;
             } else {
-                self.scratch
-                    .resize(self.scratch.len().max(size.min(128 << 10)), 0);
+                scratch.resize(scratch.len().max(size.min(128 << 10)), 0);
                 for chunk in doc.data.chunks_mut(128 << 10) {
-                    let buffer = &mut self.scratch[..chunk.len()];
+                    let buffer = &mut scratch[..chunk.len()];
                     f.read_exact(buffer)?;
                     if chunk != buffer {
                         chunk.copy_from_slice(buffer);
@@ -460,9 +505,6 @@ impl Tree {
                 doc.binary = memchr(0, &doc.data).is_some();
                 doc.misses = 0;
             }
-        }
-        if !self.current()? {
-            return Err(io::Error::other(CHANGED));
         }
         Ok(())
     }
@@ -668,6 +710,31 @@ mod tests {
     fn query(index: &Index, args: &[&str]) -> (u8, Vec<u8>) {
         let mut out = Vec::new();
         (index.run(args, &mut out).unwrap(), out)
+    }
+
+    #[test]
+    fn parallel_many_orders_results_and_discards_failed_reads() {
+        let (tmp, root) = fixture();
+        for i in 0..128 {
+            fs::write(tmp.path().join(format!("{i:03}")), b"skip\n").unwrap();
+        }
+        let mut want = String::new();
+        for i in ["000", "043", "086", "127"] {
+            fs::write(tmp.path().join(i), b"plain\nhit\n").unwrap();
+            want.push_str(&format!("{root}/{i}:2:hit\n"));
+        }
+        fs::write(tmp.path().join("099"), b"hit\0").unwrap();
+        let index = Index::default();
+        let mut out = Vec::new();
+        assert_eq!(index.many(&root, &["hit"], &mut out, 3).unwrap(), 0);
+        assert_eq!(out, want.as_bytes());
+        out.clear();
+        File::create(tmp.path().join("127"))
+            .unwrap()
+            .set_len(MAX_TEXT as u64 + 1)
+            .unwrap();
+        assert!(index.many(&root, &["hit"], &mut out, 3).is_err());
+        assert!(out.is_empty());
     }
 
     #[test]

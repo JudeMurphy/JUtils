@@ -125,8 +125,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--jutils", type=Path, default=Path.home() / ".local/bin/jutils")
+    parser.add_argument("--before", type=Path, help="include a baseline JUtils executable")
     args = parser.parse_args()
-    tools = {"jutils": str(Path.home() / ".local/bin/jutils"), "cat": "/bin/cat"}
+    tools = {"jutils": str(args.jutils.resolve()), "cat": "/bin/cat"}
     for name in ("sort", "head", "sed", "grep", "find", "wc", "awk"):
         tools[name] = "/usr/bin/" + name
     for name in ("gcat", "gsort", "ghead", "gsed", "ggrep", "gwc", "gfind",
@@ -150,6 +152,8 @@ def main():
         else:
             version = sp.check_output([path, "--version"], text=True).splitlines()[0].replace(path, name)
         meta["versions"][name] = version
+    if args.before:
+        meta["sha256"]["before"] = hashlib.sha256(args.before.read_bytes()).hexdigest()
     rng = random.Random(42)
     with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as errors:
         env = {"PATH": "/usr/bin:/bin", "HOME": folder, "TMPDIR": folder}
@@ -166,6 +170,10 @@ def main():
                         child_env = dict(env, LC_ALL="C") if name == "jutils" else env
                         pipeline.append(([tools[name], *argv], child_env))
                     runs[label] = pipeline
+                if args.before:
+                    # Use identical arguments, downstream stages and environment.
+                    (argv, child_env), *tail = runs["JUtils"]
+                    runs["Before"] = [([str(args.before.resolve()), *argv[1:]], child_env), *tail]
                 values = {k: [] for k in runs}
                 for i in range(args.rounds + 1):
                     order = list(runs)

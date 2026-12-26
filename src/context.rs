@@ -148,12 +148,12 @@ fn run(tool: &str, args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         }
     }
     let impact = tool == "impact" || git.is_some();
-    let session = Session::new(Some(1), git);
+    let session = Session::new(None, git);
     if many {
-        let mut command = vec!["many", root];
-        command.extend_from_slice(args);
         let mut result = Buffer::default();
-        let status = session.index.run(&command, &mut result)?;
+        let status = session
+            .index
+            .many(root, args, &mut result, session.jobs.min(3))?;
         out.write_all(&result.0)?;
         return Ok(status);
     }

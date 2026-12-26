@@ -74,7 +74,9 @@ fn grep_or_native(
     out: &mut impl Write,
 ) -> Result<io::Result<u8>, Box<Command>> {
     let mut original = None;
-    if let Some(result) = records::run_retaining_grep("grep", args, out, None, c, &mut original) {
+    if let Some(result) =
+        records::run_retaining_grep("grep", args, out, None, c, Some(&mut original))
+    {
         return Ok(result);
     }
     let mut cmd = Command::new("/usr/bin/grep");
@@ -114,6 +116,33 @@ fn grep_fallback_keeps_the_file_open_across_replacement() {
         }
         assert_eq!(fallback.output().unwrap(), expected);
     }
+}
+
+#[test]
+fn parallel_grep_numbers_across_the_split_and_defers_binary_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input");
+    let mut text = b"other\n".repeat(350_000);
+    text.extend_from_slice(b"hit:one\n");
+    text.extend_from_slice(&b"blank\n".repeat(350_000));
+    text.extend_from_slice(b"hit:\xff");
+    std::fs::write(&path, &text).unwrap();
+    for (flag, expected) in [
+        ("-nF", b"350001:hit:one\n700002:hit:\xff\n".as_slice()),
+        ("-cF", b"2\n"),
+        ("-vc", b"700000\n"),
+    ] {
+        let mut out = Vec::new();
+        let args = [flag, "hit", path.to_str().unwrap()];
+        assert_eq!(grep_or_native(&args, true, &mut out).unwrap().unwrap(), 0);
+        assert_eq!(out, expected);
+    }
+    text.push(0);
+    std::fs::write(&path, text).unwrap();
+    let mut out = Vec::new();
+    let args = ["-nF", "hit", path.to_str().unwrap()];
+    assert!(grep_or_native(&args, true, &mut out).is_err());
+    assert!(out.is_empty());
 }
 
 fn main() -> ExitCode {

@@ -137,7 +137,7 @@ fn window(file: &File, start: usize, end: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn unchanged(file: &File, initial: &Metadata) -> bool {
+pub(crate) fn unchanged(file: &File, initial: &Metadata) -> bool {
     file.read_at(&mut [0], initial.len()).ok() == Some(0)
         && file.metadata().is_ok_and(|now| {
             now.len() == initial.len()

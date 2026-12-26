@@ -138,7 +138,7 @@ fn one(
     let mut words = flags.to_vec();
     words.push(absolute);
     if tool == "grep" {
-        return records::run_retaining_grep(tool, &words, out, None, c, original)?.ok();
+        return records::run_retaining_grep(tool, &words, out, None, c, Some(original))?.ok();
     }
     files::run(tool, &words, c, out)?.ok()
 }
