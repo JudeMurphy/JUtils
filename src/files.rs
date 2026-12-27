@@ -1058,12 +1058,13 @@ fn directory(
             }
             let raw_name = (&raw const (*entry).d_name).cast::<u8>();
             let name = std::slice::from_raw_parts(raw_name, (*entry).d_namlen as usize);
-            if name == b"."
-                || name == b".."
-                || (!hidden && name.starts_with(b"."))
-                || (crate::SESSION && privacy::component(name))
-            {
+            if name == b"." || name == b".." || (!hidden && name.starts_with(b".")) {
                 continue;
+            }
+            if crate::SESSION && privacy::component(name) {
+                // A successful ls must never silently omit entries.
+                libc::closedir(stream);
+                return Some(Err(io::Error::other("listing includes private paths")));
             }
             if timed {
                 let mut st: libc::stat = std::mem::zeroed();

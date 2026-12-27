@@ -13,7 +13,7 @@ For repeated reads, keep one [`jutils-agent`](worker.md) running in the approved
 READS
 ```
 
-Every read has its own status. Combine only independent reads that share the same approvals, working directory and sandbox. The worker accepts relative paths to physical files and rejects symlinks, writes and shell programs. Its literal index includes hidden and ignored files. The worker and MCP reject file reads through private path components, including `.git`, `.ssh`, `keys`, `.env*` and `*.pem` in any letter case. Project searches skip those directories before reading their ignore rules or counting skipped files. Use ripgrep for ignore-aware searches. Close stdin to release the session.
+Every read has its own status. Combine only independent reads that share the same approvals, working directory and sandbox. The worker accepts relative paths to physical files and rejects symlinks, writes and shell programs. Its literal index includes hidden and ignored files. The worker and MCP reject file reads through private path components, including `.git`, `.ssh`, `keys`, `.env*` and `*.pem` in any letter case. Worker listings that would show private entries fail with status 2 so a partial list cannot be mistaken for a complete one. Project searches skip those directories before reading their ignore rules or counting skipped files. Use ripgrep for ignore-aware searches. Close stdin to release the session.
 
 ### MCP for Codex and Claude Code
 

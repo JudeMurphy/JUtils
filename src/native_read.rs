@@ -287,6 +287,20 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
             .open(path)
             .ok()?;
+        // Native ls cannot exclude private entries. Check the visible names before delegation.
+        if !head.iter().any(|flag| flag.contains('d')) {
+            let show = if head.iter().any(|flag| flag.contains(['a', 'A'])) {
+                "-A"
+            } else {
+                "-1"
+            };
+            if !matches!(
+                files::run("ls", &[show, path], true, &mut io::sink()),
+                Some(Ok(0))
+            ) {
+                return None;
+            }
+        }
         cmd.args(&head);
         // SAFETY: change directory only in the child to its validated descriptor.
         unsafe {

@@ -103,6 +103,22 @@ fn private_components_are_skipped_before_worker_reads() {
 }
 
 #[test]
+fn private_entries_never_produce_a_partial_ls() {
+    let dir = fixture();
+    fs::write(dir.path().join(".env"), "hidden").unwrap();
+    let rows = Client::new(dir.path(), &[]).read(json!([
+        ["ls", "-1", "."],
+        ["ls", "-a", "."],
+        ["ls", "-la", "."]
+    ]));
+    assert_eq!(rows[0]["out"], "test file\n");
+    for row in &rows.as_array().unwrap()[1..] {
+        assert_eq!(row["status"], 2, "{row}");
+        assert!(row.get("out").is_none());
+    }
+}
+
+#[test]
 fn independent_bounded_records() {
     let dir = fixture();
     let root = dir.path();
