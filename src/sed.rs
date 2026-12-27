@@ -381,7 +381,13 @@ fn printed_ranges_are_those_of_macos_sed() {
     let long = b"some words\n".repeat(200_000);
     let often = ["/s/p"; 40].join(";");
     let mut out = Vec::new();
-    assert!(run(&["-n", &often], false, &long, &mut out).is_none() && out.is_empty());
+    let done = run(&["-n", &often], false, &long, &mut out);
+    assert_eq!(
+        (done.is_none(), out.is_empty()),
+        (!crate::SESSION, !crate::SESSION)
+    );
+    assert!(out.len() < 9 << 20);
+    out.clear();
     // Ever more repetitions of nothing.
     for (nothing, answered) in [
         ("x{0}", true),

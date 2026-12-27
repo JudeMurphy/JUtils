@@ -66,7 +66,7 @@ put("secret", b"no\n"); os.chmod(D + "/secret", 0); SMALL.remove("empty"); SMALL
 def some(r, *pairs): return [x for c, x in pairs if r.random() < c]
 def text(r, pool):  # half of the patterns are a piece of the file itself, often with the other case
     lines = TEXT.get(r.f, b"")[:200000].decode("utf-8", "ignore").split("\n")
-    l = r.choice(lines).strip("\r\0")
+    l = r.choice(lines).replace("\0", "").strip("\r")
     if not l or r.random() < .5: return r.choice(pool)
     k = r.randrange(len(l)); w = l[k:k + r.choice([1, 1, 2, 3, 5, 9])]; w = w.swapcase() if r.random() < .4 else w
     return "".join("\\" + x if x in ".[]*^$\\" and pool is not PLAIN else x for x in w)
