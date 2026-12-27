@@ -321,8 +321,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         ["-C", dir, tail @ ..] if !dir.is_empty() => (Path::new(dir), tail),
         _ => (Path::new("."), args),
     };
+    let stat = rest == ["diff", "--stat"];
     if !no_locks
-        || !matches!(rest, ["status", "--porcelain" | "--porcelain=v1"])
+        || !(stat || matches!(rest, ["status", "--porcelain" | "--porcelain=v1"]))
         || std::env::vars_os().any(|(k, v)| {
             (k.as_bytes().starts_with(b"GIT_")
                 && k != "GIT_OPTIONAL_LOCKS"
@@ -337,6 +338,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         .map(|p| p.join("git"))
         .find(|p| p.is_file())?;
     if !matches!(git.to_str()?, "/usr/bin/git" | "/opt/homebrew/bin/git") {
+        return None;
+    }
+    if stat && git != Path::new("/usr/bin/git") {
         return None;
     }
     let root = fs::canonicalize(folder).ok()?;
@@ -380,6 +384,10 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
             .all(|k| std::env::var_os(k).is_none())
     {
         *selected = program;
+    }
+    // Diff uses only the guarded launcher. Git still computes the entire stat.
+    if stat {
+        return None;
     }
     let ignored = Ignores::load(
         &[
@@ -517,6 +525,10 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     fs::create_dir(&private).unwrap();
     assert_eq!(read(args), None);
     fs::remove_dir(private).unwrap();
+    let stat = &["-C", root.to_str().unwrap(), "diff", "--stat"];
+    let mut launch = None;
+    assert_eq!(self::read(stat, &mut launch), None);
+    assert_eq!(launch, Some(crate::git_config::apple_git()));
     // A configured clean filter is dormant without any attributes.
     git(&["config", "filter.media.clean", "false"]);
     let mut selected = None;

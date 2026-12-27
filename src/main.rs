@@ -87,7 +87,8 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
     if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
         let args: Vec<_> = raw.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
-        let answer = if !apple && args.contains(&"status") {
+        let answer = if !apple && (args.contains(&"status") || args.ends_with(&["diff", "--stat"]))
+        {
             let mut selected = None;
             match (history::status::read(&args, &mut selected), selected) {
                 (Some(answer), _) => answer,
@@ -232,7 +233,10 @@ mod recursive {
         let mut folder = crate::folders::Folder::open(&dir, libc::O_NOFOLLOW, Vec::new(), 0)?;
         while let Some((name, kind)) = folder.next()? {
             let name = name.to_bytes();
-            if matches!(name, b"." | b"..") || kind == libc::DT_LNK {
+            if matches!(name, b"." | b"..")
+                || kind == libc::DT_LNK
+                || crate::files::privacy::component(name)
+            {
                 continue;
             }
             let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + name.len());
