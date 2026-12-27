@@ -800,6 +800,7 @@ pub(crate) fn cut_input(options: &[&str], input: impl Read, out: &mut impl Write
 fn field_spec(options: &[&str]) -> Option<(u8, usize)> {
     let (sep, field) = match options {
         ["-d", sep, "-f", field] => (*sep, *field),
+        ["-d", sep, field] => (*sep, field.strip_prefix("-f")?),
         ["-f", field] => ("\t", *field),
         [delim, field] => (delim.strip_prefix("-d")?, field.strip_prefix("-f")?),
         [field] => ("\t", field.strip_prefix("-f")?),
@@ -2022,6 +2023,15 @@ pub(crate) fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_with_separate_delimiter_and_attached_field_stays_in_process() {
+        let mut out = Vec::new();
+        let input = b"1 two 3\nno-separator\n4  6\n7 eight";
+        let code = cut_input(&["-d", " ", "-f2"], &input[..], &mut out);
+        assert_eq!(code.unwrap().unwrap(), 0);
+        assert_eq!(out, b"two\nno-separator\n\neight\n");
+    }
 
     #[test]
     fn sequential_numbers_carry_and_grow() {
