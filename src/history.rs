@@ -441,6 +441,7 @@ struct Repository {
     /// Opened with the first object, a name alone needs none.
     objects: OnceCell<Option<Objects>>,
     abbrev: Option<usize>,
+    ignore_case: bool,
 }
 
 /// Settings that change nothing in these answers. All others leave the call to Git.
@@ -473,7 +474,13 @@ fn harmless(key: &str, value: &str) -> bool {
 }
 
 /// Every setting of one file. None for a line that is not in the usual form.
-fn settings(path: &Path, abbrev: &mut Option<usize>, tree: &mut bool, status: bool) -> Option<()> {
+fn settings(
+    path: &Path,
+    abbrev: &mut Option<usize>,
+    tree: &mut bool,
+    status: bool,
+    ignore_case: &mut bool,
+) -> Option<()> {
     let Some(data) = small(path)? else {
         return Some(());
     };
@@ -521,6 +528,7 @@ fn settings(path: &Path, abbrev: &mut Option<usize>, tree: &mut bool, status: bo
                 *abbrev = Some(len);
             }
             "extensions.worktreeconfig" => *tree = value != "false",
+            "core.ignorecase" => *ignore_case = value == "true",
             _ => {}
         }
     }
@@ -616,8 +624,9 @@ impl Repository {
             }
         }
         files.push(common.join("config"));
+        let mut ignore_case = false;
         for file in files {
-            settings(&file, &mut abbrev, &mut extra, status)?;
+            settings(&file, &mut abbrev, &mut extra, status, &mut ignore_case)?;
         }
         if extra {
             settings(
@@ -625,6 +634,7 @@ impl Repository {
                 &mut abbrev,
                 &mut extra,
                 status,
+                &mut ignore_case,
             )?;
         }
         // Git looks for these before it takes a folder as a repository.
@@ -660,6 +670,7 @@ impl Repository {
             common,
             packed,
             abbrev,
+            ignore_case,
         })
     }
 

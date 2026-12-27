@@ -83,12 +83,17 @@ Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
 See README.md for supported fast paths and delegated operations.";
 
 /// Reads of commits, names and files that need no Git. None starts it.
-fn own_git(args: &[OsString], apple: bool) -> Option<ExitCode> {
+fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
     if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
-        let args: Vec<_> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+        let args: Vec<_> = raw.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
         let answer = if !apple && args.contains(&"status") {
-            history::status::read(&args).or_else(|| history::answer(&args, apple))?
+            let mut selected = None;
+            match (history::status::read(&args, &mut selected), selected) {
+                (Some(answer), _) => answer,
+                (None, Some(program)) => return Some(exec(OsStr::new(program), raw)),
+                (None, None) => history::answer(&args, apple)?,
+            }
         } else {
             history::answer(&args, apple)?
         };

@@ -273,7 +273,7 @@ impl Rules {
     }
 
     /// `path` is relative to the place of the rules. True leaves it out, false takes it.
-    fn judge(&self, path: &[u8], folder: bool) -> Option<bool> {
+    pub(crate) fn judge(&self, path: &[u8], folder: bool) -> Option<bool> {
         if self.rules.is_empty() {
             return None;
         }

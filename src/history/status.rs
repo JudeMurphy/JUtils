@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::fs::OpenOptionsExt;
 
-// Configurations affecting filters, ignores, sparse checkouts, monitors and presentation
-// stay entirely with Git. Only literal values with known behavior are admitted.
+// Filter definitions are inert here: every source of attributes must be absent.
+// Optional locks and filesystem monitors are off, so no index hook can run.
 pub(super) fn setting(key: &str, value: &str) -> bool {
     match key {
         "core.repositoryformatversion" => value == "0",
@@ -17,9 +17,20 @@ pub(super) fn setting(key: &str, value: &str) -> bool {
         | "core.precomposeunicode" => value == "true",
         "core.bare" | "core.fsmonitor" | "maintenance.auto" => value == "false",
         "gc.auto" => value == "0",
-        "user.name" | "user.email" | "credential.helper" | "init.defaultbranch" => {
-            !value.contains(['\\', '"'])
-        }
+        "filter.required" => matches!(value, "true" | "false"),
+        "filter.clean" => value == "git-lfs clean -- %f",
+        "filter.smudge" => value == "git-lfs smudge -- %f",
+        "filter.process" => value == "git-lfs filter-process",
+        "branch.remote"
+        | "branch.merge"
+        | "branch.vscode-merge-base"
+        | "remote.fetch"
+        | "remote.url"
+        | "core.hookspath"
+        | "user.name"
+        | "user.email"
+        | "credential.helper"
+        | "init.defaultbranch" => !value.contains(['\\', '"']),
         _ => false,
     }
 }
@@ -41,14 +52,12 @@ fn word(data: &[u8], offset: usize) -> Option<u32> {
 type Files<'a> = HashMap<&'a str, (&'a str, &'a [u8])>;
 type Dirs<'a> = HashMap<&'a str, Files<'a>>;
 
-/// Only a stage-zero v2 index whose sole extension proves it has HEAD's tree.
-fn index<'a>(data: &'a [u8], tree: &Id) -> Option<Dirs<'a>> {
+fn digest(body: &[u8]) -> Option<Id> {
     unsafe extern "C" {
         fn CC_SHA1(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
     }
-    let (body, signature) = data.split_at_checked(data.len().checked_sub(20)?)?;
     let mut digest = [0u8; 20];
-    // SAFETY: the bounded index and 20-byte result remain live for the entire call.
+    // SAFETY: the input and 20-byte result remain live for the entire call.
     if unsafe {
         CC_SHA1(
             body.as_ptr(),
@@ -57,9 +66,16 @@ fn index<'a>(data: &'a [u8], tree: &Id) -> Option<Dirs<'a>> {
         )
     }
     .is_null()
-        || digest != signature
-        || !body.starts_with(b"DIRC\0\0\0\x02")
     {
+        return None;
+    }
+    Some(digest)
+}
+
+/// Only a stage-zero v2 index whose sole extension proves it has HEAD's tree.
+fn index<'a>(data: &'a [u8], tree: &Id) -> Option<Dirs<'a>> {
+    let (body, signature) = data.split_at_checked(data.len().checked_sub(20)?)?;
+    if digest(body)? != signature || !body.starts_with(b"DIRC\0\0\0\x02") {
         return None;
     }
     let count = word(body, 8)?;
@@ -114,7 +130,7 @@ fn scan(
     dir: &str,
     files: &Files<'_>,
     dirs: &Dirs<'_>,
-    ignored: &[&str],
+    ignored: &Ignores,
     stamp: (i64, i64),
     changes: &mut Vec<(bool, String)>,
 ) -> Option<()> {
@@ -145,16 +161,10 @@ fn scan(
             }
         };
         if kind == libc::DT_DIR {
-            let tracked = dirs.contains_key(full().as_str());
-            // Any untracked directory we would have to descend into, or an
-            // excluded directory containing tracked files, needs Git's walker.
-            let excluded = ignored.contains(&name);
-            if (tracked && excluded)
-                || (!tracked && !excluded)
-                || ignored
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(name) && *s != name)
-            {
+            let path = full();
+            let tracked = dirs.contains_key(path.as_str());
+            let excluded = ignored.matches(&path, true);
+            if tracked == excluded {
                 return None;
             }
             continue;
@@ -163,10 +173,13 @@ fn scan(
             return None;
         }
         let Some(&(path, entry)) = files.get(name) else {
-            if dirs.contains_key(full().as_str()) {
+            let path = full();
+            if dirs.contains_key(path.as_str()) {
                 return None;
             }
-            changes.push((true, full()));
+            if !ignored.matches(&path, false) {
+                changes.push((true, path));
+            }
             continue;
         };
         seen += 1;
@@ -195,8 +208,6 @@ fn scan(
             changes.push((false, path.to_owned()));
         } else if st.st_size as u32 != old_size
             || (st.st_mtime, st.st_mtime_nsec) >= stamp
-            || word(entry, 0)? != st.st_ctime as u32
-            || word(entry, 4)? != st.st_ctime_nsec as u32
             || word(entry, 8)? != st.st_mtime as u32
             || word(entry, 12)? != st.st_mtime_nsec as u32
             || word(entry, 20)? != st.st_ino as u32
@@ -204,8 +215,21 @@ fn scan(
             || word(entry, 32)? != st.st_gid
             || (word(entry, 24)? & 0o100) != u32::from(st.st_mode & 0o100)
         {
-            // Git must compare the blob for racy timestamps and ambiguous same-size changes.
             return None;
+        } else if word(entry, 0)? != st.st_ctime as u32
+            || word(entry, 4)? != st.st_ctime_nsec as u32
+        {
+            // A metadata-only touch can leave the indexed bytes intact. No
+            // attributes apply here, so the blob is the raw file with its header.
+            if old_size > 256 << 10 {
+                return None;
+            }
+            let data = local(&root.join(path))??;
+            let mut blob = format!("blob {old_size}\0").into_bytes();
+            blob.extend_from_slice(&data);
+            if data.len() != old_size as usize || digest(&blob)? != entry[40..60] {
+                return None;
+            }
         }
     }
     (seen == files.len()).then_some(())
@@ -230,7 +254,62 @@ fn local(path: &Path) -> Option<Option<Vec<u8>>> {
     crate::diff::unchanged(&file, &meta).then_some(Some(buf))
 }
 
-pub(crate) fn read(args: &[&str]) -> Option<Vec<u8>> {
+struct Ignores {
+    rules: crate::rules::Rules,
+    fold: bool,
+}
+
+impl Ignores {
+    // Only the ASCII syntax shared by Git and the search matcher. Later
+    // sources override earlier ones, including negations. No nested rules.
+    fn load(sources: &[PathBuf], fold: bool) -> Option<Self> {
+        let mut rules = crate::rules::Rules::default();
+        let mut left = 256usize;
+        for source in sources {
+            let mut bytes = local(source)?.unwrap_or_default();
+            if bytes.len() > 16384 {
+                return None;
+            }
+            if fold {
+                bytes.make_ascii_lowercase();
+            }
+            for line in std::str::from_utf8(&bytes).ok()?.lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                left = left.checked_sub(1)?;
+                let pattern = line.strip_prefix('!').unwrap_or(line);
+                if pattern.is_empty()
+                    || pattern.contains("//")
+                    || pattern
+                        .strip_prefix("**/")
+                        .unwrap_or(pattern)
+                        .contains("**")
+                    || !pattern
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-/*?".contains(&b))
+                {
+                    return None;
+                }
+                rules.add(line)?;
+            }
+        }
+        Some(Self { rules, fold })
+    }
+
+    fn matches(&self, path: &str, folder: bool) -> bool {
+        let lower;
+        let bytes = if self.fold && path.bytes().any(|c| c.is_ascii_uppercase()) {
+            lower = path.to_ascii_lowercase();
+            lower.as_bytes()
+        } else {
+            path.as_bytes()
+        };
+        self.rules.judge(bytes, folder) == Some(true)
+    }
+}
+
+pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
     let (args, no_locks) = match args {
         ["--no-optional-locks", tail @ ..] => (tail, true),
         _ => (
@@ -269,16 +348,19 @@ pub(crate) fn read(args: &[&str]) -> Option<Vec<u8>> {
         return None;
     }
     let repo = Repository::open(&root, false, true)?;
-    let global = PathBuf::from(std::env::var_os("HOME")?).join(".config/git");
-    if !missing(&global.join("ignore"))
-        || !missing(&global.join("attributes"))
+    let global = fs::canonicalize(PathBuf::from(std::env::var_os("HOME")?))
+        .ok()?
+        .join(".config/git");
+    if !missing(&global.join("attributes"))
         || !missing(&own.join("info/attributes"))
         || !missing(&own.join("info/sparse-checkout"))
     {
         return None;
     }
-    let system = if git == Path::new("/usr/bin/git") {
-        Path::new(crate::git_config::apple_git())
+    let apple = git == Path::new("/usr/bin/git");
+    let program = apple.then(crate::git_config::apple_git);
+    let system = if let Some(path) = program {
+        Path::new(path)
             .parent()?
             .parent()?
             .join("etc/gitattributes")
@@ -288,26 +370,25 @@ pub(crate) fn read(args: &[&str]) -> Option<Vec<u8>> {
     if !missing(&system) || !missing(Path::new("/etc/gitattributes")) {
         return None;
     }
-    let comments = local(&own.join("info/exclude"))?.unwrap_or_default();
-    if !comments
-        .split(|&b| b == b'\n')
-        .all(|line| line.is_empty() || line.starts_with(b"#"))
+    // Only bypass Apple's developer-tool launcher for the same selected Git.
+    // Leave developer overrides, custom filters and submodule helpers to PATH.
+    if apple
+        && missing(&root.join(".gitmodules"))
+        && missing(&own.join("modules"))
+        && ["SDKROOT", "TOOLCHAINS", "XCODE_SELECT_PATH"]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
     {
-        return None;
+        *selected = program;
     }
-    let rules = local(&root.join(".gitignore"))?.unwrap_or_default();
-    if rules.len() > 16384 {
-        return None;
-    }
-    let ignored: Vec<_> = std::str::from_utf8(&rules)
-        .ok()?
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.strip_suffix('/').filter(|s| plain(s)))
-        .collect::<Option<_>>()?;
-    if ignored.len() > 128 {
-        return None;
-    }
+    let ignored = Ignores::load(
+        &[
+            global.join("ignore"),
+            own.join("info/exclude"),
+            root.join(".gitignore"),
+        ],
+        repo.ignore_case,
+    )?;
     let file = own.join("index");
     let before = fs::symlink_metadata(&file).ok()?;
     let stamp = (before.mtime(), before.mtime_nsec());
@@ -316,30 +397,43 @@ pub(crate) fn read(args: &[&str]) -> Option<Vec<u8>> {
     let tree = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
     let bytes = local(&file)??;
     let dirs = index(&bytes, &tree)?;
-    let jobs: Vec<_> = dirs.iter().collect();
-    let workers = jobs.len().min((bytes.len() / 65536 + 1).min(6));
-    let mut changes = std::thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        for chunk in jobs.chunks(jobs.len().div_ceil(workers)) {
-            let (root, dirs, ignored) = (&root, &dirs, &ignored);
-            let work = move || {
-                let mut found = Vec::new();
-                for &(dir, files) in chunk {
-                    scan(root, dir, files, dirs, ignored, stamp, &mut found)?;
+    // Reject unsupported root entries before dispatching subtree work.
+    let mut changes = Vec::new();
+    scan(
+        &root,
+        "",
+        dirs.get("")?,
+        &dirs,
+        &ignored,
+        stamp,
+        &mut changes,
+    )?;
+    let jobs: Vec<_> = dirs.iter().filter(|(dir, _)| !dir.is_empty()).collect();
+    if !jobs.is_empty() {
+        let workers = jobs.len().min((bytes.len() / 65536 + 1).min(6));
+        changes.extend(std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for chunk in jobs.chunks(jobs.len().div_ceil(workers)) {
+                let (root, dirs, ignored) = (&root, &dirs, &ignored);
+                let work = move || {
+                    let mut found = Vec::new();
+                    for &(dir, files) in chunk {
+                        scan(root, dir, files, dirs, ignored, stamp, &mut found)?;
+                    }
+                    Some(found)
+                };
+                if workers == 1 {
+                    return work();
                 }
-                Some(found)
-            };
-            if workers == 1 {
-                return work();
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, work).ok()?);
             }
-            tasks.push(std::thread::Builder::new().spawn_scoped(scope, work).ok()?);
-        }
-        let mut all = Vec::new();
-        for task in tasks {
-            all.extend(task.join().ok()??);
-        }
-        Some(all)
-    })?;
+            let mut all = Vec::new();
+            for task in tasks {
+                all.extend(task.join().ok()??);
+            }
+            Some(all)
+        })?);
+    }
     let after = fs::symlink_metadata(&file).ok()?;
     if before.ino() != after.ino()
         || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
@@ -399,7 +493,17 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
         "base",
     ]);
     let args = &["-C", root.to_str().unwrap(), "status", "--porcelain"];
+    let read = |args: &[&str]| read(args, &mut None);
     let compare = || assert_eq!(read(args), Some(git(args)));
+    compare();
+    // Simulate a ctime-only change without waiting for the filesystem clock.
+    let file = root.join(".git/index");
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[19] ^= 1;
+    let end = bytes.len() - 20;
+    let sum = digest(&bytes[..end]).unwrap();
+    bytes[end..].copy_from_slice(&sum);
+    fs::write(file, bytes).unwrap();
     compare();
     fs::create_dir(root.join("build")).unwrap();
     fs::write(root.join("build/out"), "ignored").unwrap();
@@ -413,6 +517,52 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     fs::create_dir(&private).unwrap();
     assert_eq!(read(args), None);
     fs::remove_dir(private).unwrap();
+    // A configured clean filter is dormant without any attributes.
+    git(&["config", "filter.media.clean", "false"]);
+    let mut selected = None;
+    assert_eq!(self::read(args, &mut selected), None);
+    assert_eq!(selected, None);
+    git(&["config", "filter.media.clean", "git-lfs clean -- %f"]);
+    git(&["config", "filter.media.required", "true"]);
+    git(&["config", "remote.origin.url", "local"]);
+    git(&["config", "branch.topic.remote", "origin"]);
+    git(&["config", "core.hooksPath", ".hooks"]);
+    git(&["config", "core.ignoreCase", "true"]);
+    let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config/git");
+    fs::create_dir_all(&global).unwrap();
+    fs::write(global.join("ignore"), "**/temp-*\n*.log\n").unwrap();
+    fs::write(root.join(".git/info/exclude"), "/local.txt\n!keep.log\n").unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "**/build/\n*.cache\n/src/debug/\n!public.cache\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src/debug")).unwrap();
+    for name in [
+        "src/debug/out",
+        "src/lib/temp-a",
+        "local.txt",
+        "test.LOG",
+        "keep.log",
+        "test.cache",
+        "public.cache",
+    ] {
+        fs::write(root.join(name), "text").unwrap();
+    }
+    compare();
+    for path in [
+        root.join(".gitattributes"),
+        root.join(".git/info/attributes"),
+        global.join("attributes"),
+    ] {
+        fs::write(&path, "* filter=media\n").unwrap();
+        assert_eq!(read(args), None);
+        fs::remove_file(path).unwrap();
+    }
+    fs::write(root.join(".gitignore"), "[ab]*/\n").unwrap();
+    assert_eq!(read(args), None);
+    fs::write(root.join(".gitignore"), "build/\n/src/debug/\n").unwrap();
+    compare();
     fs::write(root.join("src/lib/a"), "same len").unwrap();
     assert_eq!(read(args), None);
     fs::write(root.join("src/lib/a"), "different").unwrap();
