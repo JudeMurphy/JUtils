@@ -202,31 +202,53 @@ mod recursive {
         moved: Vec<(&'a str, PathBuf)>,
     }
 
+    #[test]
+    fn walk_declines_a_directory_replaced_by_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child");
+        fs::create_dir(&path).unwrap();
+        let args = ["-rnF", "needle", "root"];
+        let request = Request::new(&args, false).unwrap();
+        assert_eq!(walk(&path, &request, &mut Vec::new(), 1), Some(()));
+        fs::rename(&path, dir.path().join("other")).unwrap();
+        std::os::unix::fs::symlink("other", &path).unwrap();
+        assert_eq!(walk(&path, &request, &mut Vec::new(), 1), None);
+    }
+
     // BSD grep visits each directory in readdir order, descending immediately.
     fn walk(root: &Path, only: &Request, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
         if depth > 128 {
             return None;
         }
-        for entry in fs::read_dir(root).ok()? {
-            let entry = entry.ok()?;
-            let kind = entry.file_type().ok()?;
-            if kind.is_dir() {
-                if crate::files::on_devfs(&entry.metadata().ok()?)? {
+        use std::ffi::{CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = CString::new(root.as_os_str().as_bytes()).ok()?;
+        let mut folder = crate::folders::Folder::open(&dir, libc::O_NOFOLLOW, Vec::new(), 0)?;
+        while let Some((name, kind)) = folder.next()? {
+            let name = name.to_bytes();
+            if matches!(name, b"." | b"..") || kind == libc::DT_LNK {
+                continue;
+            }
+            let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + name.len());
+            path.push(root);
+            path.push(OsStr::from_bytes(name));
+            if kind == libc::DT_DIR {
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if !meta.is_dir() || crate::files::on_devfs(&meta)? {
                     return None;
                 }
-                let path = entry.path();
                 if only.wants_folder(path.as_os_str().as_encoded_bytes()) {
                     walk(&path, only, paths, depth + 1)?;
                 }
-            } else if kind.is_file() {
-                let path = entry.path();
+            } else if kind == libc::DT_REG {
                 if only.wants_file(path.as_os_str().as_encoded_bytes()) {
                     if paths.len() == 100_000 {
                         return None;
                     }
                     paths.push(path);
                 }
-            } else if !kind.is_symlink() {
+            } else {
                 return None;
             }
         }
