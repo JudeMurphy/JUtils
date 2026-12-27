@@ -130,11 +130,6 @@ fn scan(
         if matches!(name, "." | "..") || (dir.is_empty() && name == ".git") {
             continue;
         }
-        // The validated index has no private paths. Never descend into an
-        // untracked private directory, even to decide whether it is empty.
-        if kind == libc::DT_DIR && crate::files::privacy::component(raw.to_bytes()) {
-            continue;
-        }
         if !plain(name)
             || name.eq_ignore_ascii_case(".gitattributes")
             || (name.eq_ignore_ascii_case(".gitignore")
@@ -235,56 +230,7 @@ fn local(path: &Path) -> Option<Option<Vec<u8>>> {
     crate::diff::unchanged(&file, &meta).then_some(Some(buf))
 }
 
-// A delegated status can read per-directory ignore rules even for paths
-// omitted from its output. Check names before opening any child directory.
-fn public_tree(root: &Path, depth: usize) -> Option<()> {
-    if depth > 128 {
-        return None;
-    }
-    let path = CString::new(root.as_os_str().as_bytes()).ok()?;
-    let mut folder = Folder::open(&path, libc::O_NOFOLLOW_ANY, Vec::new(), 0)?;
-    while let Some((entry, kind)) = folder.next()? {
-        let name = entry.to_bytes();
-        if matches!(name, b"." | b".." | b".git") {
-            continue;
-        }
-        if kind == libc::DT_UNKNOWN || crate::files::privacy::component(name) {
-            return None;
-        }
-        if kind == libc::DT_DIR {
-            public_tree(&root.join(OsStr::from_bytes(name)), depth + 1)?;
-        }
-    }
-    Some(())
-}
-
-pub(crate) fn can_delegate(args: &[std::ffi::OsString]) -> bool {
-    let Some(words) = args.iter().map(|a| a.to_str()).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    let Some(folder) = request(&words) else {
-        return true;
-    };
-    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
-        return false;
-    }
-    let Ok(start) = fs::canonicalize(folder) else {
-        return false;
-    };
-    if start
-        .components()
-        .any(|p| crate::files::privacy::component(p.as_os_str().as_bytes()))
-    {
-        return false;
-    }
-    let Some(root) = start.ancestors().find(|p| !missing(&p.join(".git"))) else {
-        // No working tree. Leave the diagnostic to Git.
-        return true;
-    };
-    public_tree(root, 0).is_some()
-}
-
-fn request<'a>(args: &[&'a str]) -> Option<&'a Path> {
+pub(crate) fn read(args: &[&str]) -> Option<Vec<u8>> {
     let (args, no_locks) = match args {
         ["--no-optional-locks", tail @ ..] => (tail, true),
         _ => (
@@ -293,21 +239,19 @@ fn request<'a>(args: &[&'a str]) -> Option<&'a Path> {
         ),
     };
     let (folder, rest) = match args {
-        ["-C", dir, tail @ ..] if !dir.is_empty() => (Path::new(*dir), tail),
+        ["-C", dir, tail @ ..] if !dir.is_empty() => (Path::new(dir), tail),
         _ => (Path::new("."), args),
     };
-    (no_locks && matches!(rest, ["status", "--porcelain" | "--porcelain=v1"])).then_some(folder)
-}
-
-pub(crate) fn read(args: &[&str]) -> Option<Vec<u8>> {
-    let folder = request(args)?;
-    if std::env::vars_os().any(|(k, v)| {
-        (k.as_bytes().starts_with(b"GIT_")
-            && k != "GIT_OPTIONAL_LOCKS"
-            && !(k == "GIT_CONFIG_GLOBAL" && v == "/dev/null"))
-            || k == "XDG_CONFIG_HOME"
-            || k == "DEVELOPER_DIR"
-    }) {
+    if !no_locks
+        || !matches!(rest, ["status", "--porcelain" | "--porcelain=v1"])
+        || std::env::vars_os().any(|(k, v)| {
+            (k.as_bytes().starts_with(b"GIT_")
+                && k != "GIT_OPTIONAL_LOCKS"
+                && !(k == "GIT_CONFIG_GLOBAL" && v == "/dev/null"))
+                || k == "XDG_CONFIG_HOME"
+                || k == "DEVELOPER_DIR"
+        })
+    {
         return None;
     }
     let git = std::env::split_paths(&std::env::var_os("PATH")?)
@@ -465,6 +409,10 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     compare();
     fs::remove_file(root.join("src/z")).unwrap();
     compare();
+    let private = root.join("src/KeYs");
+    fs::create_dir(&private).unwrap();
+    assert_eq!(read(args), None);
+    fs::remove_dir(private).unwrap();
     fs::write(root.join("src/lib/a"), "same len").unwrap();
     assert_eq!(read(args), None);
     fs::write(root.join("src/lib/a"), "different").unwrap();

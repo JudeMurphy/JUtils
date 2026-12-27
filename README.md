@@ -221,6 +221,7 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 - Other tools are still faster at some jobs: GNU `cut` at a column of a large file (19 and 50 ms), macOS `diff` at two files that differ (8 and 12 ms) and macOS `grep -C2` in four small files (7 and 8 ms).
 - `search-many` and `understand` stay in one Git repository. They leave out other repositories below the folder, and say so. `impact` only works in the repository you are in.
 - macOS head reads the first line faster, by about 2 ms.
+- For standalone read-only `git status --porcelain`, JUtils declines private directories without opening them. Git handles the fallback and may read their ignore rules, but status prints no file contents.
 - Unsupported forms may call the system utility. A batch only reads: it takes `git status`, `diff`, `log`, `show` and `rev-parse`, but no scripts and no commands that write.
 - In a batch, uncommitted changes inside a Git submodule are left out without a message. A changed file that needs a clean filter, such as Git LFS, is an error. Use plain Git for both.
 - `jutils run` starts one program without a shell. For pipes, `&&` or variables, run a script.
