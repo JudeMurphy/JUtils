@@ -1,0 +1,71 @@
+//! What follows `|` in JBash or `::` in a batch, on text in memory.
+use crate::{files, named, records, sed, streams};
+use std::io::{self, Write};
+
+const LIMIT: usize = 8 << 20;
+
+#[derive(Default)]
+pub(crate) struct Buffer(pub(crate) Vec<u8>);
+
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > LIMIT - self.0.len() {
+            return Err(io::Error::other("delegate large output"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stage with no file arguments reads only the previous stage's bounded bytes.
+/// Returning None hands the entire pipeline back to the shell before output.
+pub fn run(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
+    let mut out = Buffer::default();
+    let code = match argv {
+        ["tr", args @ ..] if c => files::translate(args, input, &mut out)?,
+        // An ASCII separator cannot occur inside another UTF-8 character.
+        ["tr", args @ ..]
+            if matches!(
+                args,
+                ["-d", " " | "\\t" | "\\n" | "\\r" | "\\r\\n" | "\\n\\r"]
+                    | ["\\n" | "\\t" | "\\r", "," | " " | "\\n" | "\\t"]
+            ) && std::str::from_utf8(input).is_ok() =>
+        {
+            files::translate(args, input, &mut out)?
+        }
+        ["rev"] => streams::reverse(input, c, &mut out)?,
+        ["cut", opts @ ..] if c || opts.first().is_some_and(|s| s.starts_with("-b")) => {
+            records::cut_input(opts, input, &mut out)?
+        }
+        ["cut", opts @ ..] if !input.contains(&0) => {
+            records::cut_text(opts, std::str::from_utf8(input).ok()?, &mut out)?
+        }
+        ["tail", args @ ..] => out.write_all(files::tail_of(args, input)?).map(|()| 0),
+        ["sort", options @ ..] => {
+            records::sort_text(options, input, files::collator(c)?.as_ref(), &mut out)?
+        }
+        ["uniq"] | ["uniq", "-c"] if !input.contains(&0) => match files::collator(c)? {
+            None => records::uniq(input, argv.len() == 2, &mut out),
+            Some(own) => records::collated_uniq(input, argv.len() == 2, &own, &mut out)?,
+        },
+        ["wc", "-l"] => files::count(input, "-l", None, &mut out),
+        ["sed", args @ ..] => {
+            if let ["-n", script] = args
+                && let Some((start, end)) = files::sed_range(script)
+            {
+                out.write_all(files::line_range(input, &mut 1, start, end))
+                    .map(|_| 0)
+            } else {
+                sed::run(args, !c, input, &mut out)?
+            }
+        }
+        ["grep", args @ ..] => named::stream(args, !c, input, &mut out)?,
+        _ => return None,
+    }
+    .ok()?;
+    Some((code, out.0))
+}

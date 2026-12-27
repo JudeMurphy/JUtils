@@ -820,11 +820,10 @@ fn places(range: &str) -> Option<(usize, usize, bool)> {
     let (lo, hi) = range.split_once('-').unwrap_or((range, range));
     let first = number(lo)?;
     let last = if hi.is_empty() { first } else { number(hi)? };
-    (first <= last && last <= 2048).then_some((first, last, hi.is_empty()))
+    (first <= last).then_some((first, last, hi.is_empty()))
 }
 
 /// `cut` in a UTF-8 locale, where `-c` counts characters.
-#[allow(dead_code)] // Only a host shell has the whole text.
 pub(crate) fn cut_text(options: &[&str], text: &str, out: &mut impl Write) -> Outcome {
     let range = match options {
         ["-c", range] => range,
@@ -1533,18 +1532,25 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
             return crate::streams::comm(std::path::Path::new(""), args, Some(&collator), out);
         }
         ("cut", _) => {
-            let (sep, field) = field_spec(opts)?;
+            cut_text(opts, "", &mut io::sink())?.ok()?;
             if !verified_utf8_locale() {
                 return None;
             }
+            // Both callers check the text.
+            let cut = |rows: &[u8], mut out: &mut dyn Write| {
+                std::str::from_utf8(rows)
+                    .ok()
+                    .and_then(|rows| cut_text(opts, rows, &mut out))
+                    .unwrap_or_else(|| Err(io::ErrorKind::InvalidData.into()))
+            };
             let file = regular(path)?;
             if let Some(meta) = wide(&file) {
-                let work = |rows: &[u8], out: &mut _| cut(rows, sep, field, out);
+                let work = |rows: &[u8], out: &mut Vec<u8>| cut(rows, out);
                 return filter(&file, &meta, Some(&valid_utf8), work, out);
             }
             let data = text(file)?;
             std::str::from_utf8(&data).ok()?;
-            return Some(cut(&data[..], sep, field, out));
+            return Some(cut(&data, out));
         }
         ("sed", [script]) => Some(substitution(script)?),
         _ => return None,

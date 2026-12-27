@@ -38,9 +38,12 @@ fn repository() -> tempfile::TempDir {
     dir
 }
 fn batch(root: &Path, args: &[&str]) -> Output {
+    batch_in(root, args, "C")
+}
+fn batch_in(root: &Path, args: &[&str], locale: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_jutils"))
         .current_dir(root)
-        .env("LC_ALL", "C")
+        .env("LC_ALL", locale)
         .arg("batch")
         .args(args)
         .output()
@@ -121,10 +124,37 @@ const FILTERS: &[&str] = &[
     "nl -b a",
     "cat -n",
     "rev",
+    "head -n5",
+    "tail -n +2",
+    "tail -n2",
+    "cut -c 3-9",
+    "cut -c8-",
+    "cut -c1-2000",
+    "cut -b 2-4",
+    "grep -nE FAIL[12]|staged",
+    "grep -iv fail",
+    "grep -v FAIL1",
+    "grep -A1 FAIL2",
+    "grep -c .",
+    "rg -v FAIL1",
+    "rg -c FAIL",
+    "rg -i fail1 -A1",
+    "sed -n 3,$p",
+    "sed -n 1p;3p",
+    "cat",
+    "sort -r",
+    "sort -n",
+    "uniq",
+    "tail -c 40",
+    "tail -c +9",
+    "grep -l FAIL",
+    "grep -q FAIL1",
+    "grep -Hn FAIL1",
+    "tr -d :",
 ];
 
 /// Same bytes as the shell pipeline. The status is the last non-zero one, without SIGPIPE.
-fn compare(root: &Path, stage: &[&str]) {
+fn compare(root: &Path, stage: &[&str], locale: &str) {
     let quoted: Vec<_> = stage
         .iter()
         .map(|s| {
@@ -140,17 +170,17 @@ fn compare(root: &Path, stage: &[&str]) {
     );
     let want = Command::new("/bin/bash")
         .current_dir(root)
-        .env("LC_ALL", "C")
+        .env("LC_ALL", locale)
         .stdin(std::process::Stdio::null())
         .args(["-c", &script])
         .output()
         .unwrap();
     let args = stage.join(" :: ");
-    let got = batch(root, &args.split(' ').collect::<Vec<_>>());
+    let got = batch_in(root, &args.split(' ').collect::<Vec<_>>(), locale);
     assert_eq!(
         (got.status.code(), String::from_utf8_lossy(&got.stdout)),
         (want.status.code(), String::from_utf8_lossy(&want.stdout)),
-        "{stage:?} stderr {}",
+        "{locale} {stage:?} stderr {}",
         String::from_utf8_lossy(&got.stderr)
     );
 }
@@ -176,11 +206,135 @@ fn stages_match_the_shell_pipeline() {
                     for _ in 0..pick(4) {
                         stage.push(FILTERS[pick(FILTERS.len())]);
                     }
-                    compare(root, &stage);
+                    compare(root, &stage, ["C", "en_US.UTF-8"][pick(2)]);
                 }
             });
         }
     });
+}
+
+/// Counted, not timed: with a limit of one process nothing can be started.
+#[test]
+fn a_chain_of_common_filters_starts_no_program() {
+    use std::os::unix::process::CommandExt;
+    let dir = repository();
+    let alone = |stage: &str, locale: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jutils"));
+        command
+            .current_dir(dir.path())
+            .env("LC_ALL", locale)
+            .arg("batch")
+            .args(stage.split(' '));
+        // SAFETY: setrlimit may be called between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let one = libc::rlimit {
+                    rlim_cur: 1,
+                    rlim_max: 1,
+                };
+                match libc::setrlimit(libc::RLIMIT_NPROC, &one) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        command.output().unwrap()
+    };
+    fs::write(
+        dir.path().join("accents"),
+        "caf\u{e9} \u{65e5}\u{672c}\nna\u{ef}ve\nx\n",
+    )
+    .unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for stage in [
+            "cat accents :: cut -c1-4 :: head -2",
+            "cut -c3-6 accents",
+            "cat src/a.rs :: cut -c1-8 :: head -n 3",
+            "cat f2.txt :: cut -c20-30 :: tail -n 2",
+            "sed -n 1,5p f3.txt :: grep -n FAIL1",
+            "grep -n line f3.txt :: grep -v FAIL1 :: head -2",
+            "cat f2.txt :: grep -nE FAIL[01] :: tail -1",
+            "cat f2.txt :: rg -n FAIL1 :: wc -l",
+            "rg line f2.txt :: head -n 1",
+            "rg --sort=path line src :: wc -l :: head -n 1",
+            "tail -n 3 f4.txt :: sed -n 2,$p",
+            "git show HEAD:f2.txt :: cut -d : -f 1 :: head -n 2",
+            "git log -3 --format=%s :: rg 4",
+            "cat accents :: sort :: uniq -c",
+            "cat accents :: rev :: tail -c 5",
+            "cat f2.txt :: sort -r :: grep -Hn FAIL1",
+            "cat f2.txt :: cut -c1-3 :: sort -u :: grep -q lin",
+            "wc -l f1.txt f2.txt :: sort -n :: tail -1",
+        ] {
+            let own = alone(stage, locale);
+            assert_eq!(own.status.code(), Some(0), "{locale} {stage} {own:?}");
+            assert_eq!(own.stderr, b"", "{stage}");
+            compare(dir.path(), &stage.split(" :: ").collect::<Vec<_>>(), locale);
+        }
+        for stage in [
+            // The limit works: this one needs a program.
+            "cat f2.txt :: sort -k 2",
+            // A folder is searched by programs, so that `head` can stop them.
+            "rg line src :: head -n 2",
+            "rg line :: cut -c1-9 :: head -n 2",
+            "grep -rn line src :: head -n 2",
+        ] {
+            assert_ne!(alone(stage, locale).status.code(), Some(0), "{stage}");
+        }
+    }
+}
+
+/// A text that is too large, binary or not in the locale goes to the program.
+#[test]
+fn a_chain_hands_unusual_text_to_the_programs() {
+    let dir = repository();
+    let large: String = (0..700_000)
+        .map(|i| format!("line {i} caf\u{e9}\n"))
+        .collect();
+    fs::write(dir.path().join("large"), &large).unwrap();
+    fs::write(dir.path().join("middle"), &large[..100_000]).unwrap();
+    assert!(large.len() > 8 << 20);
+    fs::write(dir.path().join("wrong"), b"a \xff b\nline c\n").unwrap();
+    fs::write(dir.path().join("zero"), b"a \0 b\nline c\n").unwrap();
+    fs::write(dir.path().join("open"), "caf\u{e9}\nline").unwrap();
+    fs::write(dir.path().join("empty"), "").unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for file in ["large", "middle", "wrong", "zero", "open", "empty", "gone"] {
+            for filter in [
+                "head -n 1",
+                "cut -c1-3",
+                "cut -c2-9",
+                "wc -l",
+                "tail -n 1",
+                "grep -n line",
+                "grep -v line",
+                "rg -n line",
+                "rg -c a",
+                "sed -n 2p",
+                "cut -d : -f 1",
+                "rev",
+                "sort -r",
+                "sort -n",
+                "uniq -c",
+                "tail -c 9",
+                "grep -q line",
+            ] {
+                // Such text ends `cut` and `rev` of macOS in the middle with an error.
+                // One size is enough for the slow ones.
+                if file == "large" && !filter.starts_with(['h', 'c', 'w']) {
+                    continue;
+                }
+                if file == "wrong" && locale != "C" && !filter.starts_with(['h', 't']) {
+                    continue;
+                }
+                compare(
+                    dir.path(),
+                    &[&format!("cat {file}"), filter, "wc -c"],
+                    locale,
+                );
+            }
+        }
+    }
 }
 
 #[test]

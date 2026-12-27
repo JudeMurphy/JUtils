@@ -12,10 +12,16 @@ mod collate;
 mod diff;
 mod files;
 #[cfg(target_os = "macos")]
+mod filters;
+#[cfg(target_os = "macos")]
 mod folders;
 mod git_config;
 #[cfg(target_os = "macos")]
+mod history;
+#[cfg(target_os = "macos")]
 mod lines;
+#[cfg(target_os = "macos")]
+mod ls;
 mod mutations;
 #[cfg(target_os = "macos")]
 mod named;
@@ -75,6 +81,27 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
 Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
        pwd basename dirname realpath readlink stat rg diff shasum date comm rev cp mkdir rm ps
 See README.md for supported fast paths and delegated operations.";
+
+/// Reads of commits, names and files that need no Git. None starts it.
+fn own_git(args: &[OsString], apple: bool) -> Option<ExitCode> {
+    #[cfg(target_os = "macos")]
+    if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+        let answer = history::answer(&args, apple)?;
+        // A closed pipe ends the program as it ends Git.
+        // SAFETY: no other thread runs here.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let mut out = io::stdout();
+        return Some(match out.write_all(&answer).and_then(|()| out.flush()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fatal: write failure on standard output: {e}");
+                ExitCode::from(128)
+            }
+        });
+    }
+    None
+}
 
 fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
     execute(
@@ -961,7 +988,9 @@ fn main() -> ExitCode {
         "shasum" | "comm" | "rev" if !gnu => "/usr/bin/",
         "date" if !gnu => "/bin/",
         "rg" if !gnu => "",
-        "git" if !gnu => return exec("git".as_ref(), &args),
+        "git" if !gnu => {
+            return own_git(&args, false).unwrap_or_else(|| exec("git".as_ref(), &args));
+        }
         "apple-git" if !gnu => {
             // Recognize only known global options, forwarding the original argv unchanged.
             let mut rest = args.as_slice();
@@ -979,7 +1008,7 @@ fn main() -> ExitCode {
                 ) => git_config::apple_git(),
                 _ => "/usr/bin/git",
             };
-            return exec(git.as_ref(), &args);
+            return own_git(&args, true).unwrap_or_else(|| exec(git.as_ref(), &args));
         }
         "understand" | "impact" | "search-many" if !gnu => {
             return jcore::context::command(tool, &args);
@@ -1094,7 +1123,7 @@ fn main() -> ExitCode {
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
         #[cfg(target_os = "macos")]
         ("rg", Some(a)) if fast => files::run(tool, a, c, &mut out)
-            .or_else(|| folders::run(a, folders::quiet(0), &mut out)),
+            .or_else(|| folders::run(a, folders::quiet(0), None, &mut out)),
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
         _ => None,
     };
@@ -1277,7 +1306,7 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
         };
         #[cfg(target_os = "macos")]
         let result = if filtered {
-            stages::run(stage, out)
+            stages::run(stage, c, out)
         } else {
             result
                 .or_else(|| records::batch_text(tool, argv, out))
@@ -1289,13 +1318,13 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
                         .flatten()
                 })
                 .or_else(|| match *tool {
-                    "rg" => folders::run(argv, true, out),
+                    "rg" => folders::run(argv, true, None, out),
                     "sed" => sed::or_ranges(None, argv, c, out),
                     _ => None,
                 })
                 .or_else(|| native_read::run(tool, argv, out))
                 .or_else(|| match *tool {
-                    "git" | "rg" => stages::run(stage, out),
+                    "git" | "rg" => stages::run(stage, c, out),
                     _ => None,
                 })
         };

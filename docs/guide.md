@@ -196,7 +196,7 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 | `grep -Fx TEXT FILE` | Match an entire literal line. Also `-xF`, `-Fxc`, `-Fcx`, `-Fxn`, `-Fnx`. Use `-x`, `-nx`, `-xn`, `-xc` or `-cx` for a simple literal with optional anchors. |
 | `grep TEXT FILE` | Also `-n` and `-c`. Invert the match with `-v`, `-vn`, `-nv`, `-vc`, `-cv`, `-vF` or `-Fv`. A nonempty literal can contain ASCII letters, digits, spaces, underscores and hyphens, with no leading hyphen. For literals of at most 64 bytes, use `-i`, `-in`, `-ni`, `-ic` or `-ci` for ASCII case-insensitive matching. Count forms stream. Inverted output requires bounded input. Other forms can also stream larger files when results fit the output limit. |
 | `cut -d : -f 2 FILE` | One non-LF byte delimiter, one field from 1 through 2048. In UTF-8 locales, validate bounded text before splitting fields. Also `-d: -f2`, `-f 2` and `-f2` (default tab). |
-| `cut -b 8-19 FILE` | One byte, bounded range or suffix (`8`, `8-19`, `8-`). Positions 1 through 2048. Also attached flags and `-c` in the C or POSIX locale. |
+| `cut -b 8-19 FILE` | One byte, bounded range or suffix (`8`, `8-19`, `8-`). Also attached flags. `-c` counts bytes in the C or POSIX locale and characters of valid text in UTF-8 locales. |
 | `head FILE`, `tail FILE` | Default 10 lines. Use `-n N` for lines or `-c N` for bytes with positive decimal counts. Tail delegates leading zeros because BSD interprets them as octal. |
 | `cat [-n] FILE` | Byte copy or BSD line numbering, including blank lines |
 | `nl FILE`, `nl -ba FILE` | Number nonempty lines or all lines on bounded text. Also `-b a`. Files containing `\:` use native page handling. |
@@ -207,7 +207,7 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 | `sed -n 30,100p FILE` | One positive line number (`30p`) or an inclusive ascending range. Reads to EOF to catch errors. |
 | `sed -n '/^fn main/,/^}/p' FILE` | Lines from one match to another, also `/a/,+5p`, `10,/b/p`, `/a/,$p`, several commands with `;` or `-e`, and `-E`. One text file up to 8 MiB. |
 | `sed 's/old/new/g' FILE` | Global literal substitution on bounded text. ASCII letters, digits, spaces, underscores and hyphens. Search length 1–128 bytes, replacement may be empty. |
-| `ls [DIR]`, `ls NAME ...` | One name per line in byte order. Several folders get a heading each. `-d` and `-t` work with names. `-A` includes hidden names and `-a` adds `.` and `..`. Either can combine with `-1`. Root defaults to `-A`. No color or block size overrides. |
+| `ls [-1AadlrStT] [NAME]...` | Any number of files and folders, also long lists such as `ls -la` and `ls -ltr`, in the C locale, `en_US.UTF-8` and `C.UTF-8`. A missing name is reported as by macOS with status 1. Devices in a long list, a tab next to a symbol in a UTF-8 locale, color or block size settings and root delegate. |
 | `find DIR [-maxdepth N] [-name PATTERN] [-type KIND] [-print]` | Physical walk, including hidden names. Use a positive depth, `f`, `d` or `l` and either order of name and type. Names allow ASCII letters, digits, spaces, `._+-` and an optional leading or trailing `*`. Use `-print0` for NUL separators. |
 | `wc -l FILE` | Also `-c`, `-lc`, `-cl` and `wc -l < FILE`. In the C or POSIX locale, `wc FILE` and `wc -w FILE` also count words. |
 | `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bytewise order on bounded text up to 1,000,000 LF bytes. `-u` also handles larger sets with repeated lines under the limits below. |
@@ -236,7 +236,7 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 
 **Files from 2 MiB** are read by up to six threads in the standalone command. This covers literal `grep`, `rg`, `sed` and `awk` searches, `grep -E` word lists, literal substitutions, `cut`, first-level `awk` fields, `cat -n`, `nl -ba`, `rev`, `tr`, `wc`, `wc -w` and record counts. Each thread takes complete lines from a region of at most 1 MiB, and the results are written in file order. Results that depend on valid text stay private up to 16 MiB. Beyond that the whole file is checked first and read a second time, so there is no output limit. The commands use more processor time at once than a single thread, but about the same in total. With standard output on `/dev/null`, `grep` and `rg` stop at the first match.
 
-**Text order in UTF-8 locales** follows macOS in `sort`, `sort -u`, `sort -r`, `uniq`, `uniq -c`, `comm` and `ls` as standalone commands. `en_US.UTF-8` and `C.UTF-8` are supported. macOS has no sort weight for most symbols and scripts. Next to tabs its comparisons of such text contradict each other, and many symbols compare as equal. In `en_US.UTF-8`, `sort` and `ls` therefore leave input to the native tool when it combines tabs with characters other than ASCII and the letters from `À` to `ÿ`, or when it contains control characters. All four commands delegate when two different lines compare as equal. `wc`, `wc -w`, first-level `awk` fields and `tr` without classes also run in these locales on valid text. `sort` reads files from 2 MiB on several threads, up to 1 GiB in the C locale and 64 MiB in UTF-8 locales.
+**Text order in UTF-8 locales** follows macOS in `sort`, `sort -u`, `sort -r`, `uniq`, `uniq -c`, `comm` and `ls` as standalone commands. `en_US.UTF-8` and `C.UTF-8` are supported. macOS has no sort weight for most symbols and scripts. Next to tabs its comparisons of such text contradict each other, and many symbols compare as equal. In `en_US.UTF-8`, `sort` and `ls` therefore leave input to the native tool when it combines tabs with characters other than ASCII and the letters from `À` to `ÿ`, or when it contains control characters. All four commands delegate when two different lines compare as equal. `wc`, `wc -w`, first-level `awk` fields and `tr` without classes also run in these locales on valid text. `sort` reads files from 2 MiB on several threads, up to 1 GiB in the C locale and 64 MiB in UTF-8 locales. Printable ASCII is ordered without loading the locale while the text order table of macOS is the one JUtils was compared with (macOS 27.0.1). With another table the result is the same and sorting takes longer.
 
 **Filtered awk and sed output** uses the same record checks and delays writes until EOF. Non-inverted grep can stream inputs from 128 KiB when the largest possible result fits the output limit. In the worker it also streams files larger than 32 MiB and returns up to 32 MiB of results, with a limit of 2,147,483,647 input records for numbered results. Numeric awk ranges buffer only the selected records, up to 32 MiB. This keeps native fallback possible even if binary data appears late in a file.
 
@@ -252,7 +252,7 @@ Use captured output for the fast paths. The CLI, batch, agent and `jutils_read` 
 | `shasum -a 256 a b` | Streams regular files through macOS CommonCrypto. Other algorithms delegate. |
 | `sed -n '10,20p;15p' log`, `sed -n -e 1p -e 3,5p log` | Decimal addresses in input order. Overlaps print once per matching command. |
 | `head -6 log`, `tail -1 log`, `wc -l a b` | Positive short counts without leading zeros. Multiple paths print the BSD total. |
-| `ls -t src`, `ls -dt out/*` | Byte locale, no color overrides. Use standalone `ls -l` or `ls -ld` for long listings. |
+| `ls -t src` | In a session: byte locale, one physical directory, no color overrides. The command line takes the forms above. |
 
 Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, `comm -23 left right` on sorted newline-terminated text. Uncertain forms such as timezone names and unterminated sort input on a 4 KiB boundary delegate, or are refused in a batch. A batch never launches a fallback program.
 
@@ -298,6 +298,8 @@ For numbered excerpts, request one positive decimal line or an ascending inclusi
 
 In UTF-8 locales, optimized pipeline searches require valid UTF-8 text of at most 32 MiB without NUL bytes. Other searches, missing inputs and special files use native stages and the final stage’s status. Invalid shapes return 2. Keep ordinary shell pipelines for `pipefail`, per-stage statuses, option-like operands or other stages. Fused paths report midstream I/O failures directly, so their diagnostics or status can differ from a shell pipeline.
 
+In a batch, a chain with `::` runs in one process as long as each stage is one JUtils reads itself: `head` and `tail` with a line count, `cut -c`, `-b` or `-d -f`, `sed -n` with a line range, `grep` and `rg` without files, `sort` with `-n`, `-r` or `-u`, `uniq`, `uniq -c`, `rev`, simple forms of `tr`, `wc -l` and `cat`. The first stage that needs another program, and every stage after it, gets the text through a pipe. A search of a folder with `head` after it starts its programs, so that `head` can stop the search. So does text over 8 MiB, and in a UTF-8 locale text that is not valid UTF-8. The output is the same either way.
+
 ### Git and agents
 
 The [JUtils skill](../.agents/skills/jutils/SKILL.md) helps Codex and Claude Code trace related symbols, inspect files and batch compatible reads. See the [command guide](agent-commands.md) for common tasks. Use [JBash](https://github.com/JudeMurphy/JBash/blob/main/docs/guide.md#agent-skill) for shell control flow and opt-in pipeline fusion. Use [JTerm](https://github.com/JudeMurphy/JTerm/blob/main/docs/guide.md#agent-skill) for a visible session, or `jterm-exec` when a noninteractive runner needs a JTerm entry point. Both agents share the same skill in this checkout. See [the worker guide](worker.md) for stdio, MCP, per-read errors and explicit Git permissions.
@@ -313,9 +315,12 @@ To adopt JUtils in another project, make the trusted binary available to the age
 
 | Invocation | Git executable |
 | --- | --- |
-| `jutils git ...` | Git from PATH with the original arguments |
+| `jutils git log -N` with `--oneline` or a `--format` of `%H`, `%h`, `%s`, `%n` and `%%`, and one start at most. `show REV:FILE`. `rev-parse NAME...`, `--short` or `--short=N` with one name, `--show-toplevel` or `--is-inside-work-tree`. `cat-file -e`, `-t`, `-p` or `blob` with one name. `branch --show-current`. Each also after `-C PATH` or `--no-pager`, the reads also with `apple-git`, and `log`, `show` and `rev-parse` in a batch | None. JUtils reads the refs, packs and settings itself |
+| `jutils git ...` in every other form | Git from PATH with the original arguments |
 | `jutils apple-git ...` | Xcode Git for `status`, `diff`, `log`, `show`, `grep`, `cat-file`, `rev-parse`, `ls-files`, `ls-tree` or `blame`, optionally after `-C PATH` or `--no-pager` |
 | `jutils apple-git ...` with other global options, mutations, other commands, missing Xcode Git, another selected developer folder or `DEVELOPER_DIR` set | `/usr/bin/git` |
+
+JUtils answers those forms only with the Git of Homebrew or Xcode on PATH and captured output. It starts Git when a setting could change the answer (`log.*`, `format.*`, `include`, `color.ui=always` and every setting it does not know), when another `GIT_*` variable is set, for replaced history, for partial clones, for objects of another repository, for names with two meanings and for every error.
 
 Use `apple-git` only when the agent permits it. See the [Git benchmarks](benchmarks.md#git-throughput) for the cost of each route. Git handles history, filters, attributes, hooks, repository discovery, index updates and errors.
 

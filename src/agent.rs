@@ -17,6 +17,8 @@ mod index;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod lines;
+#[cfg(target_os = "macos")]
+mod ls;
 mod mcp;
 mod native_read;
 mod paths;

@@ -735,10 +735,19 @@ pub(crate) fn quiet(fd: RawFd) -> bool {
     !matches!(mode, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK)
 }
 
-pub(crate) fn run(args: &[&str], quiet: bool, out: &mut impl Write) -> Outcome {
+/// `input` is the text of a filter. Without it `quiet` says that nobody writes to standard input.
+pub(crate) fn run(
+    args: &[&str],
+    quiet: bool,
+    input: Option<&[u8]>,
+    out: &mut impl Write,
+) -> Outcome {
     let mut ask = Ask::new(args)?;
+    if input.is_some() && (!ask.paths.is_empty() || ask.files) {
+        return None;
+    }
     let globs = std::mem::take(&mut ask.globs);
-    let piped = ask.paths.is_empty() && !quiet && !ask.files;
+    let piped = ask.paths.is_empty() && (!quiet || input.is_some()) && !ask.files;
     let roots = if piped {
         Vec::new()
     } else if ask.paths.is_empty() {
@@ -816,8 +825,12 @@ pub(crate) fn run(args: &[&str], quiet: bool, out: &mut impl Write) -> Outcome {
     }
     let mut buffer = Vec::new();
     let mut given = Vec::new();
-    if piped {
-        let shown = || b"<stdin>".to_vec();
+    let shown = || b"<stdin>".to_vec();
+    if let Some(input) = input {
+        if let Some(text) = search.text(input, &shown, true)? {
+            search.keep(0, shown(), text, &mut given)?;
+        }
+    } else if piped {
         let mut input = File::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
         let place = input.stream_position().ok();
         let size = match place {
@@ -956,7 +969,7 @@ fn named_searches_answer_like_grep_and_ripgrep() {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut got = Vec::new();
         let code = if rg {
-            crate::folders::run(&args, true, &mut got)
+            crate::folders::run(&args, true, None, &mut got)
         } else {
             crate::named::run(Path::new(""), &args, utf8, &mut got)
         };

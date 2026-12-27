@@ -981,11 +981,32 @@ fn utf8_locales_order_and_split_text_like_native() {
     tied.extend(["1🙂".to_string(), "1π".to_string()]);
     // Different texts with one collation, and a space only wc knows.
     let ties = ["e\u{301}", "é", "e\u{301}", "a\u{a0}b"].map(String::from);
+    // Printable ASCII, whose order JUtils knows itself: with empty lines, and over 2 MiB.
+    let ascii = [
+        "a", "B", "b", "A", "z", "Z", "_", "-", "1", "10", " ", ".", "/", "~", "\"", "$", "(",
+    ];
+    let mut plain: Vec<_> = (0..600).map(|i| word(i % 6, &ascii)).collect();
+    let short = plain.clone();
+    plain.extend((0..40_000).map(|i| {
+        let start = ["component", "Component", ""][i % 3];
+        format!("{start}{}", word([4, 90][i % 2], &ascii))
+    }));
+    assert!(plain.concat().len() > 2 << 20);
     for locale in ["en_US.UTF-8", "C.UTF-8", "C"] {
         c.locale = locale;
-        for rows in [&small[..], &odd, &large, &symbols, &mixed, &tied, &ties]
-            .into_iter()
-            .chain(circles.iter().map(|rows| &rows[..]))
+        for rows in [
+            &small[..],
+            &odd,
+            &large,
+            &symbols,
+            &mixed,
+            &tied,
+            &ties,
+            &short,
+            &plain,
+        ]
+        .into_iter()
+        .chain(circles.iter().map(|rows| &rows[..]))
         {
             c.put(rows.join("\n") + "\n");
             for args in [
@@ -997,6 +1018,8 @@ fn utf8_locales_order_and_split_text_like_native() {
                 &["wc"],
                 &["wc", "-w"],
                 &["awk", "{print $2}"],
+                &["cut", "-c1-3"],
+                &["cut", "-c", "4-"],
             ] {
                 c.on_file(args);
             }
@@ -1093,6 +1116,13 @@ fn automatic_fast_paths() {
     c.put("été\n");
     c.on_file(&["cut", "-c", "1"]);
     c.on_file(&["grep", "-i", "É"]);
+    expect(
+        c.j(&["batch", "cut", "-c", "1", "in"]),
+        0,
+        "\u{e9}\n".as_bytes(),
+    );
+    // Broken text is refused, not cut at a guess.
+    c.put(b"\xe9t\xe9\n");
     expect(c.j(&["batch", "cut", "-c", "1", "in"]), 2, b"");
 }
 

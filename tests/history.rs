@@ -1,0 +1,385 @@
+//! `jutils git log` and `jutils git rev-parse` against the real Git.
+#![cfg(target_os = "macos")]
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+struct Place {
+    dir: tempfile::TempDir,
+}
+
+impl Place {
+    /// A repository with a merge, a tag, equal dates and unusual messages.
+    fn new() -> Self {
+        let place = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        // Homebrew installs Git like this. Whoever gets here has started Git.
+        let git = place.home().join("Cellar/git/2.99/bin/git");
+        fs::create_dir_all(git.parent().unwrap()).unwrap();
+        fs::write(&git, "#!/bin/sh\necho started\nexit 77\n").unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(place.repo().join("sub")).unwrap();
+        place.git(&["init", "-q", "-b", "main"]);
+        for (message, date) in [
+            ("one", "1700000000 +0000"),
+            ("two\nin two lines\n\nbody", "1700000100 +0000"),
+            ("  \u{e9}t\u{e9}  ", "1700000100 -0800"),
+        ] {
+            place.commit(message, date);
+        }
+        fs::create_dir(place.repo().join("dir")).unwrap();
+        fs::write(place.repo().join("dir/a b"), "one\ntwo\nthree\n").unwrap();
+        fs::write(place.repo().join("dir/binary"), b"\0\xff no end").unwrap();
+        fs::write(place.repo().join("empty"), "").unwrap();
+        std::os::unix::fs::symlink("dir/a b", place.repo().join("link")).unwrap();
+        place.git(&["add", "-A"]);
+        place.commit("files", "1700000120 +0000");
+        place.git(&["checkout", "-q", "-b", "side", "HEAD~1"]);
+        place.commit("side", "1700000050 +0000");
+        place.git(&["tag", "-a", "-m", "a tag", "v1"]);
+        place.git(&["checkout", "-q", "main"]);
+        place.git(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        place.git(&["branch", "joined"]);
+        place
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.home().join("repo")
+    }
+
+    fn real(&self, at: &Path, args: &[&str], date: &str) -> Output {
+        Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(at)
+            .env_clear()
+            .env("HOME", self.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(["AUTHOR", "COMMITTER"].into_iter().flat_map(|who| {
+                [
+                    (format!("GIT_{who}_NAME"), "A"),
+                    (format!("GIT_{who}_EMAIL"), "a@example.com"),
+                    (format!("GIT_{who}_DATE"), date),
+                ]
+            }))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let done = self.real(&self.repo(), args, "1700000200 +0000");
+        assert!(done.status.success(), "{args:?} {done:?}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(&self, message: &str, date: &str) {
+        let args = [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--cleanup=verbatim",
+            "-m",
+            message,
+        ];
+        let done = self.real(&self.repo(), &args, date);
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    fn own(&self, at: &Path, args: &[&str], extra: Option<(&str, &str)>) -> Output {
+        self.jutils(at, &[&["git"], args].concat(), extra)
+    }
+
+    fn jutils(&self, at: &Path, args: &[&str], extra: Option<(&str, &str)>) -> Output {
+        let path = self.home().join("Cellar/git/2.99/bin");
+        Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .args(args)
+            .current_dir(at)
+            .env_clear()
+            .env("HOME", self.home())
+            .env("PATH", format!("{}:/usr/bin:/bin", path.display()))
+            .envs(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn same(&self, at: &Path, args: &[&str]) {
+        let own = self.own(at, args, None);
+        assert_eq!(own, self.real(at, args, "1700000200 +0000"), "{args:?}");
+        assert!(own.status.success(), "{args:?}");
+    }
+
+    #[track_caller]
+    fn left_to_git(&self, args: &[&str], extra: Option<(&str, &str)>) {
+        let own = self.own(&self.repo(), args, extra);
+        assert_eq!(own.stdout, b"started\n", "{args:?} {extra:?}");
+        assert_eq!(own.status.code(), Some(77), "{args:?}");
+    }
+
+    fn compare(&self) {
+        let id = self.git(&["rev-parse", "HEAD~1"]);
+        for args in [
+            &["log", "--oneline", "-5"][..],
+            &["log", "--oneline", "-n", "1"],
+            &["log", "--oneline", "-n2", "side"],
+            &["log", "-100", "--oneline", "v1"],
+            &["log", "-3", "--format=%H%n%h|%s|%%"],
+            &["log", "-3", "--pretty=tformat:%s", "joined^2~1"],
+            &["--no-pager", "log", "-2", "--oneline", &id],
+            &["log", "-2", "--oneline", &id[..9]],
+            &["rev-parse", "HEAD"],
+            &["rev-parse", "HEAD", "side", "v1", "refs/heads/main"],
+            &["rev-parse", "--short", "joined^2"],
+            &["rev-parse", "--short=12", "v1"],
+            &["rev-parse", &id[..7].to_uppercase()],
+            &["rev-parse", "main:dir", "main:dir/binary"],
+            &["rev-parse", "--is-inside-work-tree"],
+            &["rev-parse", "--show-toplevel"],
+            &["branch", "--show-current"],
+            &["show", "main:dir/a b"],
+            &["show", "main:dir/binary"],
+            &["show", "main:empty"],
+            &["show", "main:link"],
+            &["cat-file", "-e", "main"],
+            &["cat-file", "-e", "main:empty"],
+            &["cat-file", "-t", "v1"],
+            &["cat-file", "-t", "main:dir"],
+            &["cat-file", "-p", "main"],
+            &["cat-file", "-p", "main:dir/a b"],
+            &["cat-file", "blob", "main:dir/binary"],
+        ] {
+            self.same(&self.repo(), args);
+        }
+    }
+}
+
+#[test]
+fn commits_are_read_like_git_loose_packed_and_as_differences() {
+    let place = Place::new();
+    place.compare();
+    place.git(&["repack", "-q", "-a", "-d", "-f", "--depth=10"]);
+    place.git(&["pack-refs", "--all"]);
+    place.commit("newest", "1700000300 +0000");
+    place.compare();
+    place.git(&["repack", "-q"]);
+    place.git(&["multi-pack-index", "write"]);
+    place.compare();
+    // From a folder below, with -C and in a second working tree.
+    place.same(&place.repo().join("sub"), &["log", "--oneline", "-2"]);
+    place.same(
+        &place.home(),
+        &["-C", "repo", "-C", "sub", "rev-parse", "HEAD"],
+    );
+    place.git(&["worktree", "add", "-q", "--detach", "../second", "side"]);
+    let second = place.home().join("second");
+    place.same(&second, &["log", "--oneline", "-3"]);
+    place.same(&second, &["rev-parse", "--show-toplevel"]);
+    // It stands on a commit, so there is no branch.
+    place.same(&second, &["branch", "--show-current"]);
+    // A shallow clone ends early.
+    let from = format!("file://{}", place.repo().display());
+    place.git(&["clone", "-q", "--depth=2", &from, "../cut"]);
+    place.same(&place.home().join("cut"), &["log", "--oneline", "-9"]);
+}
+
+#[test]
+fn short_names_grow_until_they_are_the_only_ones() {
+    let place = Place::new();
+    place.git(&["config", "core.abbrev", "4"]);
+    // With 700 objects several of them start with the same four letters.
+    let tree = place.git(&["write-tree"]);
+    let names: String = (0..700)
+        .map(|i| {
+            format!(
+                "commit refs/heads/many\ncommitter A <a@example.com> {} +0000\ndata 4\nc{i:03}\n",
+                1_700_001_000 + i
+            )
+        })
+        .collect();
+    assert!(!tree.is_empty());
+    fs::write(place.home().join("stream"), names).unwrap();
+    let done = Command::new("/usr/bin/git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(place.repo())
+        .stdin(fs::File::open(place.home().join("stream")).unwrap())
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let args = ["log", "--oneline", "-700", "many"];
+    place.same(&place.repo(), &args);
+    let lines = place.own(&place.repo(), &args, None).stdout;
+    let lines = String::from_utf8(lines).unwrap();
+    assert!(lines.lines().any(|line| line.find(' ') > Some(4)));
+}
+
+/// Each of these can change the answer, the messages or the exit code.
+#[test]
+fn everything_unusual_is_left_to_git() {
+    let place = Place::new();
+    for args in [
+        &["log", "--oneline"][..],
+        &["log", "--oneline", "-5", "--all"],
+        &["log", "--oneline", "-5", "--", "sub"],
+        &["log", "--oneline", "-5", "sub"],
+        &["log", "--oneline", "-5", "none"],
+        &["log", "--oneline", "-5", "side..main"],
+        &["log", "--oneline", "-5", "HEAD~9"],
+        &["log", "-5"],
+        &["log", "-5", "--format=%an"],
+        &["log", "-5", "--format=short"],
+        &["log", "-5", "--format=format:%h"],
+        &["rev-parse", "HEAD@{0}"],
+        &["rev-parse", "config"],
+        &["rev-parse", "--show-prefix"],
+        &["rev-parse", "--short", "HEAD", "side"],
+        &["rev-parse"],
+        &["rev-parse", "main:none"],
+        &["rev-parse", "main:./empty"],
+        &["show", "main"],
+        &["show", "main:dir"],
+        &["show", "main:dir/none"],
+        &["show", "main:dir/a"],
+        &["show", "main:empty/none"],
+        &["show", ":empty"],
+        &["show", "main:empty", "main:link"],
+        &["cat-file", "-e", "none"],
+        &["cat-file", "-p", "main:dir"],
+        &["cat-file", "-s", "main"],
+        &["cat-file", "blob", "main"],
+        &["branch"],
+        &["branch", "--show-current", "x"],
+        &["status"],
+        &["-c", "log.decorate=full", "log", "--oneline", "-5"],
+    ] {
+        place.left_to_git(args, None);
+    }
+    let log = ["log", "--oneline", "-5"];
+    for extra in [("GIT_DIR", ".git"), ("GIT_TRACE", "0"), ("GIT_NEW", "1")] {
+        place.left_to_git(&log, Some(extra));
+    }
+    assert!(place.own(&place.repo(), &log, None).status.success());
+    // A setting of the repository, the user or the machine.
+    let config = place.repo().join(".git/config");
+    let usual = fs::read_to_string(&config).unwrap();
+    for (key, value) in [
+        ("log.decorate", "full"),
+        ("color.ui", "always"),
+        ("format.pretty", "%an"),
+        ("include.path", "other"),
+        ("extensions.partialClone", "origin"),
+        ("core.abbrev", "no"),
+        ("diff.textconv", "cat"),
+        ("extensions.worktreeConfig", "no"),
+    ] {
+        for file in [&config, &place.home().join(".gitconfig")] {
+            let mut text = fs::read_to_string(file).unwrap_or_default();
+            let (section, name) = key.split_once(".").unwrap();
+            text += &format!("[{section}]\n\t{name} = {value}\n");
+            fs::write(file, text).unwrap();
+            place.left_to_git(&log, None);
+            let before = if *file == config { &usual[..] } else { "" };
+            fs::write(file, before).unwrap();
+        }
+    }
+    let machine = place.home().join("etc/gitconfig");
+    fs::create_dir(place.home().join("etc")).unwrap();
+    fs::write(&machine, "[log]\ndecorate = full\n").unwrap();
+    place.left_to_git(&log, None);
+    fs::remove_file(machine).unwrap();
+    assert!(place.own(&place.repo(), &log, None).status.success());
+    // Two meanings, replaced history and objects of another repository.
+    place.git(&["tag", "side", "HEAD~1"]);
+    place.left_to_git(&["log", "--oneline", "-5", "side"], None);
+    let other = place.repo().join(".git/objects/info/alternates");
+    fs::write(&other, "/none\n").unwrap();
+    place.left_to_git(&log, None);
+    fs::remove_file(other).unwrap();
+    assert!(place.own(&place.repo(), &log, None).status.success());
+    place.git(&["replace", "HEAD", "HEAD~1"]);
+    place.left_to_git(&log, None);
+}
+
+/// The first stage of a batch, alone and in front of filters that stop early.
+#[test]
+fn a_batch_reads_commits_and_files_without_git() {
+    let place = Place::new();
+    let long: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+    fs::write(place.repo().join("long"), &long).unwrap();
+    place.git(&["add", "-A"]);
+    place.commit("long", "1700000400 +0000");
+    let run = |args: &str| {
+        let args: Vec<_> = args.split(' ').collect();
+        let done = place.jutils(&place.repo(), &args, None);
+        let err = String::from_utf8(done.stderr).unwrap();
+        (
+            done.status.code(),
+            String::from_utf8(done.stdout).unwrap(),
+            err,
+        )
+    };
+    let whole = |text: &str| (Some(0), text.to_owned(), String::new());
+    assert_eq!(run("batch git show main:long"), whole(&long));
+    let head = place.git(&["rev-parse", "HEAD"]);
+    let got = run("batch git log -1 --format=%s ::: git rev-parse HEAD");
+    assert_eq!(got, whole(&format!("long\n{head}\n")));
+    assert_eq!(
+        run("batch git show main:long :: head -n 1"),
+        whole("line 0\n")
+    );
+    let got = run("batch git show main:long :: grep -F 9999 :: tail -n 1");
+    assert_eq!(got, whole("line 39999\n"));
+    assert_eq!(run("batch git show main:empty :: wc -l").1.trim(), "0");
+    // What a batch does not allow stays out of reach.
+    for args in ["branch --show-current", "cat-file -p main:empty"] {
+        let (code, out, err) = run(&format!("batch git {args}"));
+        assert_eq!((code, &out[..]), (Some(2), ""), "{args}");
+        assert!(err.contains("unavailable"), "{err}");
+    }
+    // All other forms still start Git.
+    assert_eq!(run("batch git log -1").1, "started\n");
+}
+
+/// Broken data must neither end the program nor give a wrong answer.
+#[test]
+fn damaged_files_are_left_to_git() {
+    let place = Place::new();
+    place.git(&["repack", "-q", "-a", "-d", "-f"]);
+    let log = ["log", "--oneline", "-5"];
+    let whole = place.own(&place.repo(), &log, None);
+    assert!(whole.status.success());
+    let mut files: Vec<_> = fs::read_dir(place.repo().join(".git/objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "idx" || e == "pack"))
+        .collect();
+    assert_eq!(files.len(), 2);
+    files.push(place.repo().join(".git/HEAD"));
+    for file in files {
+        let good = fs::read(&file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        for (start, len) in [(0, 8), (12, 30), (good.len() / 2, 40), (0, good.len())] {
+            let mut bad = good.clone();
+            for byte in bad.iter_mut().skip(start).take(len) {
+                *byte ^= 0xff;
+            }
+            for data in [&bad[..], &good[..start]] {
+                fs::write(&file, data).unwrap();
+                let got = place.own(&place.repo(), &log, None);
+                match got.status.code() {
+                    Some(77) => {}
+                    // Damage in a part that this answer does not need.
+                    Some(0) => assert_eq!(got, whole, "{file:?} {start}"),
+                    _ => panic!("{file:?} {start} {got:?}"),
+                }
+            }
+        }
+        fs::write(&file, &good).unwrap();
+    }
+}

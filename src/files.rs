@@ -127,8 +127,10 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         }
         #[cfg(target_os = "macos")]
         ("ps", args) => crate::ps::run(args, out),
+        #[cfg(target_os = "macos")]
+        ("ls", args) if !crate::SESSION => crate::ls::run(std::path::Path::new(""), args, c, out),
         ("ls", args)
-            if (c || crate::EMBEDDED || !crate::SESSION && records::utf8_locale())
+            if (c || !crate::SESSION && records::utf8_locale())
                 && [
                     "CLICOLOR",
                     "CLICOLOR_FORCE",
@@ -140,12 +142,6 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
                 .iter()
                 .all(|k| env::var_os(k).is_none()) =>
         {
-            if !crate::EMBEDDED
-                && !crate::SESSION
-                && let Some(done) = listed(std::path::Path::new(""), args, c, out)
-            {
-                return Some(done);
-            }
             let (flags, path) = match args {
                 [] => ("", "."),
                 [flag @ ("-t" | "-1" | "-a" | "-A" | "-1a" | "-a1" | "-1A" | "-A1")] => {
@@ -746,7 +742,7 @@ fn window(
 }
 
 /// What `tail` leaves of the text before a pipe.
-#[allow(dead_code)] // The standalone command starts tail behind a pipe.
+#[allow(dead_code)] // A worker has no pipe.
 pub(crate) fn tail_of<'a>(args: &[&str], text: &'a [u8]) -> Option<&'a [u8]> {
     let (unit, count) = match args {
         [] => ("-n", "10"),
@@ -961,86 +957,6 @@ pub(crate) fn collator(c: bool) -> Option<Option<Collator>> {
         Collator::new()
     };
     own.map(Some)
-}
-
-/// `ls` with files and folders by name. Never for a worker, which must stay below its root.
-pub(crate) fn listed(
-    cwd: &std::path::Path,
-    args: &[&str],
-    c: bool,
-    out: &mut impl Write,
-) -> Outcome {
-    let (mut timed, mut itself, mut hidden) = (false, false, "");
-    let mut names = args;
-    while let [flags, rest @ ..] = names
-        && let Some(flags) = flags.strip_prefix('-')
-    {
-        if flags.is_empty() {
-            return None;
-        }
-        for flag in flags.chars() {
-            match flag {
-                '1' => {}
-                't' => timed = true,
-                'd' => itself = true,
-                'a' => hidden = "-a",
-                'A' if hidden.is_empty() => hidden = "-A",
-                'A' => {}
-                _ => return None,
-            }
-        }
-        names = rest;
-    }
-    // `directory` knows one order or the hidden names, not both.
-    if names.is_empty() || names.len() > 65536 || timed && !hidden.is_empty() {
-        return None;
-    }
-    let collator = collator(c)?;
-    let mut found = Vec::with_capacity(names.len());
-    for &name in names {
-        if name.is_empty() || name.starts_with(['-', '!', '(']) || name.contains('\n') {
-            return None;
-        }
-        let path = cwd.join(name);
-        // Without `-d` a link stands for its target, as long as there is one.
-        let meta = match fs::metadata(&path) {
-            Ok(meta) if !itself => meta,
-            _ => fs::symlink_metadata(&path).ok()?,
-        };
-        let time = (meta.mtime(), meta.mtime_nsec());
-        found.push((name, !itself && meta.is_dir(), time));
-    }
-    if let Some(collator) = &collator {
-        if !collator.certain(names.concat().as_bytes()) {
-            return None;
-        }
-        let texts: Vec<_> = names.iter().map(|name| name.as_bytes()).collect();
-        let order = collator.sorted(&texts)?;
-        found = order.into_iter().map(|i| found[i]).collect();
-    } else {
-        found.sort_unstable_by_key(|&(name, ..)| name);
-    }
-    // These sorts keep the order of what is equal.
-    if timed {
-        found.sort_by_key(|&(_, _, time)| std::cmp::Reverse(time));
-    }
-    found.sort_by_key(|&(_, folder, _)| folder);
-    let mut text = Vec::new();
-    for (name, folder, _) in found {
-        if folder {
-            if names.len() > 1 {
-                let gap = if text.is_empty() { "" } else { "\n" };
-                writeln!(text, "{gap}{name}:").ok()?;
-            }
-            let path = cwd.join(name).join(".");
-            let flags = if timed { "-t" } else { hidden };
-            directory(path.to_str()?, Some(flags), collator.as_ref(), &mut text)?.ok()?;
-        } else {
-            text.extend_from_slice(name.as_bytes());
-            text.push(b'\n');
-        }
-    }
-    Some(out.write_all(&text).map(|()| 0))
 }
 
 fn directory(

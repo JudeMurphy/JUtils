@@ -14,6 +14,11 @@ fi
 sep=$(printf '\037')
 export CARGO_ENCODED_RUSTFLAGS="-C${sep}link-arg=-Wl,-no_adhoc_codesign${sep}--remap-path-prefix=$PWD=.${sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 cargo build --locked --release --lib --bins --target aarch64-apple-darwin --target x86_64-apple-darwin
+# KNOWN in src/collate.rs is a checksum of this table. With another one, sort and ls are right but slower.
+case "$(shasum -a 256 /usr/share/locale/en_US.UTF-8/LC_COLLATE)" in
+    a129940a7c64d4b46fb739dbc12c2f225f46e12953dbad9056e8b3fb93f4b936*) ;;
+    *) echo "WARNING: this macOS has a new text order. Compare it with PLAIN in src/collate.rs, then change KNOWN." >&2 ;;
+esac
 mkdir -p dist
 binaries="jutils jutils-aarch64 jutils-x86_64 jutils-agent jutils-agent-aarch64 jutils-agent-x86_64 libjcore.dylib libjcore-aarch64.dylib libjcore-x86_64.dylib"
 for file in $binaries install SHA256SUMS; do

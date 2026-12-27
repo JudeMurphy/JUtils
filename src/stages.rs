@@ -3,11 +3,13 @@
 //! One exception, as in plain Git: `git diff` may refresh time stamps in `.git/index`.
 use crate::{
     files::{self, Outcome},
-    git_config,
+    filters::{self, Buffer},
+    folders, git_config, named, records, sed, tree,
 };
 use std::{
     io::{self, Write},
-    os::unix::process::ExitStatusExt,
+    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    path::Path,
     process::{Child, Command, Stdio},
 };
 
@@ -545,9 +547,68 @@ pub(crate) fn has_filter(stage: &[&str]) -> bool {
     split(stage).len() > 1
 }
 
+/// The whole output of the first stage. None starts its program.
+fn read(tool: &str, args: &[&str], c: bool, known: bool) -> Option<(u8, Vec<u8>)> {
+    if tool == "git" {
+        return Some((0, crate::history::answer(args, false)?));
+    }
+    if !known {
+        return None;
+    }
+    let mut out = Buffer::default();
+    let code = match tool {
+        "rg" => folders::run(args, true, None, &mut out),
+        "grep" => named::run(Path::new(""), args, !c, &mut out)
+            .or_else(|| files::run(tool, args, c, &mut out)),
+        "sed" => sed::or_ranges(files::run(tool, args, c, &mut out), args, c, &mut out),
+        _ => files::run(tool, args, c, &mut out),
+    }?;
+    Some((code.ok()?, out.0))
+}
+
+/// `head` ends a search of a folder early, which only running programs can do.
+fn ends_early(parts: &[&[&str]]) -> bool {
+    let (tool, args) = (parts[0][0], &parts[0][1..]);
+    let folder = match tool {
+        "rg" => !args.last().is_some_and(|path| Path::new(path).is_file()),
+        "grep" => tree::recursive(args),
+        _ => false,
+    };
+    // These read everything before they write.
+    let mut stream = parts[1..]
+        .iter()
+        .take_while(|part| !matches!(part[0], "sort" | "tail" | "wc"));
+    folder && stream.any(|part| part[0] == "head")
+}
+
+/// The answer of a filter to the text before it. None starts its program.
+fn pass(tool: &str, args: &[&str], text: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
+    match (tool, args) {
+        ("rg", _) => {
+            let mut out = Buffer::default();
+            let code = folders::run(args, true, Some(text), &mut out)?;
+            Some((code.ok()?, out.0))
+        }
+        // Not among the filters of a shell, where a command that writes too much for these ends early.
+        ("cat", []) => Some((0, text.to_vec())),
+        ("head", _) => {
+            let count = match args {
+                [] => "10",
+                ["-n", count] => count,
+                [flag] => flag.strip_prefix("-n").or_else(|| flag.strip_prefix('-'))?,
+                _ => return None,
+            };
+            let rows = files::line_range(text, &mut 1, 1, files::number(count)?);
+            Some((0, rows.to_vec()))
+        }
+        _ => filters::run(&[&[tool], args].concat(), text, c),
+    }
+}
+
 /// None means the stage is not approved and nothing was started.
-pub(crate) fn run(stage: &[&str], out: &mut impl Write) -> Outcome {
+pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     let parts = split(stage);
+    let last = parts.len() - 1;
     let mut commands = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let (&tool, args) = part.split_first()?;
@@ -558,21 +619,58 @@ pub(crate) fn run(stage: &[&str], out: &mut impl Write) -> Outcome {
         };
         commands.push((tool, cmd));
     }
+    // This process answers as many stages as it can, from the first one on.
+    let known = (c || records::verified_utf8_locale()) && !ends_early(&parts);
+    let mut notes = String::new();
+    let mut code = 0;
+    let mut text: Option<Vec<u8>> = None;
+    let mut done = 0;
+    for part in &parts {
+        let (tool, args) = (part[0], &part[1..]);
+        let answer = match &text {
+            None => read(tool, args, c, known),
+            Some(text) if known => pass(tool, args, text, c),
+            Some(_) => None,
+        };
+        let Some((n, answer)) = answer else { break };
+        if n != 0 {
+            code = n;
+            if done < last {
+                notes += &format!("jutils: {tool} before :: returned {n}\n");
+            }
+        }
+        text = Some(answer);
+        done += 1;
+    }
+    commands.drain(..done);
+    if commands.is_empty() {
+        eprint!("{notes}");
+        return Some(out.write_all(&text?).map(|()| code));
+    }
     // Missing programs are reported before anything runs.
     let path = std::env::var_os("PATH").unwrap_or_default();
     for (_, cmd) in &commands {
-        let name = std::path::Path::new(cmd.get_program());
+        let name = Path::new(cmd.get_program());
         if !name.is_absolute() && !std::env::split_paths(&path).any(|d| d.join(name).is_file()) {
             return None;
         }
     }
-    Some(out.flush().and_then(|()| connect(commands)))
+    eprint!("{notes}");
+    Some(
+        out.flush()
+            .and_then(|()| connect(commands, text))
+            .map(|n| if n == 0 { code } else { n }),
+    )
 }
 
-fn connect(commands: Vec<(&str, Command)>) -> io::Result<u8> {
+/// `answer` is the text for the first program.
+fn connect(commands: Vec<(&str, Command)>, answer: Option<Vec<u8>>) -> io::Result<u8> {
     let last = commands.len() - 1;
     let mut children: Vec<(&str, Child)> = Vec::new();
-    let mut input = Stdio::null();
+    let mut input = match answer {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
     for (i, (tool, mut cmd)) in commands.into_iter().enumerate() {
         cmd.stdin(std::mem::replace(&mut input, Stdio::null()));
         if i < last {
@@ -593,6 +691,14 @@ fn connect(commands: Vec<(&str, Command)>) -> io::Result<u8> {
                 return Err(e);
             }
         }
+    }
+    if let Some(text) = answer
+        && let Some(mut pipe) = children[0].1.stdin.take()
+    {
+        // SAFETY: the pipe is open. A filter that stops early must not end this program.
+        unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+        // The filter itself reports what is wrong with it.
+        let _ = pipe.write_all(&text);
     }
     let mut code = 0;
     for (i, (tool, child)) in children.iter_mut().enumerate() {

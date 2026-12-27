@@ -245,7 +245,6 @@ pub(crate) fn run(cwd: &Path, args: &[&str], utf8: bool, out: &mut impl Write) -
 }
 
 /// Searches the text that came before a pipe.
-#[allow(dead_code)] // The standalone command starts grep behind a pipe.
 pub(crate) fn stream(args: &[&str], utf8: bool, rows: &[u8], out: &mut impl Write) -> Outcome {
     let mut ask = Ask::new(args, utf8)?;
     // An early end can stop the stage before with SIGPIPE.

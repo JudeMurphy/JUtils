@@ -1,0 +1,1126 @@
+//! `git log --oneline -5`, `git show REV:FILE` and `git rev-parse HEAD` without starting Git.
+//! Reads refs, packs and settings only. None leaves the call to Git before any output:
+//! every setting, file or name that could change the answer in another way ends here.
+use std::cell::OnceCell;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+type Id = [u8; 20];
+const LARGEST: usize = 8 << 20;
+const COMMIT: u8 = 1;
+const TREE: u8 = 2;
+const BLOB: u8 = 3;
+const TAG: u8 = 4;
+
+#[link(name = "z")]
+unsafe extern "C" {
+    fn uncompress(
+        out: *mut u8,
+        size: *mut libc::c_ulong,
+        data: *const u8,
+        len: libc::c_ulong,
+    ) -> libc::c_int;
+}
+
+/// None in the second place means that the output needs more room.
+fn inflate(data: &[u8], room: usize) -> Option<Option<Vec<u8>>> {
+    let mut out = vec![0; room];
+    let mut size = room as libc::c_ulong;
+    // SAFETY: both lengths are those of the buffers.
+    match unsafe {
+        uncompress(
+            out.as_mut_ptr(),
+            &mut size,
+            data.as_ptr(),
+            data.len() as libc::c_ulong,
+        )
+    } {
+        0 => {
+            out.truncate(size as usize);
+            Some(Some(out))
+        }
+        // Z_BUF_ERROR
+        -5 => Some(None),
+        _ => None,
+    }
+}
+
+fn hex(text: &[u8]) -> Option<Id> {
+    let mut id = [0; 20];
+    if text.len() != 40 {
+        return None;
+    }
+    for (byte, pair) in id.iter_mut().zip(text.chunks(2)) {
+        // from_str_radix takes a sign too.
+        if !pair.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(id)
+}
+
+fn text(id: &[u8]) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A small text file. The outer None is an error, the inner one a missing file.
+fn small(path: &Path) -> Option<Option<Vec<u8>>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Some(None);
+        }
+        Err(_) => return None,
+    };
+    let mut data = Vec::new();
+    file.take(LARGEST as u64).read_to_end(&mut data).ok()?;
+    (data.len() < LARGEST).then_some(Some(data))
+}
+
+fn missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+struct Pack {
+    index: File,
+    path: PathBuf,
+    count: usize,
+}
+
+impl Pack {
+    fn open(path: PathBuf) -> Option<Self> {
+        let index = File::open(&path).ok()?;
+        let mut head = [0; 8];
+        index.read_exact_at(&mut head, 0).ok()?;
+        let mut pack = Self {
+            index,
+            path: path.with_extension("pack"),
+            count: 0,
+        };
+        pack.count = pack.number(8 + 255 * 4)?;
+        let whole = 8 + 1024 + pack.count as u64 * 28 + 40;
+        (head == *b"\xfftOc\0\0\0\x02" && pack.index.metadata().ok()?.len() >= whole)
+            .then_some(pack)
+    }
+
+    fn number(&self, at: u64) -> Option<usize> {
+        let mut bytes = [0; 4];
+        self.index.read_exact_at(&mut bytes, at).ok()?;
+        Some(u32::from_be_bytes(bytes) as usize)
+    }
+
+    /// The names that start with this byte, and the place of the first one.
+    fn names(&self, first: u8) -> Option<(usize, Vec<u8>)> {
+        let first = u64::from(first);
+        let low = if first == 0 {
+            0
+        } else {
+            self.number(4 + first * 4)?
+        };
+        let high = self.number(8 + first * 4)?;
+        if low > high || high > self.count {
+            return None;
+        }
+        let mut names = vec![0; (high - low) * 20];
+        self.index
+            .read_exact_at(&mut names, 8 + 1024 + low as u64 * 20)
+            .ok()?;
+        Some((low, names))
+    }
+
+    /// The inner None is a pack without this object.
+    fn find(&self, id: &Id) -> Option<Option<u64>> {
+        let (low, names) = self.names(id[0])?;
+        let Ok(at) = names.as_chunks::<20>().0.binary_search(id) else {
+            return Some(None);
+        };
+        let start = 8 + 1024 + self.count as u64 * 24;
+        let place = self.number(start + (low + at) as u64 * 4)?;
+        // Larger packs have a second table.
+        (place < 1 << 31).then_some(Some(place as u64))
+    }
+
+    fn object(&self, all: &Objects, at: u64, depth: usize) -> Option<(u8, Vec<u8>)> {
+        // Git itself makes chains of at most 50 steps, 250 with `gc --aggressive`.
+        if depth > 300 {
+            return None;
+        }
+        let file = File::open(&self.path).ok()?;
+        let end = file.metadata().ok()?.len();
+        let mut head = [0; 64];
+        let n = usize::try_from(end.checked_sub(at)?).ok()?.min(64);
+        file.read_exact_at(&mut head[..n], at).ok()?;
+        let mut next = 0;
+        let mut byte = || {
+            next += 1;
+            head.get(next - 1).copied()
+        };
+        let mut b = byte()?;
+        let kind = b >> 4 & 7;
+        let mut size = usize::from(b & 15);
+        let mut shift = 4;
+        while b & 0x80 != 0 {
+            b = byte()?;
+            size |= usize::from(b & 0x7f).checked_shl(shift)?;
+            shift += 7;
+        }
+        let mut base = None;
+        match kind {
+            1..=4 => {}
+            6 => {
+                b = byte()?;
+                let mut back = u64::from(b & 0x7f);
+                while b & 0x80 != 0 {
+                    b = byte()?;
+                    back = (back + 1).checked_mul(128)? | u64::from(b & 0x7f);
+                }
+                let from = at.checked_sub(back).filter(|_| back > 0)?;
+                base = Some(self.object(all, from, depth + 1)?);
+            }
+            7 => {
+                let id: Id = head[next..next + 20].try_into().ok()?;
+                next += 20;
+                base = Some(all.read(&id, depth + 1)?);
+            }
+            _ => return None,
+        }
+        if size > LARGEST {
+            return None;
+        }
+        // Data that does not get smaller grows by less than this.
+        let start = at + next as u64;
+        let most = (size + size / 1000 + 128).min(usize::try_from(end - start).ok()?);
+        let mut data = vec![0; most];
+        file.read_exact_at(&mut data, start).ok()?;
+        let data = inflate(&data, size.max(1))??;
+        if data.len() != size {
+            return None;
+        }
+        match base {
+            None => Some((kind, data)),
+            Some((kind, base)) => Some((kind, patched(&base, &data)?)),
+        }
+    }
+}
+
+/// The result of one step of a pack's chain.
+fn patched(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = delta.iter().copied();
+    let mut size = || {
+        let (mut size, mut shift) = (0usize, 0);
+        loop {
+            let b = rest.next()?;
+            size |= usize::from(b & 0x7f).checked_shl(shift)?;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return Some(size);
+            }
+        }
+    };
+    let (before, after) = (size()?, size()?);
+    if before != base.len() || after > LARGEST {
+        return None;
+    }
+    let mut out = Vec::with_capacity(after);
+    while let Some(b) = rest.next() {
+        if b & 0x80 == 0 {
+            let old = out.len();
+            out.extend(rest.by_ref().take(usize::from(b)));
+            if b == 0 || out.len() - old != usize::from(b) {
+                return None;
+            }
+            continue;
+        }
+        let mut part = |bits: std::ops::Range<u32>| {
+            let mut value = 0;
+            for (i, bit) in bits.enumerate() {
+                if b >> bit & 1 == 1 {
+                    value |= usize::from(rest.next()?) << (8 * i);
+                }
+            }
+            Some(value)
+        };
+        let from = part(0..4)?;
+        let len = match part(4..7)? {
+            0 => 0x10000,
+            len => len,
+        };
+        out.extend_from_slice(base.get(from..from + len)?);
+    }
+    (out.len() == after).then_some(out)
+}
+
+struct Objects {
+    folder: PathBuf,
+    packs: Vec<Pack>,
+}
+
+impl Objects {
+    fn open(folder: PathBuf) -> Option<Self> {
+        // Objects of another repository.
+        if !missing(&folder.join("info/alternates")) {
+            return None;
+        }
+        let mut packs = Vec::new();
+        match fs::read_dir(folder.join("pack")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry.ok()?.path();
+                    match path.extension().and_then(OsStr::to_str) {
+                        Some("idx") => packs.push(Pack::open(path)?),
+                        // Objects that a server still holds.
+                        Some("promisor") => return None,
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        Some(Self { folder, packs })
+    }
+
+    fn read(&self, id: &Id, depth: usize) -> Option<(u8, Vec<u8>)> {
+        for pack in &self.packs {
+            if let Some(at) = pack.find(id)? {
+                return pack.object(self, at, depth);
+            }
+        }
+        let name = text(id);
+        let data = small(&self.folder.join(&name[..2]).join(&name[2..]))??;
+        let mut room = (data.len() * 4).max(4096);
+        let data = loop {
+            if room > LARGEST {
+                return None;
+            }
+            match inflate(&data, room)? {
+                Some(data) => break data,
+                None => room *= 2,
+            }
+        };
+        let end = memchr::memchr(0, &data)?;
+        let (kind, size) = std::str::from_utf8(&data[..end]).ok()?.split_once(' ')?;
+        let kind = match kind {
+            "commit" => COMMIT,
+            "tree" => TREE,
+            "blob" => BLOB,
+            "tag" => TAG,
+            _ => return None,
+        };
+        let body = &data[end + 1..];
+        (size.parse() == Ok(body.len())).then(|| (kind, body.to_vec()))
+    }
+
+    /// The names of the objects outside of packs that start with this byte.
+    fn loose(&self, first: u8) -> Option<Vec<Id>> {
+        let mut ids = Vec::new();
+        let start = text(&[first]);
+        let entries = match fs::read_dir(self.folder.join(&start)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(ids),
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let name = entry.ok()?.file_name();
+            ids.extend(hex(&[start.as_bytes(), name.as_bytes()].concat()));
+        }
+        Some(ids)
+    }
+
+    /// The length of a short name in this repository, before looking for equal ones.
+    fn shortest(&self) -> Option<usize> {
+        let packed: usize = self.packs.iter().map(|pack| pack.count).sum();
+        // Git counts objects that lie in two packs once or twice, and by version it
+        // leaves the loose ones out or estimates them. All ways have to agree.
+        let mut fewest = self.packs.iter().map(|pack| pack.count).max().unwrap_or(0);
+        match File::open(self.folder.join("pack/multi-pack-index")) {
+            Ok(file) => fewest = fewest.max(joined(&file)?),
+            Err(e) if e.kind() == ErrorKind::NotFound => fewest = packed,
+            Err(_) => return None,
+        }
+        let mut most = 0;
+        for entry in fs::read_dir(&self.folder).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name().len() == 2 {
+                most += fs::read_dir(entry.path()).ok()?.count();
+            }
+        }
+        // An estimate looks at one folder of 256.
+        let one = self.loose(0x17)?.len() * 256;
+        let length = |count: usize| {
+            let bits = (usize::BITS - count.leading_zeros()) as usize;
+            bits.div_ceil(2).max(7)
+        };
+        let length_of_all = length(packed + most.max(one));
+        (length(fewest) == length_of_all).then_some(length_of_all)
+    }
+
+    /// Shortest name of an object that no other one starts with.
+    fn short(&self, id: &Id, mut len: usize) -> Option<usize> {
+        let mut other = |name: &[u8]| {
+            if name != id {
+                let same = name.iter().zip(id).take_while(|(a, b)| a == b).count();
+                let half = name[same] >> 4 == id[same] >> 4;
+                len = len.max(same * 2 + usize::from(half) + 1);
+            }
+        };
+        for pack in &self.packs {
+            for name in pack.names(id[0])?.1.as_chunks::<20>().0 {
+                other(name);
+            }
+        }
+        for name in self.loose(id[0])? {
+            other(&name);
+        }
+        Some(len)
+    }
+
+    /// The only object whose name starts like this.
+    fn only(&self, start: &str) -> Option<Id> {
+        let first = u8::from_str_radix(&start[..2], 16).ok()?;
+        let mut names = self.loose(first)?;
+        for pack in &self.packs {
+            names.extend_from_slice(pack.names(first)?.1.as_chunks::<20>().0);
+        }
+        let mut found = names.into_iter().filter(|id| text(id).starts_with(start));
+        let id = found.next()?;
+        found.all(|other| other == id).then_some(id)
+    }
+}
+
+/// The number of objects in a multi-pack-index.
+fn joined(file: &File) -> Option<usize> {
+    let mut head = [0; 12];
+    file.read_exact_at(&mut head, 0).ok()?;
+    if head[..6] != *b"MIDX\x01\x01" {
+        return None;
+    }
+    for i in 0..u64::from(head[6]) {
+        let mut row = [0; 12];
+        file.read_exact_at(&mut row, 12 + i * 12).ok()?;
+        if row[..4] == *b"OIDF" {
+            let at = u64::from_be_bytes(row[4..].try_into().ok()?);
+            let mut count = [0; 4];
+            file.read_exact_at(&mut count, at + 255 * 4).ok()?;
+            return Some(u32::from_be_bytes(count) as usize);
+        }
+    }
+    None
+}
+
+struct Repository {
+    /// The folder of the files.
+    tree: PathBuf,
+    /// The folder of this working tree, and the one that all of them share.
+    own: PathBuf,
+    common: PathBuf,
+    packed: Vec<u8>,
+    /// The history of a shallow clone ends with these commits.
+    last: Vec<Id>,
+    /// Opened with the first object, a name alone needs none.
+    objects: OnceCell<Option<Objects>>,
+    abbrev: Option<usize>,
+}
+
+/// Settings that change nothing in these answers. All others leave the call to Git.
+fn harmless(key: &str, value: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    match section {
+        "user" | "author" | "committer" | "credential" | "remote" | "branch" | "url" | "http"
+        | "push" | "pull" | "fetch" | "merge" | "rebase" | "commit" | "tag" | "filter" | "lfs"
+        | "alias" | "init" | "gc" | "maintenance" | "submodule" | "receive" | "transfer"
+        | "advice" | "rerere" | "stash" | "status" | "protocol" | "pack" | "difftool"
+        | "mergetool" | "gui" | "gitk" | "sequence" | "clone" | "checkout" | "am" | "apply"
+        | "help" | "hook" | "blame" | "clean" | "worktree" => true,
+        "core" => match rest {
+            "repositoryformatversion" => matches!(value, "0" | "1"),
+            "bare" => value == "false",
+            "filemode" | "ignorecase" | "logallrefupdates" | "precomposeunicode" | "editor"
+            | "excludesfile" | "attributesfile" | "hookspath" | "autocrlf" | "safecrlf" | "eol"
+            | "fsmonitor" | "untrackedcache" | "symlinks" | "sshcommand" | "askpass"
+            | "whitespace" | "quotepath" | "pager" | "abbrev" | "preloadindex" | "fsync"
+            | "commitgraph" | "multipackindex" | "compression" | "trustctime" | "checkstat" => true,
+            _ => false,
+        },
+        "extensions" => rest == "worktreeconfig" && matches!(value, "true" | "false"),
+        // Colors in a pipe come only with this word.
+        "color" => matches!(value, "auto" | "true" | "false" | "never"),
+        // A program that turns a file into text.
+        "diff" => rest != "textconv",
+        _ => false,
+    }
+}
+
+/// Every setting of one file. None for a line that is not in the usual form.
+fn settings(path: &Path, abbrev: &mut Option<usize>, tree: &mut bool) -> Option<()> {
+    let Some(data) = small(path)? else {
+        return Some(());
+    };
+    let mut section = String::new();
+    for line in std::str::from_utf8(&data).ok()?.lines() {
+        let line = line.trim_matches([' ', '\t']);
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(head) = line.strip_prefix('[') {
+            // Includes and all rare forms of a section end here.
+            let head = head.strip_suffix(']')?;
+            let name = head.split(' ').next()?;
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+            if name.is_empty() || !name.chars().all(plain) || head.contains('\\') {
+                return None;
+            }
+            let sub = head[name.len()..].trim_start_matches(' ');
+            let quoted = sub.len() > 1 && sub.starts_with('"') && sub.ends_with('"');
+            if !sub.is_empty() && (!quoted || sub.matches('"').count() != 2) {
+                return None;
+            }
+            section = name.to_ascii_lowercase();
+            continue;
+        }
+        if line.ends_with('\\') || section.is_empty() {
+            return None;
+        }
+        // A key alone means true.
+        let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+        let key = key.trim_end_matches([' ', '\t']);
+        let value = value.trim_start_matches([' ', '\t']);
+        if !key.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        let key = format!("{section}.{}", key.to_ascii_lowercase());
+        if !harmless(&key, value) {
+            return None;
+        }
+        match key.as_str() {
+            "core.abbrev" => {
+                let len = value.parse().ok().filter(|len| (4..=40).contains(len))?;
+                *abbrev = Some(len);
+            }
+            "extensions.worktreeconfig" => *tree = value != "false",
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+/// The settings of the machine for the Git that `git` starts.
+fn system(apple: bool) -> Option<Vec<PathBuf>> {
+    let path = std::env::var_os("PATH")?;
+    let git = std::env::split_paths(&path)
+        .map(|folder| folder.join("git"))
+        .find(|git| git.is_file())?;
+    let git = fs::canonicalize(git).ok()?;
+    if apple || git == Path::new("/usr/bin/git") {
+        let real = Path::new(crate::git_config::apple_git());
+        // Without Xcode it is not known which one `/usr/bin/git` starts.
+        let folder = real.parent()?.parent()?;
+        return (real != Path::new("/usr/bin/git")).then(|| {
+            vec![
+                folder.join("share/git-core/gitconfig"),
+                "/etc/gitconfig".into(),
+            ]
+        });
+    }
+    // PREFIX/Cellar/git/VERSION/bin/git
+    let version = git.parent()?.parent()?;
+    let cellar = version.parent()?.parent()?;
+    let known = cellar.ends_with("Cellar")
+        && git.ends_with("bin/git")
+        && version.file_name()?.to_str()?.starts_with("2.");
+    known.then(|| vec![cellar.with_file_name("etc").join("gitconfig")])
+}
+
+impl Repository {
+    fn open(start: &Path, apple: bool) -> Option<Self> {
+        // SAFETY: geteuid has no conditions.
+        let user = unsafe { libc::geteuid() };
+        let start = fs::canonicalize(start).ok()?;
+        let device = fs::metadata(&start).ok()?.dev();
+        let mut found = None;
+        for folder in start.ancestors() {
+            if fs::metadata(folder).ok()?.dev() != device {
+                return None;
+            }
+            // Inside of a repository without a working tree, or of `.git` itself.
+            if !missing(&folder.join("HEAD")) && !missing(&folder.join("objects")) {
+                return None;
+            }
+            let git = folder.join(".git");
+            match fs::symlink_metadata(&git) {
+                Ok(meta) if meta.is_symlink() => return None,
+                Ok(meta) => {
+                    found = Some((folder, git, meta));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        let (tree, git, meta) = found?;
+        let own = if meta.is_dir() {
+            git
+        } else {
+            let data = small(&git)??;
+            let line = data.strip_prefix(b"gitdir: ")?.trim_ascii_end();
+            tree.join(OsStr::from_bytes(line))
+        };
+        let common = match small(&own.join("commondir"))? {
+            None => own.clone(),
+            Some(line) => own.join(OsStr::from_bytes(line.trim_ascii_end())),
+        };
+        // Git trusts only the files of the caller here.
+        if meta.uid() != user {
+            return None;
+        }
+        for path in [tree, &own, &common] {
+            if user == 0 || fs::metadata(path).ok()?.uid() != user {
+                return None;
+            }
+        }
+        let mut abbrev = None;
+        let mut extra = false;
+        let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
+        let mut files = system(apple)?;
+        match std::env::var_os("GIT_CONFIG_GLOBAL") {
+            Some(file) => files.push(file.into()),
+            None => {
+                files.push(match std::env::var_os("XDG_CONFIG_HOME") {
+                    Some(folder) if !folder.is_empty() => PathBuf::from(folder).join("git/config"),
+                    _ => home.join(".config/git/config"),
+                });
+                files.push(home.join(".gitconfig"));
+            }
+        }
+        files.push(common.join("config"));
+        for file in files {
+            settings(&file, &mut abbrev, &mut extra)?;
+        }
+        if extra {
+            settings(&own.join("config.worktree"), &mut abbrev, &mut extra)?;
+        }
+        // Git looks for these before it takes a folder as a repository.
+        let head = small(&own.join("HEAD"))??;
+        let head = head.trim_ascii_end();
+        if !head.starts_with(b"ref: refs/") && hex(head).is_none()
+            || !common.join("refs").is_dir()
+            || !common.join("objects").is_dir()
+        {
+            return None;
+        }
+        // History that is replaced.
+        for name in ["info/grafts", "refs/replace", "reftable"] {
+            if !missing(&common.join(name)) {
+                return None;
+            }
+        }
+        let packed = small(&common.join("packed-refs"))?.unwrap_or_default();
+        if memchr::memmem::find(&packed, b" refs/replace/").is_some() {
+            return None;
+        }
+        let last = small(&common.join("shallow"))?.unwrap_or_default();
+        let last = last
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(hex)
+            .collect::<Option<_>>()?;
+        Some(Self {
+            last,
+            tree: tree.to_owned(),
+            objects: OnceCell::new(),
+            own,
+            common,
+            packed,
+            abbrev,
+        })
+    }
+
+    fn objects(&self) -> Option<&Objects> {
+        self.objects
+            .get_or_init(|| Objects::open(self.common.join("objects")))
+            .as_ref()
+    }
+
+    /// The branch of this working tree, empty when it stands on a commit.
+    fn branch(&self) -> Option<String> {
+        let head = small(&self.own.join("HEAD"))??;
+        let line = head.trim_ascii_end();
+        let Some(full) = line.strip_prefix(b"ref: ") else {
+            return hex(line).map(|_| String::new());
+        };
+        let full = std::str::from_utf8(full).ok()?;
+        let name = full
+            .strip_prefix("refs/heads/")
+            .filter(|name| usual(name))?;
+        // A branch can stand for another one.
+        let next = small(&self.common.join(full))?;
+        next.is_none_or(|data| hex(data.trim_ascii_end()).is_some())
+            .then(|| name.to_owned())
+    }
+
+    /// `REV` or `REV:FILE`.
+    fn object(&self, word: &str) -> Option<Id> {
+        let Some((start, path)) = word.split_once(':') else {
+            return self.named(word);
+        };
+        let commit = self.commit(self.named(start)?)?;
+        let mut id = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
+        for part in path.split('/') {
+            // `./` starts at the current folder.
+            if matches!(part, "" | "." | "..") {
+                return None;
+            }
+            let (kind, data) = self.objects()?.read(&id, 0)?;
+            if kind != TREE {
+                return None;
+            }
+            id = entry(&data, part.as_bytes())?;
+        }
+        Some(id)
+    }
+
+    /// The inner None is a name that does not exist.
+    fn reference(&self, name: &str, depth: usize) -> Option<Option<Id>> {
+        let folder = match name.strip_prefix("refs/") {
+            None => &self.own,
+            // These belong to one working tree.
+            Some(rest)
+                if ["bisect/", "worktree/", "rewritten/"]
+                    .iter()
+                    .any(|p| rest.starts_with(p)) =>
+            {
+                return None;
+            }
+            Some(_) => &self.common,
+        };
+        let path = folder.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let data = small(&path)??;
+                let line = data.trim_ascii_end();
+                if let Some(target) = line.strip_prefix(b"ref: ") {
+                    let target = std::str::from_utf8(target).ok()?;
+                    if depth > 4 || !target.starts_with("refs/") || !usual(target) {
+                        return None;
+                    }
+                    return self.reference(target, depth + 1);
+                }
+                return Some(Some(hex(line)?));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            _ => return None,
+        }
+        if !name.starts_with("refs/") {
+            return Some(None);
+        }
+        // Lines of a name, a space and the reference.
+        let row = [b" ", name.as_bytes(), b"\n"].concat();
+        for at in memchr::memmem::find_iter(&self.packed, &row) {
+            let id = self.packed.get(at.checked_sub(40)?..at)?;
+            if at == 40 || self.packed[at - 41] == b'\n' {
+                return Some(Some(hex(id)?));
+            }
+        }
+        Some(None)
+    }
+
+    /// The object that a word of the command names.
+    fn named(&self, word: &str) -> Option<Id> {
+        let end = word.find(['~', '^']).unwrap_or(word.len());
+        let (name, mut steps) = word.split_at(end);
+        if !usual(name) {
+            return None;
+        }
+        let is_hex = name.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut found = Vec::new();
+        for form in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+            let full = format!("{form}{name}");
+            if form.is_empty()
+                && !name.starts_with("refs/")
+                && !matches!(name, "HEAD" | "ORIG_HEAD")
+            {
+                // Any other file there, such as `config`, has its own meaning.
+                if !missing(&self.own.join(name)) {
+                    return None;
+                }
+                continue;
+            }
+            found.extend(self.reference(&full, 0)?);
+        }
+        found.extend(self.reference(&format!("refs/remotes/{name}/HEAD"), 0)?);
+        let mut id = match found[..] {
+            [id] if !(is_hex && name.len() == 40) => id,
+            [] if is_hex && name.len() == 40 => hex(name.as_bytes())?,
+            [] if is_hex && name.len() >= 4 => self.objects()?.only(&name.to_ascii_lowercase())?,
+            // Git warns when a name has two meanings.
+            _ => return None,
+        };
+        while !steps.is_empty() {
+            let line = steps.starts_with('~');
+            steps = &steps[1..];
+            let digits = steps.bytes().take_while(u8::is_ascii_digit).count();
+            let count = match &steps[..digits] {
+                "" => 1,
+                count => count.parse::<usize>().ok().filter(|n| *n < 10_000)?,
+            };
+            steps = &steps[digits..];
+            if !steps.is_empty() && !steps.starts_with(['~', '^']) {
+                return None;
+            }
+            let mut commit = self.commit(id)?;
+            for _ in 0..if line { count } else { count.min(1) } {
+                let parent = if line { 0 } else { count - 1 };
+                commit = self.commit(*commit.parents.get(parent)?)?;
+            }
+            id = commit.id;
+        }
+        Some(id)
+    }
+
+    /// The commit itself or the one that a tag stands for.
+    fn commit(&self, mut id: Id) -> Option<Commit> {
+        for _ in 0..8 {
+            let (kind, data) = self.objects()?.read(&id, 0)?;
+            match kind {
+                COMMIT => {
+                    let mut commit = Commit::read(id, data)?;
+                    if self.last.contains(&id) {
+                        commit.parents.clear();
+                    }
+                    return Some(commit);
+                }
+                TAG => id = hex(data.strip_prefix(b"object ")?.get(..40)?)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn short(&self, id: &Id, len: usize) -> Option<String> {
+        let len = self.objects()?.short(id, len)?;
+        let mut name = text(id);
+        name.truncate(len);
+        Some(name)
+    }
+
+    fn length(&self) -> Option<usize> {
+        match self.abbrev {
+            None => self.objects()?.shortest(),
+            len => len,
+        }
+    }
+}
+
+/// The object of one name in a folder: mode, space, name, NUL and 20 bytes for each.
+fn entry(mut tree: &[u8], name: &[u8]) -> Option<Id> {
+    while !tree.is_empty() {
+        let start = memchr::memchr(b' ', tree)? + 1;
+        let end = start + memchr::memchr(0, &tree[start..])?;
+        let id = tree.get(end + 1..end + 21)?;
+        if &tree[start..end] == name {
+            return id.try_into().ok();
+        }
+        tree = &tree[end + 21..];
+    }
+    None
+}
+
+/// Names that need no check of Git's rules for them.
+fn usual(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with(['.', '-'])
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+struct Commit {
+    id: Id,
+    parents: Vec<Id>,
+    date: u64,
+    data: Vec<u8>,
+    message: usize,
+}
+
+impl Commit {
+    fn read(id: Id, data: Vec<u8>) -> Option<Self> {
+        let message = memchr::memmem::find(&data, b"\n\n")? + 2;
+        let mut parents = Vec::new();
+        let mut date = None;
+        let mut lines = data[..message - 1].split(|&b| b == b'\n');
+        lines.next()?.strip_prefix(b"tree ")?;
+        for line in lines {
+            if let Some(parent) = line.strip_prefix(b"parent ") {
+                parents.push(hex(parent)?);
+            } else if let Some(line) = line.strip_prefix(b"committer ") {
+                let end = memchr::memrchr(b'>', line)?;
+                let rest = std::str::from_utf8(line.get(end + 2..)?).ok()?;
+                date = Some(rest.split(' ').next()?.parse().ok()?);
+            } else if line.starts_with(b"encoding ") {
+                // Git turns such a text into UTF-8.
+                return None;
+            }
+        }
+        if data.contains(&0) {
+            return None;
+        }
+        Some(Self {
+            id,
+            parents,
+            date: date?,
+            data,
+            message,
+        })
+    }
+
+    /// The first paragraph in one line.
+    fn subject(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        for line in self.data[self.message..].split(|&b| b == b'\n') {
+            let end = line.iter().rposition(|b| !space(*b)).map_or(0, |i| i + 1);
+            match (end, out.len() == start) {
+                (0, true) => {}
+                (0, false) => break,
+                (_, first) => {
+                    if !first {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(&line[..end]);
+                }
+            }
+        }
+    }
+}
+
+/// Git's own idea of a space.
+fn space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// `--format` with the few parts that stand for one commit without its people.
+fn formatted(repo: &Repository, commit: &Commit, len: usize, format: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = format;
+    while let Some(at) = rest.find('%') {
+        out.extend_from_slice(&rest.as_bytes()[..at]);
+        let letter = *rest.as_bytes().get(at + 1)?;
+        match letter {
+            b'H' => out.extend_from_slice(text(&commit.id).as_bytes()),
+            b'h' => out.extend_from_slice(repo.short(&commit.id, len)?.as_bytes()),
+            b's' => commit.subject(&mut out),
+            b'n' => out.push(b'\n'),
+            b'%' => out.push(b'%'),
+            _ => return None,
+        }
+        rest = &rest[at + 2..];
+    }
+    out.extend_from_slice(rest.as_bytes());
+    Some(out)
+}
+
+fn log(repo: &Repository, folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let (mut count, mut format, mut start) = (None, None, None);
+    let mut rest = args.iter();
+    while let Some(&arg) = rest.next() {
+        let number = match arg {
+            "-n" | "--max-count" => Some(*rest.next()?),
+            _ => arg
+                .strip_prefix("--max-count=")
+                .or_else(|| arg.strip_prefix("-n"))
+                .or_else(|| arg.strip_prefix('-').filter(|n| !n.starts_with('-'))),
+        };
+        let value = arg
+            .strip_prefix("--format=")
+            .or_else(|| arg.strip_prefix("--pretty=tformat:"));
+        if let Some(number) = number {
+            let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+            count = Some(number.parse::<usize>().ok().filter(|_| digits)?);
+        } else if arg == "--oneline" && format.is_none() {
+            format = Some("%h %s");
+        } else if let Some(value) = value.filter(|_| format.is_none()) {
+            let value = value.strip_prefix("tformat:").unwrap_or(value);
+            // A word is the name of a form, `format:` ends without a new line.
+            if !value.contains('%') || value.starts_with("format:") {
+                return None;
+            }
+            format = Some(value);
+        } else if !arg.starts_with('-') && start.is_none() {
+            // A file of this name would need `--`.
+            if !missing(&folder.join(arg)) {
+                return None;
+            }
+            start = Some(arg);
+        } else {
+            return None;
+        }
+    }
+    // Without an end Git shows the first lines earlier.
+    let count = count.filter(|n| (1..=1000).contains(n))?;
+    let format = format?;
+    let len = if format.contains("%h") {
+        repo.length()?
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // Newest first, and equal dates in the order in which they came.
+    let first = repo.commit(repo.named(start.unwrap_or("HEAD"))?)?;
+    seen.insert(first.id);
+    let mut waiting = vec![first];
+    for left in (0..count).rev() {
+        if waiting.is_empty() {
+            break;
+        }
+        let commit = waiting.remove(0);
+        out.extend(formatted(repo, &commit, len, format)?);
+        out.push(b'\n');
+        if left == 0 {
+            break;
+        }
+        for &parent in &commit.parents {
+            if seen.insert(parent) {
+                let parent = repo.commit(parent)?;
+                let at = waiting.partition_point(|other| other.date >= parent.date);
+                waiting.insert(at, parent);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn names(repo: &Repository, args: &[&str]) -> Option<Vec<u8>> {
+    match args {
+        ["--is-inside-work-tree"] => return Some(b"true\n".to_vec()),
+        // Git can write other letters in another form than the folder has.
+        ["--show-toplevel"] => {
+            let path = repo.tree.to_str().filter(|path| path.is_ascii())?;
+            return Some(format!("{path}\n").into_bytes());
+        }
+        _ => {}
+    }
+    let (short, words) = match args {
+        ["--short", words @ ..] => (Some(repo.length()?), words),
+        [first, words @ ..] if first.starts_with("--short=") => {
+            let len = first["--short=".len()..].parse().ok();
+            (Some(len.filter(|len| (4..=40).contains(len))?), words)
+        }
+        words => (None, words),
+    };
+    // Several short names have rules of their own.
+    if words.is_empty() || short.is_some() && words.len() > 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for word in words {
+        let id = repo.object(word)?;
+        let name = match short {
+            Some(len) => {
+                repo.objects()?.read(&id, 0)?;
+                repo.short(&id, len)?
+            }
+            None => text(&id),
+        };
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'\n');
+    }
+    Some(out)
+}
+
+fn contents(repo: &Repository, args: &[&str]) -> Option<Vec<u8>> {
+    let &[option, word] = args else {
+        return None;
+    };
+    let (kind, data) = repo.objects()?.read(&repo.object(word)?, 0)?;
+    match (option, kind) {
+        ("-e", _) => Some(Vec::new()),
+        ("-t", kind) => Some(match kind {
+            COMMIT => b"commit\n".to_vec(),
+            TREE => b"tree\n".to_vec(),
+            BLOB => b"blob\n".to_vec(),
+            _ => b"tag\n".to_vec(),
+        }),
+        ("-p", COMMIT | BLOB) | ("blob", BLOB) => Some(data),
+        _ => None,
+    }
+}
+
+/// The whole answer to the arguments after `git`, for the Git of Xcode or the one on PATH.
+pub(crate) fn answer(mut args: &[&str], apple: bool) -> Option<Vec<u8>> {
+    let mut folder = PathBuf::from(".");
+    loop {
+        match args {
+            ["-C", path, rest @ ..] if !path.is_empty() => {
+                folder.push(path);
+                args = rest;
+            }
+            ["--no-pager", rest @ ..] => args = rest,
+            _ => break,
+        }
+    }
+    let (&tool, rest) = args.split_first()?;
+    // Decide before any file is read, most calls are for other commands.
+    let known = match (tool, rest) {
+        ("log", rest) => rest.iter().any(|arg| arg.starts_with("-") && arg.len() > 1),
+        // Without a file it is a commit with its changes.
+        ("show", [word]) => word.contains(':') && !word.starts_with('-'),
+        ("cat-file", [option, _]) => matches!(*option, "-e" | "-t" | "-p" | "blob"),
+        ("branch", ["--show-current"]) => true,
+        ("rev-parse", _) => true,
+        _ => false,
+    };
+    if !known {
+        return None;
+    }
+    let known = |key: &OsStr| {
+        let key = key.as_bytes();
+        !key.starts_with(b"GIT_")
+            || [
+                &b"GIT_EDITOR"[..],
+                b"GIT_SEQUENCE_EDITOR",
+                b"GIT_PAGER",
+                b"GIT_OPTIONAL_LOCKS",
+                b"GIT_TERMINAL_PROMPT",
+                b"GIT_ASKPASS",
+                b"GIT_SSH",
+                b"GIT_SSH_COMMAND",
+                b"GIT_CONFIG_GLOBAL",
+            ]
+            .contains(&key)
+            || key.starts_with(b"GIT_AUTHOR_")
+            || key.starts_with(b"GIT_COMMITTER_")
+    };
+    if !std::env::vars_os().all(|(key, _)| known(&key)) {
+        return None;
+    }
+    let repo = Repository::open(&folder, apple)?;
+    match tool {
+        "log" => log(&repo, &folder, rest),
+        "show" => {
+            let word = rest[0];
+            let (kind, data) = repo.objects()?.read(&repo.object(word)?, 0)?;
+            // A file of this name would need `--`.
+            (kind == BLOB && missing(&folder.join(word))).then_some(data)
+        }
+        "cat-file" => contents(&repo, rest),
+        "branch" => repo.branch().map(|name| match &name[..] {
+            "" => Vec::new(),
+            name => format!("{name}\n").into_bytes(),
+        }),
+        _ => names(&repo, rest),
+    }
+}

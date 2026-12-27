@@ -6,8 +6,11 @@ mod alternatives;
 mod collate;
 mod diff;
 mod files;
+mod filters;
 #[allow(dead_code)] // Folders belong to the standalone command.
 mod lines;
+#[cfg(target_os = "macos")]
+mod ls;
 #[allow(dead_code)]
 mod named;
 mod paths;
@@ -27,30 +30,9 @@ mod streams;
 #[allow(dead_code)]
 mod tree;
 
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
-
-const LIMIT: usize = 8 << 20;
-
-#[derive(Default)]
-struct Buffer(Vec<u8>);
-
-impl Write for Buffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > LIMIT - self.0.len() {
-            return Err(io::Error::other("delegate large output"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use filters::Buffer;
+pub use filters::run as filter;
+use std::{fs, io, path::Path};
 
 /// Prepare a complete read before committing any output. The host checks command
 /// identity, shell options, environment and descriptors. None means run normally.
@@ -122,22 +104,9 @@ fn one(
     {
         return files::line_totals(cwd, names, out)?.ok();
     }
+    #[cfg(target_os = "macos")]
     if tool == "ls" {
-        if let Some(done) = files::listed(cwd, args, c, out) {
-            return done.ok();
-        }
-        let (flags, name) = match args {
-            [] => (&[][..], "."),
-            [flag] if flag.starts_with('-') => (args, "."),
-            [flags @ .., path] if !path.is_empty() && !path.starts_with(['-', '!', '(']) => {
-                (flags, *path)
-            }
-            _ => return None,
-        };
-        let dir = cwd.join(name);
-        let mut absolute = flags.to_vec();
-        absolute.push(dir.to_str()?);
-        return files::run(tool, &absolute, c, out)?.ok();
+        return ls::run(cwd, args, c, out)?.ok();
     }
     if !matches!(
         tool,
@@ -208,55 +177,6 @@ pub fn count_lines(cwd: &Path, name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A stage with no file arguments reads only the previous stage's bounded bytes.
-/// Returning None hands the entire pipeline back to the shell before output.
-pub fn filter(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
-    let mut out = Buffer::default();
-    let code = match argv {
-        ["tr", args @ ..] if c => files::translate(args, input, &mut out)?,
-        // An ASCII separator cannot occur inside another UTF-8 character.
-        ["tr", args @ ..]
-            if matches!(
-                args,
-                ["-d", " " | "\\t" | "\\n" | "\\r" | "\\r\\n" | "\\n\\r"]
-                    | ["\\n" | "\\t" | "\\r", "," | " " | "\\n" | "\\t"]
-            ) && std::str::from_utf8(input).is_ok() =>
-        {
-            files::translate(args, input, &mut out)?
-        }
-        ["rev"] => streams::reverse(input, c, &mut out)?,
-        ["cut", opts @ ..] if c || opts.first().is_some_and(|s| s.starts_with("-b")) => {
-            records::cut_input(opts, input, &mut out)?
-        }
-        ["cut", opts @ ..] if !input.contains(&0) => {
-            records::cut_text(opts, std::str::from_utf8(input).ok()?, &mut out)?
-        }
-        ["tail", args @ ..] => out.write_all(files::tail_of(args, input)?).map(|()| 0),
-        ["sort", options @ ..] => {
-            records::sort_text(options, input, files::collator(c)?.as_ref(), &mut out)?
-        }
-        ["uniq"] | ["uniq", "-c"] if !input.contains(&0) => match files::collator(c)? {
-            None => records::uniq(input, argv.len() == 2, &mut out),
-            Some(own) => records::collated_uniq(input, argv.len() == 2, &own, &mut out)?,
-        },
-        ["wc", "-l"] => files::count(input, "-l", None, &mut out),
-        ["sed", args @ ..] => {
-            if let ["-n", script] = args
-                && let Some((start, end)) = files::sed_range(script)
-            {
-                out.write_all(files::line_range(input, &mut 1, start, end))
-                    .map(|_| 0)
-            } else {
-                sed::run(args, !c, input, &mut out)?
-            }
-        }
-        ["grep", args @ ..] => named::stream(args, !c, input, &mut out)?,
-        _ => return None,
-    }
-    .ok()?;
-    Some((code, out.0))
-}
-
 #[cfg(test)]
 #[test]
 fn batch_with_a_miss_goes_to_the_cli_before_output() {
@@ -306,7 +226,7 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
             .spawn()
             .unwrap();
         // A short text fits into the pipe. The program may end before it reads.
-        let _ = tool.stdin.take().unwrap().write_all(text.as_bytes());
+        let _ = io::Write::write_all(&mut tool.stdin.take().unwrap(), text.as_bytes());
         let done = tool.wait_with_output().unwrap();
         (done.status.code().unwrap() as u8, done.stdout)
     };
@@ -314,7 +234,7 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
     let lines =
         "|foo|foo bar|a:b:c|Foo|\tx|caf\u{e9} foo|\u{e9}|e\u{301}x|\u{1f600}ab|x\r|foo-bar qux";
     let numbers = "  3 b|10 a|3 B|3 a|007|7| 12\t\u{e9}|3 a|0|3 b| 3 b";
-    let calls = "cut -c1-3, cut -c 2, cut -c2-, cut -c1-200, cut -c 2-2, cut -d: -f2, cut -b1-2, \
+    let calls = "cut -c1-3, cut -c 2, cut -c2-, cut -c1-3000, cut -c 2-2, cut -d: -f2, cut -b1-2, \
         tail, tail -1, tail -n 2, tail -n3, tail -n +2, tail -n +1, tail -n +40, tail -c 5, \
         tail -c3, tail -c +4, tail -400, sort, sort -r, sort -u, uniq, uniq -c, \
         grep foo, grep -v foo, grep -i FOO, grep -c o, grep -vc o, grep -n a, grep -E foo|b$, \
@@ -434,13 +354,13 @@ fn ls_answers_like_the_program() {
         ("-dt a.x d B.y d/sub l dead", true),
         ("-1 -t -d b.x a.x", true),
         ("-t d/", true),
-        ("-ta d", false),
+        ("-ta d", true),
         ("a.x/", false),
         ("missing a.x", false),
         ("a.x -d", false),
         ("-", false),
         ("-l a.x", false),
-        ("-- a.x", false),
+        ("-- a.x", true),
     ] {
         let args: Vec<_> = line.split(' ').filter(|word| !word.is_empty()).collect();
         let argv: Vec<_> = std::iter::once("ls").chain(args.iter().copied()).collect();

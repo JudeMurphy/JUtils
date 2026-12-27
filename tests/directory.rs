@@ -437,3 +437,40 @@ fn recursive_grep_matches_when_the_results_exceed_the_private_stage() {
         }
     }
 }
+
+/// Agents ask for files that may not exist, in their own locale and with relative names.
+#[cfg(target_os = "macos")]
+#[test]
+fn ls_reports_missing_names_like_macos() {
+    // The folder above belongs to this test too, others change the shared one.
+    let above = tempfile::tempdir().unwrap();
+    let root = above.path().join("root");
+    fs::create_dir(&root).unwrap();
+    for name in ["b", "A", "\u{e9}", "a b"] {
+        fs::write(root.join(name), "x").unwrap();
+    }
+    fs::create_dir(root.join("dir")).unwrap();
+    for locale in ["C", "en_US.UTF-8", "C.UTF-8", "de_DE.UTF-8"] {
+        for args in [
+            &["b", "none", "A", "\u{e9}"][..],
+            &["-l", "none", "b", "gone"],
+            &["-la", "none", "dir"],
+            &["dir", "none", "b", "A"],
+            &["-lt", "none", "b"],
+            &["-la", "."],
+            &["-l", "b/"],
+            &["-l", "--", "a b"],
+        ] {
+            let ls = |cmd: &mut Command| {
+                cmd.current_dir(&root)
+                    .env_clear()
+                    .env("LC_ALL", locale)
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            let own = ls(Command::new(env!("CARGO_BIN_EXE_jutils")).arg("ls"));
+            assert_eq!(own, ls(&mut Command::new("/bin/ls")), "{locale} {args:?}");
+        }
+    }
+}

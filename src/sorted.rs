@@ -1,5 +1,9 @@
 //! Whole-line sorting of large files on several threads.
-use crate::{collate::Collator, files::Outcome, records, regions};
+use crate::{
+    collate::{self, Collator, Ranks},
+    files::Outcome,
+    records, regions,
+};
 use memchr::memchr;
 use std::{
     cmp::Ordering,
@@ -20,7 +24,10 @@ struct Row<'a> {
     copies: usize,
 }
 
-fn prefix(key: &[u8]) -> u64 {
+fn prefix(key: &[u8], ranks: Option<&Ranks>) -> u64 {
+    if let Some(ranks) = ranks {
+        return ranks.prefix(key);
+    }
     let mut bytes = [0; 8];
     let n = key.len().min(8);
     bytes[..n].copy_from_slice(&key[..n]);
@@ -95,6 +102,18 @@ pub(crate) fn sort(
         parts.push(&rest[..end]);
         rest = &rest[end..];
     }
+    let plain = || {
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = parts
+                .iter()
+                .map(|&part| scope.spawn(move || collate::plain(part)))
+                .collect();
+            threads.into_iter().all(|thread| thread.join().unwrap())
+        })
+    };
+    // Plain text needs neither macOS nor a key. Different lines never compare as equal.
+    let ranks = collator.and_then(Collator::ranks).filter(|_| plain());
+    let collator = collator.filter(|_| ranks.is_none());
     // strcoll needs a NUL after every line. Repeated lines need one key.
     let mut keys = Vec::new();
     if let Some(collator) = collator {
@@ -126,7 +145,10 @@ pub(crate) fn sort(
     }
     let order = |a: &Row, b: &Row| match collator {
         Some(collator) => collator.compare(a.key, b.key),
-        None => a.prefix.cmp(&b.prefix).then_with(|| a.key.cmp(b.key)),
+        None => a.prefix.cmp(&b.prefix).then_with(|| match ranks {
+            Some(ranks) => ranks.compare(a.key, b.key),
+            None => a.key.cmp(b.key),
+        }),
     };
     let sorted: Option<Vec<Vec<Row>>> = std::thread::scope(|scope| {
         let threads: Vec<_> = parts
@@ -146,7 +168,7 @@ pub(crate) fn sort(
                                 text
                             };
                             Row {
-                                prefix: prefix(key),
+                                prefix: prefix(key, ranks),
                                 key,
                                 text,
                                 copies,
