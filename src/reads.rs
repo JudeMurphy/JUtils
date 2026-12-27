@@ -270,7 +270,7 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
     }
     assert!(answered.iter().all(|&n| n > 240), "{answered:?} of 300");
     // What the programs refuse, read in their own way or take from files.
-    for call in "tail -0, tail -n 0, tail -n 010, tail -n +0, tail +0, tail -r, tail -f, \
+    for call in "tail -0, tail -n 0, tail -n 010, tail -n +0, tail +0, tail -+2, tail -r, tail -f, \
         tail -n 2 x, cut -c1-2,4, cut -c0-1, cut -c3-1, cut -c, grep, grep foo x, grep -r foo, \
         grep -m1 foo, grep -o foo, grep -f x, grep -Z foo, head -c 3, sort -k2, sort -t: -k2, \
         sort -ru, sort -nu, sort -h, sort x, sort -, uniq -d, uniq x"
