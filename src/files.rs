@@ -748,6 +748,7 @@ pub(crate) fn tail_of<'a>(args: &[&str], text: &'a [u8]) -> Option<&'a [u8]> {
         [] => ("-n", "10"),
         [unit @ ("-n" | "-c"), count] => (*unit, *count),
         [word] if word.starts_with("-n") || word.starts_with("-c") => word.split_at(2),
+        [word] if word.starts_with('+') => ("-n", *word),
         [word] => ("-n", word.strip_prefix('-')?),
         _ => return None,
     };

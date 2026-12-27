@@ -561,7 +561,8 @@ fn read(tool: &str, args: &[&str], c: bool, known: bool) -> Option<(u8, Vec<u8>)
         "grep" => named::run(Path::new(""), args, !c, &mut out)
             .or_else(|| files::run(tool, args, c, &mut out)),
         "sed" => sed::or_ranges(files::run(tool, args, c, &mut out), args, c, &mut out),
-        _ => files::run(tool, args, c, &mut out),
+        _ => files::run(tool, args, c, &mut out)
+            .or_else(|| records::batch_text(tool, args, &mut out)),
     }?;
     Some((code.ok()?, out.0))
 }
@@ -613,10 +614,14 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     for (i, part) in parts.iter().enumerate() {
         let (&tool, args) = part.split_first()?;
         let cmd = if i == 0 {
-            source(tool, args)?
+            source(tool, args)
         } else {
-            filter(tool, args)?
+            filter(tool, args)
         };
+        // Such a stage never starts its program. It runs here or not at all.
+        if cmd.is_none() && i == 0 && !matches!(tool, "sort" | "uniq" | "cut" | "sed") {
+            return None;
+        }
         commands.push((tool, cmd));
     }
     // This process answers as many stages as it can, from the first one on.
@@ -647,6 +652,10 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         eprint!("{notes}");
         return Some(out.write_all(&text?).map(|()| code));
     }
+    let commands: Vec<_> = commands
+        .into_iter()
+        .map(|(tool, cmd)| Some((tool, cmd?)))
+        .collect::<Option<_>>()?;
     // Missing programs are reported before anything runs.
     let path = std::env::var_os("PATH").unwrap_or_default();
     for (_, cmd) in &commands {

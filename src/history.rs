@@ -16,20 +16,34 @@ const TREE: u8 = 2;
 const BLOB: u8 = 3;
 const TAG: u8 = 4;
 
-#[link(name = "z")]
-unsafe extern "C" {
-    fn uncompress(
-        out: *mut u8,
-        size: *mut libc::c_ulong,
-        data: *const u8,
-        len: libc::c_ulong,
-    ) -> libc::c_int;
+type Uncompress = unsafe extern "C" fn(
+    out: *mut u8,
+    size: *mut libc::c_ulong,
+    data: *const u8,
+    len: libc::c_ulong,
+) -> libc::c_int;
+
+/// Linking zlib would load it for every other command too.
+fn uncompress() -> Option<Uncompress> {
+    static FOUND: std::sync::OnceLock<Option<Uncompress>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        // SAFETY: both names end in NUL. The library stays loaded, and the function has this type.
+        unsafe {
+            let zlib = libc::dlopen(c"/usr/lib/libz.1.dylib".as_ptr(), libc::RTLD_LAZY);
+            if zlib.is_null() {
+                return None;
+            }
+            let found = libc::dlsym(zlib, c"uncompress".as_ptr());
+            (!found.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, Uncompress>(found))
+        }
+    })
 }
 
 /// None in the second place means that the output needs more room.
 fn inflate(data: &[u8], room: usize) -> Option<Option<Vec<u8>>> {
     let mut out = vec![0; room];
     let mut size = room as libc::c_ulong;
+    let uncompress = uncompress()?;
     // SAFETY: both lengths are those of the buffers.
     match unsafe {
         uncompress(

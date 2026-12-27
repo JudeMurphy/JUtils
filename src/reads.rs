@@ -235,7 +235,7 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
         "|foo|foo bar|a:b:c|Foo|\tx|caf\u{e9} foo|\u{e9}|e\u{301}x|\u{1f600}ab|x\r|foo-bar qux";
     let numbers = "  3 b|10 a|3 B|3 a|007|7| 12\t\u{e9}|3 a|0|3 b| 3 b";
     let calls = "cut -c1-3, cut -c 2, cut -c2-, cut -c1-3000, cut -c 2-2, cut -d: -f2, cut -b1-2, \
-        tail, tail -1, tail -n 2, tail -n3, tail -n +2, tail -n +1, tail -n +40, tail -c 5, \
+        tail, tail -1, tail -n 2, tail -n3, tail -n +2, tail -n +1, tail -n +40, tail +2, tail -c 5, \
         tail -c3, tail -c +4, tail -400, sort, sort -r, sort -u, uniq, uniq -c, \
         grep foo, grep -v foo, grep -i FOO, grep -c o, grep -vc o, grep -n a, grep -E foo|b$, \
         grep -vE ^foo|x, grep -nE [a-f]o+, grep -iE FOO|X, grep -A1 bar, grep -n -B1 -A2 b, \
@@ -270,7 +270,7 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
     }
     assert!(answered.iter().all(|&n| n > 240), "{answered:?} of 300");
     // What the programs refuse, read in their own way or take from files.
-    for call in "tail -0, tail -n 0, tail -n 010, tail -n +0, tail +2, tail -r, tail -f, \
+    for call in "tail -0, tail -n 0, tail -n 010, tail -n +0, tail +0, tail -r, tail -f, \
         tail -n 2 x, cut -c1-2,4, cut -c0-1, cut -c3-1, cut -c, grep, grep foo x, grep -r foo, \
         grep -m1 foo, grep -o foo, grep -f x, grep -Z foo, head -c 3, sort -k2, sort -t: -k2, \
         sort -ru, sort -nu, sort -h, sort x, sort -, uniq -d, uniq x"

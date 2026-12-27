@@ -258,6 +258,11 @@ fn a_chain_of_common_filters_starts_no_program() {
             "rg line f2.txt :: head -n 1",
             "rg --sort=path line src :: wc -l :: head -n 1",
             "tail -n 3 f4.txt :: sed -n 2,$p",
+            "sort f2.txt :: head -n 2",
+            "uniq f2.txt :: tail +2",
+            "sed -n /FAIL1/,/FAIL2/p f2.txt :: wc -l",
+            "cat f2.txt :: sort -r :: uniq -c :: tail -n 1",
+            "cat accents :: sed -n /ve/,+1p :: grep -c x",
             "git show HEAD:f2.txt :: cut -d : -f 1 :: head -n 2",
             "git log -3 --format=%s :: rg 4",
             "cat accents :: sort :: uniq -c",
@@ -282,6 +287,45 @@ fn a_chain_of_common_filters_starts_no_program() {
             assert_ne!(alone(stage, locale).status.code(), Some(0), "{stage}");
         }
     }
+}
+
+/// Without a program that only reads, a stage that this one cannot answer is refused.
+#[test]
+fn a_chain_refuses_what_it_can_only_answer_itself() {
+    let dir = repository();
+    let p = dir.path();
+    fs::write(p.join("zero"), b"a \0 b\nline c\n").unwrap();
+    let before = fs::read(p.join("f2.txt")).unwrap();
+    for stage in [
+        &["sort", "-o", "out", "f2.txt", "::", "wc", "-l"][..],
+        &["sort", "-oout", "f2.txt", "::", "wc", "-l"],
+        &["uniq", "f2.txt", "out", "::", "wc", "-l"],
+        &["sed", "-n", "/line/w out", "f2.txt", "::", "wc", "-l"],
+        &["sed", "-i", "", "s/line/x/", "f2.txt", "::", "wc", "-l"],
+        &["sed", "-n", "/line/,/x/p", "zero", "::", "wc", "-l"],
+        &["cat", "f2.txt", "::", "sed", "-n", "/line/w out"],
+        &["cat", "f2.txt", "::", "sort", "-o", "out"],
+        &["cat", "f2.txt", "::", "tee", "out"],
+        &["cat", "zero", "::", "sed", "-n", "/a/,/x/p"],
+        &["touch", "out", "::", "wc", "-l"],
+    ] {
+        for locale in ["C", "en_US.UTF-8"] {
+            let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+                .current_dir(p)
+                .env("LC_ALL", locale)
+                .arg("batch")
+                .args(stage)
+                .output()
+                .unwrap();
+            assert_eq!(
+                (r.status.code(), &r.stdout[..]),
+                (Some(2), &b""[..]),
+                "{stage:?}"
+            );
+            assert!(!p.join("out").exists(), "{stage:?}");
+        }
+    }
+    assert_eq!(fs::read(p.join("f2.txt")).unwrap(), before);
 }
 
 /// A text that is too large, binary or not in the locale goes to the program.

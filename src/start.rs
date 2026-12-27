@@ -35,7 +35,7 @@ macro_rules! jumps {
 jumps! {
     "/usr/lib/system/libsystem_c.dylib":
         "_NSGetArgc" "_NSGetArgv" "_NSGetEnviron" "__assert_rtn" "__maskrune" "__stack_chk_fail"
-        "abort" "bzero" "cfmakeraw" "clock_gettime" "closedir" "confstr" "dirfd" "execvp"
+        "abort" "acl_free" "acl_get_entry" "acl_get_link_np" "bzero" "cfmakeraw" "clock_gettime" "closedir" "confstr" "dirfd" "execvp"
         "fclose" "fdopen$DARWIN_EXTSN" "fdopendir" "fnmatch" "fork" "fprintf" "fputc" "fputs"
         "freelocale" "fwrite" "getcwd" "getenv" "gethostname" "getloadavg" "gettimeofday"
         "gmtime_r" "isatty" "killpg" "localtime_r" "memcmp" "memcpy" "memmove" "memset"
@@ -43,12 +43,12 @@ jumps! {
         "realpath$DARWIN_EXTSN" "recv" "send" "sigaction" "sigaddset" "sigaltstack"
         "sigemptyset" "sigfillset" "sigismember" "signal" "snprintf" "strcoll_l" "strerror"
         "strerror_r" "strftime" "strlen" "strncmp" "sysconf" "tcgetattr" "tcgetpgrp" "tcsetattr"
-        "tcsetpgrp" "ttyname_r" "unsetenv" "vsnprintf" "waitpid";
+        "tcsetpgrp" "time" "ttyname_r" "tzset" "unsetenv" "vsnprintf" "waitpid";
     "/usr/lib/system/libsystem_kernel.dylib":
         "__error" "access" "chdir" "chroot" "close" "dup" "dup2" "faccessat" "fchdir" "fchmod"
         "fclonefileat" "fcntl" "fgetattrlist" "fgetxattr" "flistxattr" "flock" "fsetattrlist"
         "fstat" "fstatat" "fstatfs" "getegid" "geteuid" "getgid" "getpgid" "getpid" "getppid"
-        "getrlimit" "getrusage" "getuid" "ioctl" "kevent" "kill" "kqueue" "lseek" "lstat"
+        "getrlimit" "getrusage" "getuid" "ioctl" "kevent" "kill" "kqueue" "listxattr" "lseek" "lstat"
         "mkdir" "mmap" "munmap" "open" "openat" "pathconf" "pipe" "poll"
         "posix_spawn_file_actions_adddup2" "posix_spawn_file_actions_destroy"
         "posix_spawn_file_actions_init" "posix_spawnattr_destroy" "posix_spawnattr_init"
