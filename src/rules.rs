@@ -406,10 +406,10 @@ impl Choice {
         {
             local = rest.strip_prefix(b"/").unwrap_or(rest);
         }
-        if !self.globs.rules.is_empty() {
-            if let Some(skip) = self.globs.chosen(local, folder) {
-                return !skip;
-            }
+        if !self.globs.rules.is_empty()
+            && let Some(skip) = self.globs.chosen(local, folder)
+        {
+            return !skip;
         }
         // A rule of the first kind counts more than one of the second, however deep.
         let mut verdicts = [None; 4];

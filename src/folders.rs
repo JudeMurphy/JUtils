@@ -755,12 +755,12 @@ pub(crate) fn run(args: &[&str], quiet: bool, out: &mut impl Write) -> Outcome {
         names: ask.names.unwrap_or(roots.len() > 1),
         ask: &ask,
         target: target.is_file().then(|| (target.dev(), target.ino())),
-        // Opening files does not get faster with more threads, only dearer.
-        limit: if crate::stages::rg_threads().is_some() {
-            4
+        // macOS opens files one after the other, so more threads cost more than they bring.
+        limit: cores().min(if crate::stages::rg_threads().is_some() {
+            5
         } else {
-            cores().min(6)
-        },
+            6
+        }),
         queue: Mutex::default(),
         more: Condvar::new(),
         failed: AtomicBool::new(false),
