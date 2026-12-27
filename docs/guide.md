@@ -313,9 +313,9 @@ To adopt JUtils in another project, make the trusted binary available to the age
 | --- | --- |
 | `jutils git ...` | Git from PATH with the original arguments |
 | `jutils apple-git ...` | Xcode Git for `status`, `diff`, `log`, `show`, `grep`, `cat-file`, `rev-parse`, `ls-files`, `ls-tree` or `blame`, optionally after `-C PATH` or `--no-pager` |
-| `jutils apple-git ...` with other global options, mutations, other commands, missing Xcode Git or `DEVELOPER_DIR` set | `/usr/bin/git` |
+| `jutils apple-git ...` with other global options, mutations, other commands, missing Xcode Git, another selected developer folder or `DEVELOPER_DIR` set | `/usr/bin/git` |
 
-Use `apple-git` only when `xcrun --find git` returns `/Applications/Xcode.app/Contents/Developer/usr/bin/git` and the agent permits it. See the [Git benchmarks](benchmarks.md#git-throughput) for the cost of each route. Git handles history, filters, attributes, hooks, repository discovery, index updates and errors.
+Use `apple-git` only when the agent permits it. See the [Git benchmarks](benchmarks.md#git-throughput) for the cost of each route. Git handles history, filters, attributes, hooks, repository discovery, index updates and errors.
 
 1. **Claude Code and Codex** — Request the exact executable and arguments in the project session. Preserve approval rules for every underlying operation. A blanket allow rule would also permit file removal, delegated Git mutations and awk programs.
 2. **JBash** — From this checkout, run `jbash -c './target/release/jutils wc -l src/main.rs'`.

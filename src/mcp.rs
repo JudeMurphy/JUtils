@@ -28,7 +28,7 @@ fn context_tool() -> Value {
     let term = json!({"type":"string","minLength":1,"maxLength":4096});
     json!({
         "name":"jutils_understand",
-        "description":"Find definitions, callees, callers, imports and candidate tests in Rust, Python, JS/JSX or TS/TSX. Send one symbol or keywords for a context object. Group independent queries in an array to check source files once and get ordered status and context or error rows. Reissue after edits. Includes hidden and ignored sources outside listed exclusions. Check parse_errors, truncated and omitted. Treat matches as leads. No Git or shell.",
+        "description":"Find definitions, callees, callers, imports and candidate tests in Rust, Python, JS/JSX or TS/TSX. Send one symbol or keywords for a context object. Group independent queries in an array to check source files once and get ordered status and context or error rows. Reissue after edits. Reads hidden files. Leaves out files that Git ignores, repositories below the root, built and private files: an empty answer can mean that the file was left out, so check index.skipped. Check parse_errors, truncated and omitted. Treat matches as leads. No Git or shell.",
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
         "inputSchema":{"type":"object","properties":{
             "query":{"description":"One query or 1–128 queries under the same root. Up to 4096 UTF-8 bytes each.",
@@ -156,12 +156,12 @@ impl Server {
                 let mut tools = vec![
                     tool(),
                     context_tool(),
-                    json!({"name":"jutils_search_many","description":"Search a project for any literal","inputSchema":{"type":"object","properties":{"root":{"type":"string"},"terms":{"type":"array","items":{"type":"string"}}},"required":["terms"],"additionalProperties":false}}),
+                    json!({"name":"jutils_search_many","description":"Search a project for any of several literals in one pass, printed as path:line:text. Leaves out files that Git ignores, repositories below the root, built and private files. The last line 0 counts what was skipped, line 0 of a path names a file that was too large or generated.","annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"root":{"type":"string","description":"One physical relative directory, default ."},"terms":{"type":"array","minItems":1,"maxItems":512,"description":"Literals, not patterns. One line each, up to 4096 bytes, 64 KiB together.","items":{"type":"string"}}},"required":["terms"],"additionalProperties":false}}),
                 ];
-                tools.push(json!({"name":"jutils_failures","description":"Failed tests, diagnostics and summary from a physical test log","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}));
+                tools.push(json!({"name":"jutils_failures","description":"Failed tests, diagnostics and summary from the log of Jest, Playwright, pytest, cargo or Gradle. Says so when the log ends early or the run was killed. An error when no runner is recognized.","annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Physical relative path of the log"}},"required":["path"],"additionalProperties":false}}));
                 if session.trusted_mcp {
-                    tools.push(json!({"name":"jutils_changes","description":"Branch, HEAD, five commits, status and shortened diffs in a trusted checkout","inputSchema":{"type":"object","properties":{"root":{"type":"string"}},"additionalProperties":false}}));
-                    tools.push(json!({"name":"jutils_impact","description":"Impact of changes in the trusted checkout","inputSchema":{"type":"object","properties":{"root":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}}));
+                    tools.push(json!({"name":"jutils_changes","description":"Branch, HEAD, five commits, status and shortened diffs in a trusted checkout. Starts no hook, monitor or filter of the checkout: a changed file that needs a filter such as Git LFS is an error. Edits inside a submodule are not shown.","annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"root":{"type":"string"}},"additionalProperties":false}}));
+                    tools.push(json!({"name":"jutils_impact","description":"Changed lines, the symbols in them, their callers and candidate tests in the trusted checkout. Starts no hook, monitor or filter of the checkout: a changed file that needs a filter such as Git LFS is an error. Edits inside a submodule are not shown.","annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"root":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}}));
                 }
                 json!({"tools":tools})
             }

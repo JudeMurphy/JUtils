@@ -228,6 +228,32 @@ fn concurrent_projects_keep_identical_requests_isolated() {
     }
 }
 
+/// Agents read the skill to know what they can call.
+#[test]
+fn the_skill_names_the_tools_that_the_server_offers() {
+    let tmp = fixture();
+    let skill = include_str!("../.agents/skills/jutils/SKILL.md");
+    let rows: Vec<_> = skill
+        .lines()
+        .filter(|l| l.starts_with("| `jutils_"))
+        .collect();
+    for flags in [&["--mcp"][..], &["--mcp", "--trusted-git"]] {
+        let mut c = Client::new(tmp.path(), flags);
+        let init = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}});
+        c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":init}));
+        c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        let list = c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let offered: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        let named: Vec<_> = rows
+            .iter()
+            .filter(|l| flags.len() == 2 || !l.contains("--trusted-git"))
+            .map(|l| l.split('`').nth(1).unwrap())
+            .collect();
+        assert_eq!(offered, named, "{flags:?}");
+    }
+}
+
 #[test]
 fn mcp_requires_handshake_and_has_no_shell() {
     let tmp = fixture();

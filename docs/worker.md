@@ -30,7 +30,7 @@ For [Claude Code](https://code.claude.com/docs/en/mcp), add this server to the p
 }
 ```
 
-Use the normal workspace trust and tool approval prompts. Check `claude mcp get jutils` or inspect the server in Codex after restarting the client. The server exposes `jutils_read` and `jutils_understand`. After the host connects, request an approved `jutils_read` call with the arguments below. To roll back, remove that server entry and close the session. Neither setup needs a shell alias, globally trusted command or background service.
+Use the normal workspace trust and tool approval prompts. Check `claude mcp get jutils` or inspect the server in Codex after restarting the client. The server exposes `jutils_read`, `jutils_understand`, `jutils_search_many` and `jutils_failures`, with `--trusted-git` also `jutils_changes` and `jutils_impact`. After the host connects, request an approved `jutils_read` call with the arguments below. To roll back, remove that server entry and close the session. Neither setup needs a shell alias, globally trusted command or background service.
 
 ```json
 {"reads":[["index","files","src",".rs"],["index","lines","src","fn main",".rs"],["head","-n","5","README.md"]]}
