@@ -1336,6 +1336,30 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
         assert!(r.2.contains(why), "{} {why}", r.2);
         assert_eq!(r.3, [a, "# Head\n\nx\ny\nx"]);
     }
+    // A miss stays short and says what the eye cannot see.
+    let long = format!("a{}\n", "é".repeat(200_000));
+    let twice = format!(
+        "src/a.rs\n{0}./src/a.rs\n{0}",
+        block("fn one() {\n", "fn 1() {\n")
+    );
+    for (file, input, why) in [
+        (long.as_str(), block("ab\n", "z\n"), "… (400001 bytes)\n"),
+        ("one\r\n", block("one\n", "z\n"), "the file has CRLF"),
+        ("one\n", block("one\r\n", "z\n"), "the block has CRLF"),
+        ("\u{feff}one\n", block("one\n", "z\n"), "a UTF-8 mark"),
+        ("", twice, "src/a.rs: the file is locked or named twice"),
+    ] {
+        fs::write(p.join("odd"), file).unwrap();
+        let input = if file.is_empty() {
+            input
+        } else {
+            format!("odd\n{input}")
+        };
+        let r = run(&[], &input);
+        assert!(r.0 == Some(1) && r.2.len() < 600, "{}", r.2.len());
+        assert!(r.2.contains(why), "{} {why}", r.2);
+        assert_eq!(fs::read_to_string(p.join("odd")).unwrap(), file);
+    }
     // Input that could mean something else is refused.
     let one = block("x\n", "y\n");
     for bad in [

@@ -1,7 +1,7 @@
 //! Explicit CLI only. No read dispatcher can call this module.
 use std::{
     ffi::OsString,
-    fs::{File, Metadata, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
@@ -152,7 +152,10 @@ fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<P
 /// With `lines` a match has to start at a line, and the last line needs no line end.
 fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
     let mut file = open(path)?;
-    file.try_lock()?;
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => io::Error::other("the file is locked or named twice"),
+        fs::TryLockError::Error(e) => e,
+    })?;
     use std::os::macos::fs::MetadataExt as _;
     let original = file.metadata()?;
     // Do not copy a flag that would keep us from exchanging or removing the temporary file.
@@ -207,15 +210,23 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
                 let near = closest(&text, old);
                 let mut s = format!("none, closest line {near}");
                 if lines {
-                    if text.contains("\r\n") {
-                        s.push_str(" (the file has CRLF line ends)");
+                    match (text.contains("\r\n"), old.contains("\r\n")) {
+                        (true, false) => s.push_str(" (the file has CRLF line ends)"),
+                        (false, true) => s.push_str(" (the block has CRLF line ends)"),
+                        _ if near == 1 && text.starts_with('\u{feff}') => {
+                            s.push_str(" (a UTF-8 mark comes before the first line)");
+                        }
+                        _ => {}
                     }
                     // The lines as they are, so that the next try needs no read.
                     let real = text
                         .lines()
                         .skip(near - 1)
                         .take(old.lines().count().min(12));
-                    s.extend(real.map(|l| format!("\n{l}")));
+                    s.extend(real.map(|l| match l.floor_char_boundary(300) {
+                        cut if cut < l.len() => format!("\n{}… ({} bytes)", &l[..cut], l.len()),
+                        _ => format!("\n{l}"),
+                    }));
                 }
                 s
             } else {
