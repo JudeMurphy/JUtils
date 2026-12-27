@@ -1284,6 +1284,25 @@ fn a_repository_below_the_current_folder_is_searched() {
     assert_eq!(v["changes"][1]["path"], "top.rs", "{r:?}");
 }
 
+/// Each import costs the loader 50,000 instructions. A new one belongs into src/start.rs.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn starts_with_few_imports() {
+    let r = Command::new("/usr/bin/nm")
+        .args(["-u", env!("CARGO_BIN_EXE_jutils")])
+        .output()
+        .unwrap();
+    assert!(r.status.success());
+    let known = "__DefaultRuneLocale ___stack_chk_guard ___stderrp __exit _dlopen _dlsym \
+                 _mprotect _write dyld_stub_binder";
+    let names = String::from_utf8(r.stdout).unwrap();
+    let new: Vec<_> = names
+        .split_whitespace()
+        .filter(|n| !known.split_whitespace().any(|k| k == *n))
+        .collect();
+    assert!(new.is_empty(), "add these to src/start.rs: {new:?}");
+}
+
 #[test]
 fn edit_changes_whole_lines_in_all_files_or_none() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,4 +1,8 @@
 //! Remember inherited closures before Rust reserves missing standard fds with /dev/null.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "start.rs"]
+mod start;
+
 use std::sync::atomic::{AtomicU8, Ordering};
 
 static CLOSED: AtomicU8 = AtomicU8::new(0);
@@ -8,6 +12,8 @@ static CLOSED: AtomicU8 = AtomicU8::new(0);
 #[unsafe(link_section = "__DATA,__mod_init_func")]
 static CAPTURE: extern "C" fn() = {
     extern "C" fn capture() {
+        #[cfg(target_arch = "aarch64")]
+        start::find_functions();
         let mut mask = 0;
         for fd in 0..=2 {
             // SAFETY: F_GETFD probes an integer descriptor without changing it.
