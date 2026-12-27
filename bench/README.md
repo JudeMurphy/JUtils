@@ -6,17 +6,17 @@ The [summary](utility-results.json) gives the input commands, machine, executabl
 
 Use a clean directory for results. The script writes `utility-results.json` and `utility-rounds.csv` there. It creates temporary fixtures and never reads a project as input.
 
-1. Use macOS with Python 3, Xcode Command Line Tools and Rust. This run compared release build 6be7855 with the release build at 39e4b9c. The machine was busy with other work, `load_average` in the summary gives the values at the start of the run (1 minute: 162). An earlier run of build 56ad315 is not included. There `search-many` came first in the folder search, ahead of ripgrep, so the two are close.
+1. Use macOS with Python 3, Xcode Command Line Tools and Rust. This run compared release build 2156e8d with the release build at 2cc38da. The machine was busy with other work, `load_average` in the summary gives the values at the start of the run (1 minute: 51). In earlier runs the order of `search-many` and ripgrep in the folder search changed, so the two are close.
 2. Put GNU `gcat`, `ghead`, `gsort`, `ggrep`, `gsed`, `gwc`, `gfind`, uutils `uu-head`, `uu-tail`, `uu-nl`, `uu-sort`, `uu-wc`, ripgrep `rg` and `fd` on PATH. The [version list](utility-results.json#L13) identifies the tested builds. The Homebrew bottles were unpacked privately for this run.
 3. From the JUtils checkout, run the following. Set `--revision` to the build you actually used.
 
 ```sh
-baseline=/absolute/path/to/39e4b9c/jutils
+baseline=/absolute/path/to/2cc38da/jutils
 MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked --bin jutils
 script="$PWD/bench/compare_utilities.py"
 candidate="$PWD/target/release/jutils"
 work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
-  --revision 6be7855 --jutils "$candidate" --before "$baseline"
+  --revision 2156e8d --jutils "$candidate" --before "$baseline"
 ```
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
