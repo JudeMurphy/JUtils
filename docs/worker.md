@@ -79,6 +79,7 @@ The worker accepts up to 128 reads per 64 KiB line including the newline. Each r
 | Search for any of several literals | `["index","many","src","fn run","fn check"]` |
 | Locate syntax and tests | `["understand","src","parse_config"]` |
 | Inspect a file | `["sed","-n","10,40p","src/main.rs"]` |
+| Read from one match to another | `["sed","-n","/^fn main/,/^}/p","src/main.rs"]` |
 | Count literal matches | `["grep","-Fc","TODO","src/main.rs"]` |
 | Compare two files | `["diff","-u","old.rs","new.rs"]` |
 

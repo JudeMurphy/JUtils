@@ -980,8 +980,10 @@ fn shared_reads_never_expose_replace_or_paths_outside_root() {
         ["head", "-1", "test file"],
         ["tail", "-1", "test file"],
         ["wc", "-l", "empty", "test file"],
+        ["sed", "-n", "/^fir/,/ext$/p;/x/p", "test file"],
         ["ls", "-t", "."],
         ["ls", "-t", "escape/."],
+        ["sed", "-n", "/a/w bad", "test file"],
         ["ls", "-d", ".."],
         ["ls", "-d", "escape"],
         ["ls", "empty", ".."],
@@ -1008,8 +1010,9 @@ fn shared_reads_never_expose_replace_or_paths_outside_root() {
         expected[6]["out"],
         "       0 empty\n       2 test file\n       2 total\n"
     );
-    assert_eq!(expected[7]["status"], 0);
-    for row in &expected.as_array().unwrap()[8..] {
+    assert_eq!(expected[7]["out"], "first\nnext\nnext\n");
+    assert_eq!(expected[8]["status"], 0);
+    for row in &expected.as_array().unwrap()[9..] {
         assert_eq!(row["status"], 2);
     }
     let mut mcp = Client::new(tmp.path(), &["--mcp"]);

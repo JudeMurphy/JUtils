@@ -258,6 +258,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             )
         }
         ("cat", [path]) => Some(io::copy(&mut regular(path)?, out).map(|_| 0)),
+        ("wc", args) if c && !crate::SESSION && !wc_keeps(args) => None,
         ("wc", ["-l", names @ ..]) if names.len() > 1 => {
             line_totals(std::path::Path::new(""), names, out)
         }
@@ -552,6 +553,11 @@ pub(crate) fn word_counts<const AWK: bool>(buf: &[u8], prev_space: &mut bool) ->
         *prev_space = space;
     }
     (words, lines)
+}
+
+/// In the C locale macOS wc prints one byte for a character such as `é` in a name.
+pub(crate) fn wc_keeps(names: &[&str]) -> bool {
+    names.iter().all(|name| name.is_ascii())
 }
 
 pub(crate) fn line_totals(cwd: &std::path::Path, names: &[&str], out: &mut impl Write) -> Outcome {

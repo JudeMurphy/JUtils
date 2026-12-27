@@ -2334,3 +2334,34 @@ fn date_closed_stdout_stops_errexit() {
     assert_eq!(expected.status.code(), Some(1));
     same(&["date"], invoke(c.bin.as_os_str(), &["date"]), expected);
 }
+
+#[test]
+fn wc_prints_names_beyond_ascii_like_macos_in_every_locale() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("\u{e9}5"), "a b\nc\n").unwrap();
+    std::fs::write(dir.path().join("x"), "a\n").unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        for args in [
+            "-l \u{e9}5",
+            "-c \u{e9}5",
+            "-w \u{e9}5",
+            "\u{e9}5",
+            "-l x \u{e9}5",
+        ] {
+            let run = |program: &std::ffi::OsStr, batch: &[&str]| {
+                let out = Command::new(program)
+                    .args(batch)
+                    .args(args.split(' '))
+                    .current_dir(dir.path())
+                    .env("LC_ALL", locale)
+                    .output()
+                    .unwrap();
+                (out.status.code(), out.stdout, out.stderr)
+            };
+            let want = run("/usr/bin/wc".as_ref(), &[]);
+            let own = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_jutils"));
+            assert_eq!(run(own, &["wc"]), want, "{locale} {args}");
+            assert_eq!(run(own, &["batch", "wc"]), want, "{locale} batch {args}");
+        }
+    }
+}

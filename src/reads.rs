@@ -113,6 +113,9 @@ fn one(
     if tool == "comm" && c {
         return streams::comm(cwd, args, None, out)?.ok();
     }
+    if tool == "wc" && c && !files::wc_keeps(args) {
+        return None;
+    }
     if tool == "wc"
         && let ["-l", names @ ..] = args
         && names.len() > 1

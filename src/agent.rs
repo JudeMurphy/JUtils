@@ -14,6 +14,9 @@ pub mod failures;
 mod files;
 mod git_config;
 mod index;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod lines;
 mod mcp;
 mod native_read;
 mod paths;
@@ -23,6 +26,8 @@ mod ps;
 mod records;
 #[allow(dead_code)] // The worker reads bounded files on one thread.
 mod regions;
+#[cfg(target_os = "macos")]
+mod sed;
 mod session_git;
 #[cfg(target_os = "macos")]
 mod sha256;
@@ -30,6 +35,9 @@ mod sha256;
 mod sorted;
 mod streams;
 mod symbols;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod tree;
 
 use serde_json::{Value, json};
 use std::{
@@ -145,7 +153,14 @@ impl Session {
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
             | "rev" | "comm" | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename"
             | "dirname" => {
-                files::run(tool, args, true, out).or_else(|| native_read::run(tool, args, out))
+                let read = files::run(tool, args, true, out);
+                #[cfg(target_os = "macos")]
+                let read = if tool == "sed" {
+                    sed::or_ranges(read, args, true, out)
+                } else {
+                    read
+                };
+                read.or_else(|| native_read::run(tool, args, out))
             }
             _ => None,
         };
