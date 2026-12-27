@@ -24,19 +24,15 @@ pub(crate) const EXCLUSIONS: &[&str] = &[
     ":(exclude,icase)id_rsa",
     ":(exclude,icase)id_ed25519",
 ];
+/// Looking for changes inside a submodule would run its programs.
+pub(crate) const IGNORE_DIRTY: &str = "--ignore-submodules=dirty";
 pub struct Git {
     path: PathBuf,
     status: Mutex<Option<Vec<u8>>>,
 }
 
-/// Keeps Git from starting programs that a repository names. None if a caller's
-/// `git -c` would win over that.
-fn without_programs(cmd: &mut Command) -> Option<()> {
-    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
-        return None;
-    }
-    let git = cmd.get_program().to_owned();
-    git_config::override_config(cmd, &git_config::program_keys(git.as_ref(), &[])?)
+fn programs_run() -> io::Error {
+    io::Error::other("cannot keep Git from starting programs")
 }
 
 fn read(mut stream: impl Read) -> io::Result<Vec<u8>> {
@@ -53,7 +49,7 @@ impl Git {
         }
     }
 
-    pub(crate) fn command(&self) -> Command {
+    fn command(&self) -> Command {
         let mut cmd = Command::new(&self.path);
         cmd.args(["--no-pager", "--no-optional-locks"])
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -63,6 +59,23 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
+    }
+
+    /// The filters and hooks that the checkout in `dir` names.
+    pub(crate) fn programs(&self, dir: &str) -> io::Result<Vec<String>> {
+        // A caller's `git -c` would win over `quiet`.
+        std::env::var_os("GIT_CONFIG_PARAMETERS")
+            .is_none()
+            .then(|| git_config::program_keys(&self.path, &[dir]))
+            .flatten()
+            .ok_or_else(programs_run)
+    }
+
+    /// A command that starts none of those programs.
+    pub(crate) fn quiet(&self, programs: &[String]) -> io::Result<Command> {
+        let mut cmd = self.command();
+        git_config::override_config(&mut cmd, programs).ok_or_else(programs_run)?;
+        Ok(cmd)
     }
 
     pub(crate) fn capture(
@@ -110,9 +123,7 @@ impl Git {
     }
 
     fn inspect(&self, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
-        let mut cmd = self.command();
-        without_programs(&mut cmd)
-            .ok_or_else(|| io::Error::other("cannot keep Git from starting programs"))?;
+        let mut cmd = self.quiet(&self.programs(".")?)?;
         let (root, opts) = args.split_last().unwrap();
         cmd.args(opts)
             .arg(format!(":(literal){root}"))
@@ -142,8 +153,7 @@ impl Git {
                 "--no-textconv",
                 "--no-color",
                 "--no-renames",
-                // Looking for changes inside a submodule would run its programs.
-                "--ignore-submodules=dirty",
+                IGNORE_DIRTY,
                 "--submodule=short",
                 "--unified=0",
                 "--inter-hunk-context=0",
@@ -179,16 +189,20 @@ impl Git {
         let mut input = Vec::new();
         match args {
             ["status" | "changes"] => {
+                cmd = self.quiet(&self.programs(".")?)?;
                 cmd.args([
                     "status",
                     "--porcelain=v1",
                     "--no-renames",
                     "--untracked-files=all",
+                    IGNORE_DIRTY,
                     "-z",
                 ]);
             }
             ["diff"] | ["diff", "--cached"] => {
+                cmd = self.quiet(&self.programs(".")?)?;
                 cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
+                    .arg(IGNORE_DIRTY)
                     .args(&args[1..])
                     .arg("--");
             }

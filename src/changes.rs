@@ -1,5 +1,5 @@
 //! Read-only summary for an explicitly trusted checkout.
-use crate::session_git::{EXCLUSIONS, Git};
+use crate::session_git::{EXCLUSIONS, Git, IGNORE_DIRTY};
 use std::io::{self, BufRead, BufReader, Read};
 
 pub fn summary(root: &str) -> io::Result<String> {
@@ -10,8 +10,9 @@ pub fn summary(root: &str) -> io::Result<String> {
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
         .open(root)?;
     let git = Git::new("/usr/bin/git".into());
+    let programs = git.programs(root)?;
     let capture = |args: &[&str], paths: bool| -> io::Result<Vec<u8>> {
-        let mut cmd = git.command();
+        let mut cmd = git.quiet(&programs)?;
         cmd.current_dir(root);
         cmd.args(args);
         if paths {
@@ -33,6 +34,7 @@ pub fn summary(root: &str) -> io::Result<String> {
             "--branch",
             "--no-renames",
             "--untracked-files=all",
+            IGNORE_DIRTY,
         ],
         true,
     )?;
@@ -64,7 +66,7 @@ pub fn summary(root: &str) -> io::Result<String> {
         }) {
             continue;
         }
-        let mut cmd = git.command();
+        let mut cmd = git.quiet(&programs)?;
         cmd.current_dir(root);
         cmd.args([
             "diff",
@@ -72,6 +74,7 @@ pub fn summary(root: &str) -> io::Result<String> {
             "--no-textconv",
             "--no-color",
             "--no-renames",
+            IGNORE_DIRTY,
         ]);
         if cached {
             cmd.arg("--cached");

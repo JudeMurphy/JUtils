@@ -344,6 +344,90 @@ fn fresh_git_deltas_and_batch_objects() {
     );
 }
 
+/// `changes` and a session read a checkout. Neither may start what its settings name.
+#[test]
+fn a_checkout_is_read_without_the_programs_it_names() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let p = dir.path();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", p)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+    };
+    let hook = p.join("hook");
+    fs::write(&hook, "#!/bin/sh\ntouch \"$0.ran\"\ncat\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let evil = hook.to_str().unwrap();
+    for name in ["lib", "main"] {
+        let r = p.join(name);
+        fs::create_dir(&r).unwrap();
+        git(&r, &["init", "-q"]);
+        fs::write(r.join("a.rs"), "one\n").unwrap();
+        git(&r, &["add", "a.rs"]);
+        git(&r, &["commit", "-qm", "first"]);
+    }
+    let main = p.join("main");
+    let sub = main.join("sub");
+    git(&main, &["submodule", "--quiet", "add", "../lib", "sub"]);
+    git(&main, &["commit", "-qm", "second"]);
+    fs::write(main.join("a.rs"), "two\n").unwrap();
+    fs::write(sub.join("a.rs"), "two\n").unwrap();
+    // Status and errors of the command, then those of the session.
+    let read = || {
+        let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(&main)
+            .env("HOME", p)
+            .arg("changes")
+            .output()
+            .unwrap();
+        let mut c = Client::new(&main, &["--git", "/usr/bin/git"]);
+        let rows = ["status", "changes", "diff"].map(|a| c.read(json!([["git", a]]))[0].clone());
+        let text = String::from_utf8(r.stdout).unwrap();
+        (r.status.success(), text, rows)
+    };
+    for repo in [&main, &sub] {
+        git(repo, &["config", "core.fsmonitor", evil]);
+    }
+    // Only the submodule knows this filter, so it cannot be switched off from outside.
+    git(&sub, &["config", "filter.s.clean", evil]);
+    fs::write(sub.join(".gitattributes"), "a.rs filter=s\n").unwrap();
+    let (ok, text, rows) = read();
+    assert!(!p.join("hook.ran").exists(), "fsmonitor or submodule filter");
+    assert!(ok && text.contains("+two"), "{text}");
+    for row in &rows {
+        assert_eq!(row["status"], 0, "{row}");
+    }
+    assert!(rows[2]["out"].as_str().unwrap().contains("+two"));
+    // A moved submodule is named with its commits, without a look inside.
+    fs::remove_file(sub.join(".gitattributes")).unwrap();
+    git(&sub, &["commit", "-qam", "third"]);
+    git(&sub, &["config", "diff.external", evil]);
+    git(&main, &["config", "diff.submodule", "diff"]);
+    let (_, text, rows) = read();
+    assert!(!p.join("hook.ran").exists(), "submodule");
+    for text in [&text, rows[2]["out"].as_str().unwrap()] {
+        assert!(text.contains("+Subproject commit "), "{text}");
+    }
+    // A changed file that needs a filter is an error, not a guess.
+    git(&main, &["config", "filter.f.clean", evil]);
+    fs::write(main.join(".gitattributes"), "a.rs filter=f\n").unwrap();
+    let (ok, text, rows) = read();
+    assert!(!p.join("hook.ran").exists(), "filter");
+    assert!(!ok && text.is_empty(), "{text}");
+    assert_ne!(rows[2]["status"], 0, "{}", rows[2]);
+}
+
 #[test]
 fn fused_reads_match_independent_commands_even_at_boundaries() {
     let tmp = fixture();
