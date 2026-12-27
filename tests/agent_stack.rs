@@ -95,7 +95,11 @@ fn isolated_agent_workflows() {
         assert!((1..=200).contains(&id));
         match e["event"].as_str().unwrap() {
             "queued" | "started" => continue,
-            "done" => assert!(!done[id] && e["ok"] == true, "{e}"),
+            "done" => assert!(
+                !done[id] && e["ok"] == true,
+                "{e} stderr: {}",
+                fs::read_to_string(log.join(format!("{id}.stderr"))).unwrap_or_default()
+            ),
             _ => panic!("{e}"),
         }
         done[id] = true;
