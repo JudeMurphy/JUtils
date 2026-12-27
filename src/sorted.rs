@@ -18,20 +18,28 @@ const ROWS: usize = 8 << 20;
 
 struct Row<'a> {
     // The first bytes decide most comparisons without a visit to the text.
-    prefix: u64,
+    prefix: (u64, u64),
     key: &'a [u8],
-    text: &'a [u8],
     copies: usize,
 }
 
-fn prefix(key: &[u8], ranks: Option<&Ranks>) -> u64 {
+fn prefix(key: &[u8], ranks: Option<&Ranks>) -> (u64, u64) {
     if let Some(ranks) = ranks {
-        return ranks.prefix(key);
+        return (
+            ranks.prefix(key),
+            ranks.prefix(key.get(8..).unwrap_or_default()),
+        );
     }
-    let mut bytes = [0; 8];
-    let n = key.len().min(8);
-    bytes[..n].copy_from_slice(&key[..n]);
-    u64::from_be_bytes(bytes)
+    let mut padded = [0; 16];
+    let bytes = key.first_chunk::<16>().unwrap_or_else(|| {
+        padded[..key.len()].copy_from_slice(key);
+        &padded
+    });
+    let (hi, lo) = bytes.split_at(8);
+    (
+        u64::from_be_bytes(hi.try_into().unwrap()),
+        u64::from_be_bytes(lo.try_into().unwrap()),
+    )
 }
 
 // Read the file in equal slices, one thread each.
@@ -170,7 +178,6 @@ pub(crate) fn sort(
                             Row {
                                 prefix: prefix(key, ranks),
                                 key,
-                                text,
                                 copies,
                             }
                         })
@@ -180,6 +187,9 @@ pub(crate) fn sort(
                         return None;
                     }
                     rows.sort_unstable_by(order);
+                    if unique {
+                        rows.dedup_by(|a, b| a.key == b.key);
+                    }
                     Some(rows)
                 })
             })
@@ -216,7 +226,7 @@ pub(crate) fn sort(
         if collator.is_some()
             && rows
                 .windows(2)
-                .any(|pair| pair[0].text != pair[1].text && order(pair[0], pair[1]).is_eq())
+                .any(|pair| pair[0].key != pair[1].key && order(pair[0], pair[1]).is_eq())
         {
             return None;
         }
@@ -231,14 +241,16 @@ pub(crate) fn sort(
         let mut blocks: Vec<(Vec<u8>, usize)> = Vec::new();
         let mut bytes = Vec::new();
         for row in rows {
+            // Input NULs were rejected by read. Only strcoll keys have a terminator.
+            let text = row.key.strip_suffix(b"\0").unwrap_or(row.key);
             let push = |bytes: &mut Vec<u8>, n| {
-                bytes.reserve((row.text.len() + 1) * n);
+                bytes.reserve((text.len() + 1) * n);
                 for _ in 0..n {
-                    bytes.extend_from_slice(row.text);
+                    bytes.extend_from_slice(text);
                     bytes.push(b'\n');
                 }
             };
-            let block = (BLOCK / (row.text.len() + 1)).max(1);
+            let block = (BLOCK / (text.len() + 1)).max(1);
             let whole = copies(row) / block;
             if whole > 1 {
                 blocks.push((std::mem::take(&mut bytes), 1));
@@ -289,6 +301,13 @@ pub(crate) fn sort(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_prefix_distinguishes_paths_inside_the_same_directory() {
+        let a = super::prefix(b"src/module-0523/file.rs", None);
+        let b = super::prefix(b"src/module-0734/file.rs", None);
+        assert!(a < b);
+    }
+
     #[test]
     fn a_repeated_block_is_sorted_once_on_one_thread() {
         let block = b"src/b.rs\nsrc/a.rs\n";
