@@ -11,7 +11,8 @@ enum Form {
     Exact(String),
     /// `*.log` and other rules with one star at the start.
     Suffix(String),
-    Glob(CString),
+    /// Byte length of the literal prefix lets most entries skip fnmatch.
+    Glob(CString, usize),
 }
 #[derive(Debug)]
 struct Rule {
@@ -54,7 +55,7 @@ fn rule(line: &str) -> Option<Rule> {
             }
             rest = after;
         }
-        Form::Glob(CString::new(line).ok()?)
+        Form::Glob(CString::new(line).ok()?, line.find(['*', '?', '['])?)
     };
     Some(Rule {
         form,
@@ -104,7 +105,10 @@ impl Walk<'_> {
                 let fits = match &rule.form {
                     Form::Exact(rule) => rule == text,
                     Form::Suffix(end) => text.ends_with(end),
-                    Form::Glob(glob) => {
+                    Form::Glob(glob, prefix) => {
+                        if !text.as_bytes().starts_with(&glob.as_bytes()[..*prefix]) {
+                            continue;
+                        }
                         let text = CString::new(text).ok()?;
                         // SAFETY: both strings end with NUL and stay alive for the call.
                         unsafe {

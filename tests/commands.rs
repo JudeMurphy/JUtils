@@ -1514,6 +1514,38 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
 }
 
 #[test]
+fn search_many_checks_each_leaf_and_exact_parent_with_nested_globs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in [
+        "src/a",
+        "src/b",
+        "src/.EnV.local",
+        "src/CREDENTIALS.json",
+        "src/KeYs/a",
+        "src/KeYs/b",
+        "src/KeYs2/a",
+        "src/KeYs2/b.PEM",
+        "src/KeYs2/log-2.txt",
+        "src/café-3.log",
+        "src/café-4.log",
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "hit\n").unwrap();
+    }
+    fs::write(root.join(".gitignore"), "src/KeYs2/log-[0-9].txt\n").unwrap();
+    fs::write(root.join("src/.gitignore"), "café-?.log\n!café-4.log\n").unwrap();
+    let out = cli(root).args(["search-many", "hit"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "src/KeYs2/a:1:hit\nsrc/a:1:hit\nsrc/b:1:hit\nsrc/café-4.log:1:hit\n"
+    );
+}
+
+#[test]
 fn a_search_counts_what_it_leaves_out_and_takes_one_root() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();

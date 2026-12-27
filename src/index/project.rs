@@ -149,8 +149,15 @@ fn paths(root: &str, source: bool) -> io::Result<Listing> {
         .filter(|p| !private(p))
         .map(|p| (format!("{}/", full(p).display()), "tool folder"))
         .collect();
+    // Only cache the name policy for consecutive siblings. An open must
+    // still check every path component, even when the spelling is unchanged.
+    let mut parent = ("", false);
     for p in &names {
-        if private(p) {
+        let (folder, name) = p.rsplit_once('/').unwrap_or(("", p));
+        if folder != parent.0 {
+            parent = (folder, private(folder));
+        }
+        if parent.1 || private(name) {
             continue;
         }
         if p.ends_with('/') {
@@ -204,6 +211,33 @@ fn paths(root: &str, source: bool) -> io::Result<Listing> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_reads_recheck_ancestors_and_the_final_entry() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = root.join("folder");
+        let old = root.join("old");
+        let file = parent.join("x");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, "first").unwrap();
+        let mut data = Vec::new();
+        assert_eq!(read(&file, &mut data).unwrap(), None);
+        assert_eq!(data, b"first");
+        std::fs::rename(&parent, &old).unwrap();
+        std::fs::write(old.join("x"), "changed").unwrap();
+        symlink(&old, &parent).unwrap();
+        data.clear();
+        assert!(read(&file, &mut data).is_err());
+        assert!(data.is_empty());
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        symlink(old.join("x"), &file).unwrap();
+        assert_eq!(read(&file, &mut data).unwrap(), Some("link"));
+        assert!(data.is_empty());
+        assert_eq!(read(&parent, &mut data).unwrap(), Some("special"));
+    }
 
     #[test]
     fn ignore_rules_mean_the_same_as_in_git() {
