@@ -143,13 +143,7 @@ pub(crate) fn run(args: &[&str], utf8: bool, out: &mut impl Write) -> Outcome {
     if paths.is_empty() || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096 {
         return None;
     }
-    // The last of these options counts.
-    let context = |side: char| {
-        let last = short.iter().rev().find(|(c, _)| *c == side || *c == 'C');
-        let count = last.map_or(Ok(0), |(_, count)| count.parse::<usize>());
-        count.ok().filter(|&n| n <= 1 << 20)
-    };
-    let (before, after) = (context('B')?, context('A')?);
+    let (before, after) = (tree::context(&short, 'B')?, tree::context(&short, 'A')?);
     let bounds = if given('x') {
         Bounds::Line
     } else {

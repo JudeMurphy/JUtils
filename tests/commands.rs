@@ -1336,6 +1336,51 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
         assert!(r.2.contains(why), "{} {why}", r.2);
         assert_eq!(r.3, [a, "# Head\n\nx\ny\nx"]);
     }
+    // TEXT takes a part of a line, also over line ends, and stands next to whole lines.
+    let part =
+        |old: &str, new: &str| format!("<<<<<<< TEXT\n{old}\n=======\n{new}>>>>>>> REPLACE\n");
+    let input = format!(
+        "src/a.rs\n{}{}{}b c.md\n{}{}",
+        part("one", "1\n"),
+        part(" {\n    bold();\n}", " {}\n"),
+        block("    old();\n", "    new();\n"),
+        part("# ", ""),
+        part("y\nx", "é\n\n"),
+    );
+    let r = run(&[], &input);
+    assert_eq!((r.0, r.2.as_str()), (Some(0), ""));
+    assert_eq!(r.1, "src/a.rs:1,2,5\nb c.md:1,4\n");
+    let text = "fn 1() {\n    new();\n}\n\nfn two() {}";
+    assert_eq!(r.3, [text, "Head\n\nx\né\n"]);
+    for (bad, why) in [
+        (part("old", "z\n"), "2 matches on lines 2, 6"),
+        (part("two(x) {", "z\n"), "closest line 5\nfn two() {\n"),
+        (part("    bolt();", "z\n"), "closest line 6\n    bold();\n"),
+        (block("one\n", "z\n"), "a part of a line, use <<<<<<< TEXT"),
+        (block("old\n", "z\n"), "closest line 2\n    old();\n"),
+        (part("", "z\n"), "the first part needs the text"),
+        (
+            format!("{}{}", part("fn one", "z\n"), part("one()", "z\n")),
+            "overlapping",
+        ),
+    ] {
+        let r = run(
+            &[],
+            &format!("b c.md\n{}src/a.rs\n{bad}", part("Head", "z\n")),
+        );
+        assert_eq!((r.0, r.1.as_str()), (Some(1), ""), "{bad}");
+        assert!(r.2.contains(why), "{} {why}", r.2);
+        assert_eq!(r.3, [a, "# Head\n\nx\ny\nx"]);
+    }
+    // The line ends of the blocks may be CRLF, the file keeps its own.
+    fs::write(p.join("odd"), "a one b\r\nc").unwrap();
+    let r = run(
+        &[],
+        &format!("odd\n{}", part("one", "two\n")).replace('\n', "\r\n"),
+    );
+    assert_eq!(r.0, Some(0), "{}", r.2);
+    assert_eq!(fs::read(p.join("odd")).unwrap(), b"a two b\r\nc");
+    fs::remove_file(p.join("odd")).unwrap();
     // A folder that takes no new file stops the call before the first file changes.
     let locked = p.join("src");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();

@@ -57,6 +57,8 @@ pub(crate) struct Request<'a> {
     pub(crate) list: bool,
     pub(crate) numbered: bool,
     pub(crate) names: bool,
+    pub(crate) before: usize,
+    pub(crate) after: usize,
     /// `-I` passes over binary files.
     pub(crate) text_only: bool,
     /// Options and patterns for one file in macOS grep.
@@ -104,6 +106,13 @@ pub(crate) fn words<'a>(args: &[&'a str]) -> Option<Words<'a>> {
     Some((short, long, plain))
 }
 
+/// The lines before or after a match. The last option for that side counts.
+pub(crate) fn context(short: &[(char, &str)], side: char) -> Option<usize> {
+    let last = short.iter().rev().find(|(c, _)| *c == side || *c == 'C');
+    let count = last.map_or(Ok(0), |(_, count)| count.parse::<usize>());
+    count.ok().filter(|&n| n <= 1 << 20)
+}
+
 pub(crate) fn recursive(args: &[&str]) -> bool {
     words(args).is_some_and(|(short, ..)| short.iter().any(|(c, _)| matches!(c, 'r' | 'R')))
 }
@@ -113,7 +122,7 @@ impl<'a> Request<'a> {
         let (short, long, mut roots) = words(args)?;
         let given = |c| short.iter().any(|&(flag, _)| flag == c);
         if !(given('r') || given('R'))
-            || short.iter().any(|(c, _)| !"rRnlhHEFGiIxse".contains(*c))
+            || short.iter().any(|(c, _)| !"rRnlhHEFGiIxseABC".contains(*c))
             || given('h') && given('H')
             || std::env::var_os("GREP_OPTIONS").is_some()
         {
@@ -177,7 +186,11 @@ impl<'a> Request<'a> {
             }
             _ => None,
         };
+        let (before, after) = (context(&short, 'B')?, context(&short, 'A')?);
         let mut single = vec![if given('h') { "-h" } else { "-H" }];
+        for &(c, count) in short.iter().filter(|(c, _)| "ABC".contains(*c)) {
+            single.extend([["-A", "-B", "-C"][c as usize - 'A' as usize], count]);
+        }
         for (c, word) in [
             ('n', "-n"),
             ('l', "-l"),
@@ -202,6 +215,8 @@ impl<'a> Request<'a> {
             list: given('l'),
             numbered: given('n'),
             names: !given('h'),
+            before,
+            after,
             text_only: given('I'),
             single,
             files,

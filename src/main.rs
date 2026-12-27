@@ -60,7 +60,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils failures LOG  (Jest, Playwright, pytest, cargo, Gradle)
        jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
-       jutils edit [--show] < blocks  (path, <<<<<<< SEARCH, old lines, =======, new lines, >>>>>>> REPLACE)
+       jutils edit [--show] < blocks  (path, <<<<<<< SEARCH or TEXT, old lines or text, =======, new, >>>>>>> REPLACE)
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
        jutils replace FILE [--all] [--show] [--files OLD_FILE NEW_FILE ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
@@ -102,6 +102,7 @@ fn execute(command: &mut Command) -> ExitCode {
 
 #[cfg(target_os = "macos")]
 mod recursive {
+    use crate::named::{Output, choose};
     use crate::tree::{Matcher, Request};
     use memchr::{memchr, memchr_iter, memrchr};
     use std::fs::{self, OpenOptions};
@@ -177,6 +178,8 @@ mod recursive {
         Some(())
     }
 
+    const SEPARATOR: &[u8] = b"--\n";
+
     /// BSD grep looks for NUL only in this much of a file.
     const BINARY: usize = 32768;
 
@@ -248,7 +251,9 @@ mod recursive {
             }
             // In a UTF-8 locale validate the entire file before even a list hit.
             // Other patterns than plain text also need the true start of every line.
-            if (utf8 || matches!(matcher, Matcher::Text(_, true))) && n > FILE_LIMIT {
+            let request = self.request;
+            let context = request.before + request.after > 0 && !self.list;
+            if (utf8 || context || matches!(matcher, Matcher::Text(_, true))) && n > FILE_LIMIT {
                 let lacks = self.lacks(&mut f, n, buf)?;
                 return (lacks && crate::diff::unchanged(&f, &meta)).then(Vec::new);
             }
@@ -309,6 +314,24 @@ mod recursive {
                     data.copy_within(len - carry..len, 0);
                     partial = true;
                     continue;
+                }
+                if context && !binary {
+                    let chosen = choose(&|rows| matcher.find(rows), rest, false, false);
+                    if chosen.is_empty() {
+                        break 'blocks;
+                    }
+                    let mut text = Output {
+                        text: Vec::new(),
+                        numbered: request.numbered,
+                        before: request.before,
+                        after: request.after,
+                    };
+                    text.file(request.names.then_some(path), rest, &chosen);
+                    out = text.text;
+                    if out.len() > FILE_LIMIT {
+                        return None;
+                    }
+                    break 'blocks;
                 }
                 while let Some(hit) = matcher.find(rest) {
                     if self.list {
@@ -477,6 +500,24 @@ mod recursive {
         let mut private = utf8 || destination.is_some();
         let mut staged = Vec::new();
         let mut alone_there = 0;
+        // Between the lines of two files stands a separator, but not around a binary file.
+        let context = request.before + request.after > 0 && !search.list;
+        let mut lines = false;
+        let mut join = |bytes: &[u8], i: usize, to: &mut dyn Write| {
+            let note = [
+                b"Binary file ",
+                paths[i].as_os_str().as_encoded_bytes(),
+                b" matches\n",
+            ];
+            if context
+                && !bytes.is_empty()
+                && bytes != note.concat()
+                && std::mem::replace(&mut lines, true)
+            {
+                to.write_all(SEPARATOR)?;
+            }
+            to.write_all(bytes)
+        };
         let mut emit =
             |i: usize, result: Option<Vec<u8>>, out: &mut dyn Write| -> crate::files::Outcome {
                 match result {
@@ -487,9 +528,9 @@ mod recursive {
                             status = 0;
                         }
                         if !private {
-                            return Some(out.write_all(&bytes).map(|()| status));
+                            return Some(join(&bytes, i, out).map(|()| status));
                         }
-                        staged.extend_from_slice(&bytes);
+                        join(&bytes, i, &mut staged).ok()?;
                     }
                     None if (private || status == 1) && apart(&paths[i]) => {
                         // Many files of their own cost more than one search there.
@@ -508,9 +549,9 @@ mod recursive {
                             _ => return None,
                         }
                         if !private {
-                            return Some(out.write_all(&child.stdout).map(|()| status));
+                            return Some(join(&child.stdout, i, out).map(|()| status));
                         }
-                        staged.extend_from_slice(&child.stdout);
+                        join(&child.stdout, i, &mut staged).ok()?;
                     }
                     None if private || status == 1 => return None,
                     None => {
@@ -518,6 +559,18 @@ mod recursive {
                             return Some(Err(e));
                         }
                         // A prefix is already visible. Only delegate this file, never replay the tree.
+                        if context {
+                            let mut child = grep(&paths[i]);
+                            let child = child.stderr(std::process::Stdio::inherit()).output();
+                            return Some(child.and_then(|child| match child.status.code() {
+                                Some(0) => join(&child.stdout, i, out).map(|()| status),
+                                Some(1) => Ok(status),
+                                _ => {
+                                    status = 2;
+                                    out.write_all(&child.stdout).map(|()| status)
+                                }
+                            }));
+                        }
                         let child = grep(&paths[i]).status();
                         match child {
                             Ok(code) if matches!(code.code(), Some(0 | 1)) => {}
@@ -1354,7 +1407,7 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     // Over the size up to which a file is checked as a whole.
-    let large = "line \u{e9}\n".repeat(400_000);
+    let large = "line \u{e9} with enough words for few lines in a big file\n".repeat(42_000);
     let hit = format!("{large}foo at the end\n");
     for (name, data) in [
         (
@@ -1436,6 +1489,17 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
         "-rn foo LINKED",
         "-rnF foo LINKED/3.pyc LINKED CACHE",
         "-rnE fo+|bar LINKED/",
+        "-rn -A2 foo ROOT",
+        "-rnE -B1 -A1 end|import ROOT",
+        "-rC2 foo\\|bar SRC LIB ONE",
+        "-rhn -C 1 foo ROOT",
+        "-rA0 foo ROOT",
+        "-rlA3 foo ROOT",
+        "-rn -A1 foo CACHE",
+        "-rnI -C1 -B0 foo ROOT CACHE",
+        "-rniE -A3 -A1 foo ROOT",
+        "-rn -A1 zzz ROOT",
+        "-rn -B2 foo ONE LIB/large LIB/hit SRC",
     ]
     .iter()
     .flat_map(|line| [(line, false), (line, true)])

@@ -146,11 +146,15 @@ fn apply(
     prepare(path, all, rules(args)?)?.commit(before_commit)
 }
 fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
-    plan(path, all, false, edits)
+    let edits = edits.into_iter().map(|(old, new)| (old, new, false));
+    plan(path, all, false, edits.collect())
 }
 
-/// With `lines` a match has to start at a line, and the last line needs no line end.
-fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
+/// The old and the new text. With `true` a match has to start at a line.
+type Edit = (String, String, bool);
+
+/// With `lines` the last line needs no line end, and a miss shows the lines as they are.
+fn plan(path: &Path, all: bool, lines: bool, edits: Vec<Edit>) -> io::Result<Plan<'_>> {
     let mut file = open(path)?;
     file.try_lock().map_err(|e| match e {
         fs::TryLockError::WouldBlock => io::Error::other("the file is locked or named twice"),
@@ -184,13 +188,13 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
     }
     let mut spans = Vec::new();
     let mut failed = Vec::new();
-    for (index, (old, new)) in edits.iter().enumerate() {
+    for (index, (old, new, whole)) in edits.iter().enumerate() {
         let first = spans.len();
         let mut from = 0;
         let finder = memchr::memmem::Finder::new(old);
         while let Some(off) = finder.find(&text.as_bytes()[from..]) {
             let at = from + off;
-            if !lines || at == 0 || text.as_bytes()[at - 1] == b'\n' {
+            if !whole || at == 0 || text.as_bytes()[at - 1] == b'\n' {
                 spans.push((at, at + old.len(), new));
             }
             from = at + 1;
@@ -208,9 +212,17 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
                 })
                 .collect::<Vec<_>>();
             let mut message = if found.is_empty() {
-                let near = closest(&text, old);
+                let near = if lines && !whole {
+                    closest_part(&text, old)
+                } else {
+                    closest(&text, old)
+                };
                 let mut s = format!("none, closest line {near}");
                 if lines {
+                    let part = old.trim_end_matches('\n');
+                    if *whole && !part.is_empty() && text.matches(part).count() == 1 {
+                        s.push_str(" (this is a part of a line, use <<<<<<< TEXT)");
+                    }
                     match (text.contains("\r\n"), old.contains("\r\n")) {
                         (true, false) => s.push_str(" (the file has CRLF line ends)"),
                         (false, true) => s.push_str(" (the block has CRLF line ends)"),
@@ -369,9 +381,10 @@ impl Plan<'_> {
     }
 }
 
-type Groups = Vec<(String, Vec<(String, String)>)>;
+type Groups = Vec<(String, Vec<Edit>)>;
 
-/// Blocks as models write them: a path, then SEARCH and REPLACE between markers.
+/// Blocks as models write them: a path, then the old and the new text between markers.
+/// SEARCH takes whole lines, TEXT any part of the file.
 fn blocks(input: &str) -> io::Result<Groups> {
     let mut groups: Groups = Vec::new();
     let mut path: Option<&str> = None;
@@ -384,14 +397,17 @@ fn blocks(input: &str) -> io::Result<Groups> {
         if name.is_empty() {
             continue;
         }
-        if name != "<<<<<<< SEARCH" {
+        if !matches!(name, "<<<<<<< SEARCH" | "<<<<<<< TEXT") {
             if let Some(at) = unused.replace(at) {
-                return Err(bad(at, "expected <<<<<<< SEARCH after the path"));
+                return Err(bad(
+                    at,
+                    "expected <<<<<<< SEARCH or <<<<<<< TEXT after the path",
+                ));
             }
             path = Some(name);
             continue;
         }
-        let path = path.ok_or_else(|| bad(at, "expected a path before <<<<<<< SEARCH"))?;
+        let path = path.ok_or_else(|| bad(at, "expected a path before the block"))?;
         unused = None;
         let (mut old, mut new, mut middle) = (String::new(), String::new(), false);
         loop {
@@ -401,7 +417,7 @@ fn blocks(input: &str) -> io::Result<Groups> {
             match line.trim_end() {
                 "=======" if !middle => middle = true,
                 ">>>>>>> REPLACE" if middle => break,
-                "<<<<<<< SEARCH" | "=======" | ">>>>>>> REPLACE" => {
+                "<<<<<<< SEARCH" | "<<<<<<< TEXT" | "=======" | ">>>>>>> REPLACE" => {
                     return Err(bad(
                         n,
                         "a marker inside a block, use jutils replace for this text",
@@ -411,12 +427,20 @@ fn blocks(input: &str) -> io::Result<Groups> {
                 _ => old.push_str(line),
             }
         }
+        let whole = name == "<<<<<<< SEARCH";
+        if !whole {
+            // The line end before a marker belongs to the marker.
+            for text in [&mut old, &mut new] {
+                let end = if text.ends_with("\r\n") { 2 } else { 1 };
+                text.truncate(text.len().saturating_sub(end));
+            }
+        }
         if old.is_empty() || old.contains('\0') || new.contains('\0') {
-            return Err(bad(at, "SEARCH needs the text that is there now"));
+            return Err(bad(at, "the first part needs the text that is there now"));
         }
         match groups.iter_mut().find(|g| g.0 == path) {
-            Some(group) => group.1.push((old, new)),
-            None => groups.push((path.to_owned(), vec![(old, new)])),
+            Some(group) => group.1.push((old, new, whole)),
+            None => groups.push((path.to_owned(), vec![(old, new, whole)])),
         }
     }
     if let Some(at) = unused {
@@ -575,6 +599,20 @@ fn excerpt(line: &str, wanted: &str) -> String {
         dots(to < line.len()),
         line.len()
     )
+}
+
+/// The line that holds the longest start or end of the first line that is searched.
+fn closest_part(text: &str, old: &str) -> usize {
+    let part = old.lines().find(|l| !l.trim().is_empty()).unwrap_or(old);
+    let cuts: Vec<usize> = part.char_indices().map(|(at, _)| at).collect();
+    // A shorter start or end is found wherever a longer one is.
+    let start = cuts.partition_point(|&at| text.contains(&part[..at]));
+    let start = &part[..cuts[..start].last().copied().unwrap_or(0)];
+    let end = cuts.partition_point(|&at| !text.contains(&part[at..]));
+    let end = cuts.get(end).map_or("", |&at| &part[at..]);
+    let best = if end.len() > start.len() { end } else { start };
+    let at = text.find(best).unwrap_or(0);
+    1 + memchr::memchr_iter(b'\n', &text.as_bytes()[..at]).count()
 }
 
 fn closest(text: &str, old: &str) -> usize {

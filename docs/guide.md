@@ -167,7 +167,7 @@ The Rust paths below normally expect one regular file or directory, non-terminal
 
 On macOS, regular-file batches also accept `grep -c '^'`, `grep -c '.'`, `awk 'END {print NR}'` and literal substitutions such as `sed 's/hit/found/g'` in validated UTF-8 locales. Standalone commands use the same UTF-8 checks for sed substitutions and `awk 'END {print NR}'`. Standalone and batch commands also accept literal sed filters with p or = and literal awk filters that print records, line numbers or counts. Field projections still use the original locale rules. Counts and filters validate complete records as they stream. Substitution validates the entire input up to 32 MiB. Unsupported text or locales keep the usual batch refusal.
 
-Recursive grep uses up to four readers below 1,024 files and up to six on larger trees, and keeps the directory order of macOS grep. With C semantics it takes basic, extended and fixed patterns, `-i`, `-x`, `-h`, `-l`, `-I`, several `-e`, several files and folders, and `--include`, `--exclude` and `--exclude-dir`, in any order. Without a folder it searches the current one. Back references, `-o`, `-c`, `-v`, `-w` and context lines go to macOS grep. UTF-8 locales take the same forms with ASCII patterns. While another JUtils process searches a tree, one reader has to do. Unlike `search-many`, it reads every file, also those that Git ignores.
+Recursive grep uses up to four readers below 1,024 files and up to six on larger trees, and keeps the directory order of macOS grep. With C semantics it takes basic, extended and fixed patterns, `-i`, `-x`, `-h`, `-l`, `-I`, several `-e`, several files and folders, and `--include`, `--exclude` and `--exclude-dir`, in any order. Without a folder it searches the current one. `-A`, `-B` and `-C` work too, for files up to 2 MiB in the same process. Back references, `-o`, `-c`, `-v` and `-w` go to macOS grep. UTF-8 locales take the same forms with ASCII patterns. While another JUtils process searches a tree, one reader has to do. Unlike `search-many`, it reads every file, also those that Git ignores.
  In verified UTF-8 locales, the scanner validates every file before publishing any output, including filename-only results. A file with malformed text or a NUL, or over 2 MiB, goes to BSD grep on its own, but only if it has the literal text that every match needs. So does a file where `\b`, `\w`, a class such as `[[:alpha:]]` or `-i` meets a line with other letters than ASCII. An uncertain path sends the entire search there. Results stay private up to 16 MiB. Beyond that they stream once no later path is the output file. Earlier results are never replayed.
 
 When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
@@ -354,7 +354,7 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 ## Edit several files, wait, and read test logs
 
-Use `jutils edit` to change whole lines in one or more files. It reads blocks from standard input:
+Use `jutils edit` to change whole lines or parts of lines in one or more files. It reads blocks from standard input:
 
 ```text
 src/main.rs
@@ -365,7 +365,7 @@ src/main.rs
 >>>>>>> REPLACE
 ```
 
-A path applies to all blocks after it, up to the next path. Every SEARCH part has to match whole lines exactly once in the file as it was at the start. If one block does not fit, nothing is written, the exit code is 1 and the message shows the closest lines as they are, a long line around the first difference. An empty REPLACE part deletes the lines. The answer names each file with its changed lines, `--show` prints them. A text that has a line with one of the markers needs `jutils replace`. All new files are complete on disk before the first one takes its place, so a folder without write permission or a full disk changes nothing. If another program changes a file in the moment of the exchange, the message names the files already changed.
+A path applies to all blocks after it, up to the next path. Every SEARCH part has to match whole lines exactly once in the file as it was at the start. With `<<<<<<< TEXT` in place of `<<<<<<< SEARCH` the old text is any part of a line, or runs over several lines, also exactly once. The line end before a marker does not count. If one block does not fit, nothing is written, the exit code is 1 and the message shows the closest lines as they are, a long line around the first difference. An empty REPLACE part deletes the lines. The answer names each file with its changed lines, `--show` prints them. A text that has a line with one of the markers needs `jutils replace`. All new files are complete on disk before the first one takes its place, so a folder without write permission or a full disk changes nothing. If another program changes a file in the moment of the exchange, the message names the files already changed.
 
 Use `jutils replace < edits.json` for multiple files. Input example
 `[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
