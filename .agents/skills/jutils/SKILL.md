@@ -7,8 +7,6 @@ description: Use JUtils on macOS to trace one or more symbols, identify candidat
 
 ## Choose the least work that preserves the result
 
-The rolling macOS comparison across three tools has 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons remain open.
-
 | Need | Use |
 | --- | --- |
 | Locate definitions, callers or candidate tests | Use `jutils_understand` for one or several symbols in the same source tree. For a single CLI query use `jutils understand --root src parse_config`. |
