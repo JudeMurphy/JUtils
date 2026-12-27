@@ -134,7 +134,7 @@ impl Place<Text<'_>> {
     }
 }
 
-/// The larger ones are as fast in sed.
+/// Larger files are as fast in sed, and longer results are not worth the memory.
 const FILE_LIMIT: u64 = 8 << 20;
 
 /// A file below `cwd`, or below the current folder when that is empty.
@@ -265,6 +265,10 @@ pub(crate) fn run(args: &[&str], utf8: bool, rows: &[u8], out: &mut impl Write) 
                 }
             };
             if chosen {
+                if printed.len() as u64 > FILE_LIMIT {
+                    // A worker stops at its own, smaller limit and says so.
+                    return crate::SESSION.then(|| out.write_all(&printed).map(|()| 0));
+                }
                 printed.extend_from_slice(&rows[line.start..end]);
             }
         }
@@ -373,5 +377,28 @@ fn printed_ranges_are_those_of_macos_sed() {
         );
     }
     assert!(run(&["-n", "/a/p"], true, b"a\xff\n", &mut Vec::new()).is_none());
+    // Many commands on a large text.
+    let long = b"some words\n".repeat(200_000);
+    let often = ["/s/p"; 40].join(";");
+    let mut out = Vec::new();
+    assert!(run(&["-n", &often], false, &long, &mut out).is_none() && out.is_empty());
+    // Ever more repetitions of nothing.
+    for (nothing, answered) in [
+        ("x{0}", true),
+        ("(x{0})", true),
+        ("x{0,0}", true),
+        ("^", false),
+    ] {
+        let mut deep = format!("({nothing})");
+        for _ in 0..40 {
+            deep = format!("({deep}{{255}})");
+        }
+        let start = std::time::Instant::now();
+        let script = format!("/^{deep}a/p");
+        let done = run(&["-nE", &script], false, b"a\nb\n", &mut out);
+        assert!(done.is_some() || !answered, "{nothing}");
+        assert!(start.elapsed().as_secs() < 2, "{nothing}");
+    }
+    assert_eq!(out, b"a\na\na\n");
     assert!(run(&["-n", "/a/p"], false, b"a\0\n", &mut Vec::new()).is_none());
 }

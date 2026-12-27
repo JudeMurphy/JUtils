@@ -435,6 +435,8 @@ fn compile(ast: &Ast, next: usize, nodes: &mut Vec<Node>) -> Option<usize> {
             }
             first
         }
+        // Nested repetitions of nothing, as in `((x{0}){255}){255}`, would take for ever.
+        Ast::Repeat(_, _, Some(0)) => next,
         Ast::Repeat(part, min, max) => {
             let mut first = next;
             if let Some(max) = max {
@@ -450,7 +452,11 @@ fn compile(ast: &Ast, next: usize, nodes: &mut Vec<Node>) -> Option<usize> {
                 nodes[first] = Node::Split(again, next);
             }
             for _ in 0..*min {
+                let before = nodes.len();
                 first = compile(part, first, nodes)?;
+                if nodes.len() == before {
+                    break;
+                }
             }
             first
         }

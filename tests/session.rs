@@ -1015,6 +1015,11 @@ fn shared_reads_never_expose_replace_or_paths_outside_root() {
     for row in &expected.as_array().unwrap()[9..] {
         assert_eq!(row["status"], 2);
     }
+    fs::write(tmp.path().join("big"), "some words\n".repeat(200_000)).unwrap();
+    let often = ["/s/p"; 40].join(";");
+    let row = worker.read(json!([["sed", "-n", often, "big"]]))[0].clone();
+    assert_eq!(row["error"], "output exceeds 256 KiB, narrow the read");
+    fs::remove_file(tmp.path().join("big")).unwrap();
     let mut mcp = Client::new(tmp.path(), &["--mcp"]);
     let request = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":42,"method":method,"params":params});
     mcp.send(request("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})));
