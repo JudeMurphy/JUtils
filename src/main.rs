@@ -847,11 +847,7 @@ fn main() -> ExitCode {
                 Some(
                     "status" | "diff" | "log" | "show" | "grep" | "cat-file" | "rev-parse"
                     | "ls-files" | "ls-tree" | "blame",
-                ) if env::var_os("DEVELOPER_DIR").is_none()
-                    && std::path::Path::new(XCODE_GIT).is_file() =>
-                {
-                    XCODE_GIT
-                }
+                ) => git_config::apple_git(),
                 _ => "/usr/bin/git",
             };
             return exec(git.as_ref(), &args);
@@ -979,8 +975,6 @@ fn main() -> ExitCode {
         None => native(),
     }
 }
-
-const XCODE_GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
 
 fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode {
     match result.and_then(|status| out.flush().map(|_| status)) {

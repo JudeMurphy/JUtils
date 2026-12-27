@@ -4,6 +4,20 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// The Git behind `/usr/bin/git`. That one only looks up the selected developer folder,
+/// which takes longer than most reads.
+pub(crate) fn apple_git() -> &'static str {
+    const GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+    // Without the link, Xcode is the default.
+    let selected = std::fs::read_link("/var/db/xcode_select_link")
+        .map_or(true, |dir| GIT.strip_suffix("/usr/bin/git") == dir.to_str());
+    if selected && std::env::var_os("DEVELOPER_DIR").is_none() && Path::new(GIT).is_file() {
+        GIT
+    } else {
+        "/usr/bin/git"
+    }
+}
+
 /// The filters and hooks that the settings name.
 pub(crate) fn program_keys(git: &Path, dirs: &[&str]) -> Option<Vec<String>> {
     let mut cmd = Command::new(git);

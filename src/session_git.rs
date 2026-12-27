@@ -42,7 +42,10 @@ fn read(mut stream: impl Read) -> io::Result<Vec<u8>> {
 }
 
 impl Git {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(mut path: PathBuf) -> Self {
+        if path == std::path::Path::new("/usr/bin/git") {
+            path = git_config::apple_git().into();
+        }
         Self {
             path,
             status: Mutex::default(),
