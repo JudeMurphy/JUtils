@@ -143,6 +143,28 @@ mod recursive {
     // Results held back while a later path can still send the search to BSD grep.
     const STAGED: usize = 16 << 20;
 
+    const WINDOW: usize = 128;
+
+    fn claim(next: usize, head: usize, end: usize) -> std::ops::Range<usize> {
+        next..(next + 8).min(head + WINDOW).min(end)
+    }
+
+    #[test]
+    fn sparse_search_shares_work_without_reading_past_the_window() {
+        let mut start = 0;
+        let mut claims = 0;
+        while start < 4096 {
+            let group = claim(start, start, 4096);
+            assert!(!group.is_empty());
+            start = group.end;
+            claims += 1;
+        }
+        assert_eq!(claims, 512);
+        assert_eq!(claim(130, 4, 400), 130..132);
+        assert_eq!(claim(132, 4, 400), 132..132);
+        assert_eq!(claim(400, 399, 401), 400..401);
+    }
+
     fn readers(count: usize) -> usize {
         count
             .div_ceil(64)
@@ -655,14 +677,15 @@ mod recursive {
 
         // Reserve at most one input and one pending output per worker in addition
         // to the shared byte budget. A slow first file cannot block its own slot.
-        const WINDOW: usize = 128;
+
         #[derive(Default)]
         struct Queue {
             next: usize,
             head: usize,
             bytes: usize,
             stopped: bool,
-            slots: Vec<Option<Option<Vec<u8>>>>,
+            // A completion covers zero or more misses and one final file.
+            slots: Vec<Option<(usize, Option<Vec<u8>>)>>,
         }
         impl Queue {
             fn full(&self) -> bool {
@@ -685,16 +708,33 @@ mod recursive {
                 if q.stopped || q.next >= paths.len() {
                     return;
                 }
-                let i = q.next;
-                q.next += 1;
+                let group = claim(q.next, q.head, paths.len());
+                let mut start = group.start;
+                let end = group.end;
+                q.next = end;
                 drop(q);
-                let result = search.file(&paths[i], &mut buf);
-                q = queue.lock().unwrap();
-                q.bytes += result.as_ref().map_or(0, Vec::capacity);
-                q.slots[i % WINDOW] = Some(result);
-                if q.head == i {
-                    ready.notify_one();
+                for i in group {
+                    let result = search.file(&paths[i], &mut buf);
+                    // Publish hits and fallbacks immediately. Consecutive misses
+                    // need only one hand-off, even when they finish out of order.
+                    if i + 1 < end && result.as_ref().is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    let mut queue = queue.lock().unwrap();
+                    while !queue.stopped && queue.bytes >= FILE_LIMIT && queue.head != start {
+                        queue = space.wait(queue).unwrap();
+                    }
+                    if queue.stopped {
+                        return;
+                    }
+                    queue.bytes += result.as_ref().map_or(0, Vec::capacity);
+                    queue.slots[start % WINDOW] = Some((i, result));
+                    if queue.head == start {
+                        ready.notify_one();
+                    }
+                    start = i + 1;
                 }
+                q = queue.lock().unwrap();
             }
         };
         std::thread::scope(|scope| {
@@ -703,10 +743,11 @@ mod recursive {
                     std::thread::Builder::new().spawn_scoped(scope, read).ok()?;
                 }
                 let mut code = 1;
-                for i in 0..paths.len() {
-                    let result = {
+                let mut next = 0;
+                while next < paths.len() {
+                    let (i, result) = {
                         let mut q = queue.lock().unwrap();
-                        if q.slots[i % WINDOW].is_none() {
+                        if q.slots[next % WINDOW].is_none() {
                             drop(q);
                             // Show what is there before waiting for the next file.
                             if let Err(e) = out.flush() {
@@ -714,18 +755,19 @@ mod recursive {
                             }
                             q = ready
                                 .wait_while(queue.lock().unwrap(), |q| {
-                                    q.slots[i % WINDOW].is_none()
+                                    q.slots[next % WINDOW].is_none()
                                 })
                                 .unwrap();
                         }
-                        let result = q.slots[i % WINDOW].take().unwrap();
+                        let (i, result) = q.slots[next % WINDOW].take().unwrap();
                         let full = q.full();
                         q.bytes -= result.as_ref().map_or(0, Vec::capacity);
-                        q.head += 1;
+                        next = i + 1;
+                        q.head = next;
                         if full {
                             space.notify_all();
                         }
-                        result
+                        (i, result)
                     };
                     match emit(i, result, out)? {
                         Ok(c) => code = c,

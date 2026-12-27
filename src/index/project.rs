@@ -380,9 +380,21 @@ fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
     Ok(None)
 }
 // One hand-over per file wakes a thread for every small read.
-const GROUP: usize = 32;
+const GROUP: usize = 16;
+
+fn many_readers(files: usize) -> usize {
+    if files >= 1024 { 6 } else { 3 }
+}
+
+#[test]
+fn large_literal_search_shares_work_without_growing_the_queue() {
+    assert_eq!(many_readers(300), 3);
+    assert_eq!(many_readers(4378), 6);
+    assert!(many_readers(4378) * GROUP <= 96);
+}
+
 // Bound the open descriptors and raw input independently of repository size.
-// macOS opens files one at a time, so more readers mostly add processor time.
+// Smaller groups spread slow reads across the workers without increasing queued input.
 fn scan<T: Send>(
     paths: &[PathBuf],
     readers: usize,
@@ -442,7 +454,7 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
     }
     scan(
         &listing.paths,
-        3,
+        many_readers(listing.paths.len()),
         |path, data| {
             let mut bytes = Vec::new();
             if machine.is_match(data) {
