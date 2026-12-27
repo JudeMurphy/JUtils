@@ -1,0 +1,63 @@
+@export("pilot_k")
+pub fn pilot_k(d: [u8], k: u64, needle: [u8], mut out: [u64]) -> u64 {
+    let n: u64 = d.len
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    if k == 0u64 { return std.bytes.find(d,0u64,n,needle) }
+    if k == 1u64 {
+        while i + 6u64 <= n {
+            i = std.bytes.find_byte2(d,i,n,'n','N')
+            if i + 6u64 > n { return n }
+            if std.bytes.eq_ignore_ascii_case(d,i,i+6u64,"needle") { return i }
+            i += 1u64
+        }
+        return n
+    }
+    if k == 2u64 {
+        while i < n {
+            i = std.bytes.find_byte(d,i,n,10u8)
+            if i == n { break }
+            i += 1u64
+            out[acc] = i
+            acc += 1u64
+        }
+        return acc
+    }
+    if k == 3u64 {
+        while i < n {
+            let c = d[i]
+            if c == 34u8 {
+                out[acc] = i
+                acc += 1u64
+                i += 1u64
+                while i < n {
+                    if d[i] == 34u8 || d[i] < 32u8 { break }
+                    if d[i] == 92u8 && i+1u64 < n { i += 1u64 }
+                    i += 1u64
+                }
+            } else if c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' {
+                out[acc] = i
+                acc += 1u64
+            } else if c > 32u8 {
+                out[acc] = i
+                acc += 1u64
+                while i+1u64 < n {
+                    let b = d[i+1u64]
+                    if b <= 32u8 || b == 34u8 || b == '{' || b == '}' || b == '[' || b == ']' || b == ':' || b == ',' { break }
+                    i += 1u64
+                }
+            }
+            i += 1u64
+        }
+        return acc
+    }
+    if k == 4u64 {
+        if std.bytes.is_valid_utf8(d) { return 1u64 }
+        return 0u64
+    }
+    while i+3u64 <= n {
+        if d[i] == 'a' && d[i+2u64] == 'b' { return 1u64 }
+        i += 1u64
+    }
+    0u64
+}

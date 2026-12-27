@@ -1,0 +1,27 @@
+[package]
+name="pilot"
+version="0.1.0"
+edition="2021"
+[dependencies]
+libc="=0.2.192"
+memchr="=2.8.4"
+regex="=1.13.2"
+
+[features]
+scalar = []
+
+[[bin]]
+name = "kernels"
+path = "main.rs"
+
+[[bin]]
+name = "cancel"
+path = "cancel.rs"
+
+[[bin]]
+name = "call"
+path = "call.rs"
+
+[[bin]]
+name = "control"
+path = "control.rs"

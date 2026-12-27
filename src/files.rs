@@ -1,5 +1,6 @@
 #[path = "privacy.rs"]
 pub(crate) mod privacy;
+pub(crate) mod vector;
 use crate::{collate::Collator, records};
 use memchr::memchr_iter;
 use std::env;
@@ -653,7 +654,7 @@ pub(crate) fn count(
             words += w;
             n += l;
         } else {
-            n += memchr_iter(b'\n', buf).count() as u64;
+            n += vector::newlines(buf);
         }
         Ok(())
     })?;

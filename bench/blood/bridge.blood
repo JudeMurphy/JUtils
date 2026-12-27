@@ -1,0 +1,16 @@
+@export("pilot_find")
+pub fn pilot_find(d: [u8], n: [u8]) -> u64 {
+    if n.len == 1u64 { return std.bytes.find_byte(d,0u64,d.len,n[0]) }
+    std.bytes.find(d,0u64,d.len,n)
+}
+
+@export("pilot_string")
+pub fn pilot_string(d: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < d.len {
+        if d[i] == 34u8 || d[i] < 32u8 { return i }
+        if d[i] == 92u8 && i+1u64 < d.len { i += 1u64 }
+        i += 1u64
+    }
+    i
+}

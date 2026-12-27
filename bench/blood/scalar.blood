@@ -1,0 +1,86 @@
+@export("pilot_k")
+pub fn pilot_k(d: [u8], k: u64, needle: [u8], mut out: [u64]) -> u64 {
+    let n: u64 = d.len
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    if k < 2u64 {
+        while i+6u64 <= n {
+            let j: u64 = 0u64
+            while j < 6u64 {
+                let c: u8 = d[i+j]
+                if k == 1u64 && c >= 65u8 && c <= 90u8 { c += 32u8 }
+                if c != needle[j] { break }
+                j += 1u64
+            }
+            if j == 6u64 { return i }
+            i += 1u64
+        }
+        return n
+    }
+    if k == 2u64 {
+        while i < n {
+            if d[i] == 10u8 { out[acc] = i+1u64; acc += 1u64 }
+            i += 1u64
+        }
+        return acc
+    }
+    if k == 3u64 {
+        while i < n {
+            let c = d[i]
+            if c == 34u8 {
+                out[acc] = i
+                acc += 1u64
+                i += 1u64
+                while i < n {
+                    if d[i] == 34u8 || d[i] < 32u8 { break }
+                    if d[i] == 92u8 && i+1u64 < n { i += 1u64 }
+                    i += 1u64
+                }
+            } else if c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' {
+                out[acc] = i
+                acc += 1u64
+            } else if c > 32u8 {
+                out[acc] = i
+                acc += 1u64
+                while i+1u64 < n {
+                    let b = d[i+1u64]
+                    if b <= 32u8 || b == 34u8 || b == '{' || b == '}' || b == '[' || b == ']' || b == ':' || b == ',' { break }
+                    i += 1u64
+                }
+            }
+            i += 1u64
+        }
+        return acc
+    }
+    if k == 4u64 {
+        let left: u64 = 0u64
+        let lo: u8 = 128u8
+        let hi: u8 = 191u8
+        while i < n {
+            let c = d[i]
+            i += 1u64
+            if left > 0u64 {
+                if c < lo || c > hi { return 0u64 }
+                left -= 1u64
+                lo = 128u8
+                hi = 191u8
+            } else if c >= 128u8 {
+                if c < 194u8 || c > 244u8 { return 0u64 }
+                left = 1u64
+                if c >= 224u8 { left = 2u64 }
+                if c >= 240u8 { left = 3u64 }
+                if c == 224u8 { lo = 160u8 }
+                if c == 237u8 { hi = 159u8 }
+                if c == 240u8 { lo = 144u8 }
+                if c == 244u8 { hi = 143u8 }
+            }
+        }
+        if left == 0u64 { return 1u64 }
+        return 0u64
+    }
+    while i+3u64 <= n {
+        if d[i] == 'a' && d[i+2u64] == 'b' { return 1u64 }
+        i += 1u64
+    }
+    0u64
+}

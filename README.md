@@ -98,7 +98,7 @@ Speed is one half, measured [below](#how-it-compares). The other half is work th
 
 ## How it compares
 
-The rolling macOS comparison across three tools has 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons remain open.
+The macOS comparison across three tools before the [Rust changes below](#rust-and-blood) recorded 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons remain open.
 
 The score combines measurements from different runs. The tables below show individual workloads. A median within 5% counts as a tie. Otherwise at least three quarters of the pairs must agree for a win or loss.
 
@@ -125,6 +125,8 @@ macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
 | ripgrep | 287 | 3.5 | tie |
 
 ### [Sort 262,144 paths, keep unique ones](bench/utility-results.json#L98)
+
+This earlier run used a different path list. See [Rust and Blood](#rust-and-blood) for the new `C.UTF-8` results.
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
@@ -155,6 +157,8 @@ macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
 | uutils | 24 | 41 | 3.1× slower |
 
 ### [Count all lines](bench/utility-results.json#L115)
+
+This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines and bytes with `wc -lc`.
 
 | Tool | Time (ms) | Speed (per s) | vs JUtils |
 |---|---:|---:|---:|
@@ -206,6 +210,41 @@ macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
 [Apple M3 Ultra · macOS 27.0.1 · JUtils 2156e8d · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 16.0.0 · fd 10.5.2](bench/utility-results.json)
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
+
+## Rust and Blood
+
+On 27 December 2026 we tested [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on an Apple M3 Ultra running macOS 27.0.1. The Rust baseline and release used rustc 1.100.0. The Blood comparison used rustc 1.101.0 and JUtils at `35c6b6cf`.
+The SHA-256 of `blood-0.0.25-macos-arm64.tar.gz` was `d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`.
+
+**Whole commands.** Median milliseconds including startup, 30 pairs per case. Differences under 5% count as ties. The three sizes are 1, 17 and 100 MiB, in that order.
+
+|Command|Blood|JUtils before this change|
+|---|---:|---:|
+|Literal grep|5.14 / 6.86 / 11.70|4.68 / 6.18 / 9.86|
+|Diff|4.82 / 8.75 / 29.73|4.69 / 7.49 / 23.02|
+|Grep, 500 files each, one private project per run|16.62 / 15.62|16.60 / 15.54|
+|`wc -lc`, 17 MiB|5.93|6.30|
+|Sort, 1 MiB|5.33|5.16|
+|Sed, 1 MiB|4.49|4.33|
+
+Blood won the 17 MiB count. Rust won five cases and five tied. We excluded `wc -l` because spacing differed and larger sed runs because Blood stopped reading early and could miss a late error.
+
+**Kernels.** Median milliseconds for 100 MiB of ASCII except the last row. Each cell gives Blood / Rust. The first pair uses matching loops. The second uses optimized Blood and the fastest Rust implementation we tested.
+
+|Work|Same algorithm|Optimized|
+|---|---:|---:|
+|Literal search|52.72 / 52.00|12.29 / 2.47|
+|Ignore ASCII case|60.38 / 54.06|13.95 / 10.18|
+|Index newlines|30.40 / 30.43|12.18 / 12.42|
+|Find JSON token starts|175.97 / 63.60|175.97 / 63.60|
+|Match `*a?b*`|43.88 / 44.12|43.88 / 18.91|
+|Check multibyte UTF-8|44.59 / 45.46|6.08 / 13.31|
+
+Blood checked multibyte text faster, but the gain in real commands stayed below 5%. A checked three-byte call took 8–9 ns. The original linked probe, including thread and error checks, grew by 244 KB. The smaller call-only example here grew by 42 KB. The host could only cancel after a call returned. Given these results, Blood’s pre-alpha status and the static library’s requirement for Apple silicon and macOS 15 or later, JUtils stays in Rust. This decision applies to these workloads and this version.
+
+**What changed in Rust.** Compared with `35c6b6cf`, `sort -u` in `C.UTF-8` took 11.8% less time on 56,000 paths and 9.1% less with 30 processes at once. Peak memory on a separate 600,000-row input fell from 87.6 to 62.2 MiB. On 100 MiB, `wc -lc` took 7.3% less time alone. At 30 processes we found no clear gain. Tiny inputs showed no measurable change. The Intel build compiled but we did not run it.
+
+Run `python3 bench/release50.py` from a full clone on macOS with Python 3.10+, Cargo and the pinned Rust toolchain. It generates inputs and reports median paired changes over two sets of 30 pairs. For the optional comparison, add `--blood blood-0.0.25-macos-arm64.tar.gz source.tar.gz` using the release archive and the [tagged source](https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.25). The script checks both hashes and runs Blood in a temporary folder without installing it. It omits the private project searches.
 
 ## Install
 Install rustup and the Xcode Command Line Tools first.

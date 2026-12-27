@@ -123,6 +123,10 @@ impl Collator {
         })
     }
 
+    pub(crate) fn byte_order(&self) -> bool {
+        self.english.is_none()
+    }
+
     /// The order of plain text, if it is known without asking macOS.
     pub(crate) fn ranks(&self) -> Option<&Ranks> {
         self.english.as_ref()?.ranks.as_ref()
@@ -366,4 +370,22 @@ fn only_text_with_macos_weights_has_a_certain_order() {
     assert_eq!(order("\t\0", "\t\t\0"), Ordering::Less);
     assert_eq!(order("\t\t\0", "\t\t🙂\0"), Ordering::Equal);
     assert_eq!(order("\t\0", "\t\t🙂\0"), Ordering::Greater);
+}
+
+#[test]
+fn byte_order_sort_checks_utf8_before_emitting_borrowed_rows() {
+    use std::io::Write;
+    let c = Collator { english: None };
+    let run = |data: &[u8]| {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(data).unwrap();
+        let mut out = Vec::new();
+        let status = crate::sorted::sort(&f, &f.metadata().unwrap(), true, false, Some(&c), &mut out);
+        (status.map(Result::unwrap), out)
+    };
+    let prefix = "0123456789abcdef";
+    let input = format!("{prefix}é\n{prefix}z\n{prefix}é");
+    let expected = format!("{prefix}z\n{prefix}é\n");
+    assert_eq!(run(input.as_bytes()), (Some(0), expected.into_bytes()));
+    assert_eq!(run(b"z\na\n\xff\n"), (None, Vec::new()));
 }

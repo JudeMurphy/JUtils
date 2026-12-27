@@ -1,0 +1,6 @@
+Package {
+ name: "pilot"
+ src: "."
+ caps: []
+ ffi: Ffi { symbols: ["pilot_*"] }
+}

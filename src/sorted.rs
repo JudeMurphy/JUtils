@@ -101,6 +101,13 @@ pub(crate) fn sort(
     {
         return None;
     }
+    // C.UTF-8 still requires valid text, but its order needs no NUL-terminated keys.
+    let collator = if collator.is_some_and(Collator::byte_order) {
+        std::str::from_utf8(&data).ok()?;
+        None
+    } else {
+        collator
+    };
     let (span, jobs) = needed(&data, unique, jobs);
     let mut parts = Vec::new();
     let mut rest = span;
