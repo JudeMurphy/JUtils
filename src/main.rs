@@ -11,6 +11,8 @@ mod alternatives;
 mod collate;
 mod diff;
 mod files;
+#[cfg(target_os = "macos")]
+mod folders;
 mod git_config;
 #[cfg(target_os = "macos")]
 mod lines;
@@ -25,6 +27,8 @@ mod records;
 mod regions;
 #[cfg(target_os = "macos")]
 mod replace;
+#[cfg(target_os = "macos")]
+mod rules;
 #[cfg(target_os = "macos")]
 mod run;
 #[cfg(target_os = "macos")]
@@ -611,7 +615,7 @@ fn grep_or_native(
         return Ok(result);
     }
     #[cfg(target_os = "macos")]
-    if c && let Some(result) = named::run("grep", args, out) {
+    if c && let Some(result) = named::run(args, out) {
         return Ok(result);
     }
     let mut cmd = Command::new("/usr/bin/grep");
@@ -958,9 +962,8 @@ fn main() -> ExitCode {
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
         #[cfg(target_os = "macos")]
-        ("rg", Some(a)) if fast => {
-            files::run(tool, a, c, &mut out).or_else(|| named::run(tool, a, &mut out))
-        }
+        ("rg", Some(a)) if fast => files::run(tool, a, c, &mut out)
+            .or_else(|| folders::run(a, folders::quiet(0), &mut out)),
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
         _ => None,
     };
@@ -1152,10 +1155,13 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
                 .or_else(|| descriptor_stage(tool, argv))
                 .or_else(|| recursive_stage(tool, argv, c, out))
                 .or_else(|| {
-                    // ripgrep does not follow the locale.
-                    (c || *tool == "rg")
-                        .then(|| named::run(tool, argv, out))
+                    (c && *tool == "grep")
+                        .then(|| named::run(argv, out))
                         .flatten()
+                })
+                .or_else(|| match *tool {
+                    "rg" => folders::run(argv, true, out),
+                    _ => None,
                 })
                 .or_else(|| native_read::run(tool, argv, out))
                 .or_else(|| match *tool {

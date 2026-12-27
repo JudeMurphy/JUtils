@@ -1,0 +1,463 @@
+//! Which files ripgrep leaves out: ignore files, hidden names and `-g`.
+//! None means that a rule needs ripgrep itself.
+use std::{
+    collections::HashMap,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Token {
+    Byte(u8),
+    Any,
+    Star,
+    /// `**/` at the start, `/**/` in the middle and `/**` at the end.
+    Before,
+    Between,
+    Behind,
+    Class(bool, Vec<(u8, u8)>),
+}
+
+/// The alternatives of all braces, written out.
+fn braces(text: &[u8], all: &mut Vec<Vec<u8>>) -> Option<()> {
+    let Some(open) = text.iter().position(|&b| b == b'{') else {
+        all.push(text.to_vec());
+        return (!text.contains(&b'}') && all.len() <= 64).then_some(());
+    };
+    // Classes and escapes can hide a brace, and `**` looks at its neighbours.
+    if text.iter().any(|b| b"[\\".contains(b)) || text.windows(2).any(|w| w == b"**") {
+        return None;
+    }
+    let (mut depth, mut from) = (0, open + 1);
+    let mut parts = Vec::new();
+    for (i, &b) in text.iter().enumerate().skip(open + 1) {
+        match b {
+            b'{' => depth += 1,
+            b',' | b'}' if depth == 0 => {
+                if i == from {
+                    return None;
+                }
+                parts.push(&text[from..i]);
+                from = i + 1;
+                if b == b'}' {
+                    for part in parts {
+                        braces(&[&text[..open], part, &text[from..]].concat(), all)?;
+                    }
+                    return Some(());
+                }
+            }
+            b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn tokens(text: &[u8]) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&b) = text.get(i) {
+        i += 1;
+        let token = match b {
+            b'?' => Token::Any,
+            b'*' if text.get(i) != Some(&b'*') => Token::Star,
+            b'*' => {
+                i += 1;
+                let next = text.get(i);
+                match (i, next) {
+                    (2, None) => return None,
+                    (2, Some(b'/')) => {
+                        i += 1;
+                        Token::Before
+                    }
+                    (3.., None | Some(b'/')) if text[i - 3] == b'/' => {
+                        i += 1;
+                        match out.pop()? {
+                            Token::Byte(b'/') if next.is_none() => Token::Behind,
+                            Token::Byte(b'/') => Token::Between,
+                            // One `**/` directly after another.
+                            _ => return None,
+                        }
+                    }
+                    _ => Token::Star,
+                }
+            }
+            b'[' => {
+                let not = matches!(text.get(i), Some(b'!' | b'^'));
+                i += usize::from(not);
+                let mut set = Vec::new();
+                let start = i;
+                loop {
+                    let low = *text.get(i)?;
+                    i += 1;
+                    if low == b']' && i > start + 1 {
+                        break;
+                    }
+                    let mut high = low;
+                    if text.get(i) == Some(&b'-') && text.get(i + 1) != Some(&b']') {
+                        high = *text.get(i + 1)?;
+                        i += 2;
+                    }
+                    if low > high || !low.is_ascii() || !high.is_ascii() || low == b'\\' {
+                        return None;
+                    }
+                    set.push((low, high));
+                }
+                Token::Class(not, set)
+            }
+            b'\\' => {
+                i += 1;
+                Token::Byte(*text.get(i - 1)?)
+            }
+            _ => Token::Byte(b),
+        };
+        out.push(token);
+    }
+    // Every star can try each place in the name.
+    (out.iter().filter(|t| **t == Token::Star).count() <= 6).then_some(out)
+}
+
+fn fits(glob: &[Token], text: &[u8]) -> bool {
+    let Some((token, glob)) = glob.split_first() else {
+        return text.is_empty();
+    };
+    let folders = |text: &[u8]| {
+        fits(glob, text) || memchr::memchr_iter(b'/', text).any(|i| fits(glob, &text[i + 1..]))
+    };
+    match token {
+        Token::Before => folders(text),
+        Token::Between => text.first() == Some(&b'/') && folders(&text[1..]),
+        Token::Behind => text.first() == Some(&b'/'),
+        Token::Star => {
+            let end = memchr::memchr(b'/', text).unwrap_or(text.len());
+            (0..=end).any(|i| fits(glob, &text[i..]))
+        }
+        _ => {
+            let Some((&b, text)) = text.split_first() else {
+                return false;
+            };
+            let good = match token {
+                Token::Byte(want) => b == *want,
+                Token::Class(not, set) => set.iter().any(|&(l, h)| l <= b && b <= h) != *not,
+                _ => b != b'/',
+            };
+            good && fits(glob, text)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Rule {
+    globs: Vec<Vec<Token>>,
+    /// The globs are meant for the name alone.
+    name: bool,
+    folder: bool,
+    skip: bool,
+}
+
+/// One ignore file or all `-g` options. The last rule that fits decides.
+#[derive(Debug, Default)]
+pub(crate) struct Rules {
+    rules: Vec<Rule>,
+    /// Rules for one name or one extension, found without trying each.
+    names: HashMap<Vec<u8>, Vec<usize>>,
+    ends: HashMap<Vec<u8>, Vec<usize>>,
+    others: Vec<usize>,
+}
+
+impl Rules {
+    pub(crate) fn add(&mut self, line: &str) -> Option<()> {
+        if line.starts_with('#') {
+            return Some(());
+        }
+        let line = if line.ends_with("\\ ") {
+            line
+        } else {
+            line.trim_end()
+        };
+        if line.is_empty() {
+            return Some(());
+        }
+        let (mut line, mut skip, mut fixed) = (line, true, false);
+        if line.starts_with("\\!") || line.starts_with("\\#") {
+            line = &line[1..];
+        } else {
+            if let Some(rest) = line.strip_prefix('!') {
+                (line, skip) = (rest, false);
+            }
+            if let Some(rest) = line.strip_prefix('/') {
+                (line, fixed) = (rest, true);
+            }
+        }
+        let folder = line.ends_with('/');
+        line = line.strip_suffix('/').unwrap_or(line);
+        if line.is_empty() || line.ends_with('\\') {
+            return None;
+        }
+        let name = !fixed && !line.contains('/');
+        let mut text = line.to_owned();
+        if text.ends_with("/**") {
+            text.push_str("/*");
+        }
+        let mut written = Vec::new();
+        braces(text.as_bytes(), &mut written)?;
+        let globs: Vec<_> = written
+            .iter()
+            .map(|text| tokens(text))
+            .collect::<Option<_>>()?;
+        let index = self.rules.len();
+        for (text, glob) in written.iter().zip(&globs) {
+            let plain = |text: &[u8]| !text.iter().any(|b| b"*?[\\".contains(b));
+            let end = text.strip_prefix(b"*.").filter(|e| !e.contains(&b'.'));
+            if name && plain(text) {
+                self.names.entry(text.clone()).or_default().push(index);
+            } else if let Some(end) = end.filter(|end| name && plain(end)) {
+                self.ends.entry(end.to_vec()).or_default().push(index);
+            } else if self.others.last() != Some(&index) {
+                debug_assert!(!glob.is_empty());
+                self.others.push(index);
+            }
+        }
+        self.rules.push(Rule {
+            globs,
+            name,
+            folder,
+            skip,
+        });
+        Some(())
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(Self::default()),
+            Err(_) => return None,
+        };
+        let text = String::from_utf8(bytes).ok()?;
+        let mut rules = Self::default();
+        for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
+            rules.add(line)?;
+        }
+        Some(rules)
+    }
+
+    /// `path` is relative to the place of the rules. True leaves it out, false takes it.
+    fn judge(&self, path: &[u8], folder: bool) -> Option<bool> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let name = memchr::memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
+        let end = memchr::memrchr(b'.', name).map(|i| &name[i + 1..]);
+        let last = |list: Option<&Vec<usize>>| {
+            let fit = |&&i: &&usize| folder || !self.rules[i].folder;
+            list.and_then(|list| list.iter().rev().find(fit).copied())
+        };
+        let known = last(self.names.get(name)).max(last(end.and_then(|end| self.ends.get(end))));
+        let mut others = self.others.iter().rev().copied();
+        let found = others
+            .by_ref()
+            .take_while(|&i| known.is_none_or(|known| i > known))
+            .find(|&i| {
+                let rule = &self.rules[i];
+                let text = if rule.name { name } else { path };
+                (folder || !rule.folder) && rule.globs.iter().any(|glob| fits(glob, text))
+            });
+        found.or(known).map(|i| self.rules[i].skip)
+    }
+
+    /// The meaning of `-g`: a glob takes files, one with `!` leaves them out.
+    fn chosen(&self, path: &[u8], folder: bool) -> Option<bool> {
+        self.judge(path, folder).map(|takes| !takes).or_else(|| {
+            let some = !folder && self.rules.iter().any(|rule| rule.skip);
+            some.then_some(true)
+        })
+    }
+}
+
+/// The rules of one folder and of all folders above it.
+#[derive(Debug)]
+pub(crate) struct Level {
+    above: Option<Arc<Level>>,
+    /// Length of the absolute path of this folder with its slash.
+    start: usize,
+    /// `.rgignore`, `.ignore`, `.gitignore` and `.git/info/exclude`.
+    files: [Rules; 4],
+    repository: bool,
+    /// This folder or one above it holds a repository.
+    any: bool,
+}
+
+pub(crate) const FILES: [&str; 3] = [".rgignore", ".ignore", ".gitignore"];
+
+/// What the listing of a folder says about its rules.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Present {
+    pub(crate) files: [bool; 3],
+    pub(crate) git: bool,
+    pub(crate) jj: bool,
+}
+
+impl Present {
+    pub(crate) fn note(&mut self, name: &[u8]) {
+        for (file, seen) in FILES.iter().zip(&mut self.files) {
+            *seen |= name == file.as_bytes();
+        }
+        self.git |= name == b".git";
+        self.jj |= name == b".jj";
+    }
+}
+
+impl Level {
+    /// `path` is absolute and ends with a slash.
+    pub(crate) fn below(above: Option<Arc<Level>>, path: &Path, has: Present) -> Option<Arc<Self>> {
+        let repository = has.git || has.jj;
+        let start = path.as_os_str().len();
+        if let Some(above) = &above
+            && !repository
+            && has.files == [false; 3]
+        {
+            // Nothing new here. The rules above count their own way to the path.
+            return Some(above.clone());
+        }
+        let mut files: [Rules; 4] = Default::default();
+        for ((rules, name), seen) in files.iter_mut().zip(FILES).zip(has.files) {
+            if seen {
+                *rules = Rules::read(&path.join(name))?;
+            }
+        }
+        if has.git {
+            // A file instead of a folder leads to a repository elsewhere.
+            if !fs::metadata(path.join(".git")).ok()?.is_dir() {
+                return None;
+            }
+            files[3] = Rules::read(&path.join(".git/info/exclude"))?;
+        }
+        let any = repository || above.as_ref().is_some_and(|above| above.any);
+        Some(Arc::new(Self {
+            above,
+            start,
+            files,
+            repository,
+            any,
+        }))
+    }
+}
+
+/// Everything that decides about a path.
+#[derive(Debug, Default)]
+pub(crate) struct Choice {
+    globs: Rules,
+    hidden: bool,
+    /// Git's own list for the user. It starts at the current folder.
+    global: Rules,
+    current: Vec<u8>,
+}
+
+impl Choice {
+    pub(crate) fn new(globs: Rules, hidden: bool, all: bool, current: &Path) -> Option<Self> {
+        let current = current.to_str()?.as_bytes().to_vec();
+        Some(Self {
+            globs,
+            hidden,
+            global: if all { Rules::default() } else { global()? },
+            current,
+        })
+    }
+
+    /// The levels above a folder, given by its absolute path.
+    pub(crate) fn above(&self, path: &Path) -> Option<Option<Arc<Level>>> {
+        let mut level = None;
+        let mut folders: Vec<_> = path.ancestors().skip(1).collect();
+        folders.reverse();
+        for folder in folders {
+            let mut has = Present::default();
+            for name in FILES.iter().copied().chain([".git", ".jj"]) {
+                if folder.join(name).symlink_metadata().is_ok() {
+                    has.note(name.as_bytes());
+                }
+            }
+            let mut folder = folder.as_os_str().to_owned();
+            if folder != "/" {
+                folder.push("/");
+            }
+            level = Some(Level::below(level, Path::new(&folder), has)?);
+        }
+        Some(level)
+    }
+
+    /// `path` is absolute, `shown` is how the user sees it.
+    pub(crate) fn wants(
+        &self,
+        level: Option<&Level>,
+        path: &[u8],
+        shown: &[u8],
+        folder: bool,
+    ) -> bool {
+        // These rules start at the current folder and see the path as it was given.
+        // ripgrep compares it byte by byte and takes away one slash.
+        let mut local = shown;
+        for _ in 0..2 {
+            local = local.strip_prefix(b"./").unwrap_or(local);
+        }
+        if local.contains(&b'/')
+            && let Some(rest) = local.strip_prefix(&self.current[..])
+        {
+            local = rest.strip_prefix(b"/").unwrap_or(rest);
+        }
+        if !self.globs.rules.is_empty() {
+            if let Some(skip) = self.globs.chosen(local, folder) {
+                return !skip;
+            }
+        }
+        // A rule of the first kind counts more than one of the second, however deep.
+        let mut verdicts = [None; 4];
+        let any = level.is_some_and(|level| level.any);
+        let mut left = !any;
+        let mut next = level;
+        while let Some(level) = next {
+            for (i, verdict) in verdicts.iter_mut().enumerate() {
+                if verdict.is_none() && (i < 2 || !left) {
+                    *verdict = level.files[i].judge(&path[level.start..], folder);
+                }
+            }
+            left |= level.repository;
+            next = level.above.as_deref();
+        }
+        let mut skip = verdicts.into_iter().flatten().next();
+        if skip.is_none() && any {
+            skip = self.global.judge(local, folder);
+        }
+        let name = memchr::memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
+        !skip.unwrap_or(!self.hidden && name.first() == Some(&b'.'))
+    }
+}
+
+fn global() -> Option<Rules> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    // Another place for the list is named in Git's settings.
+    let settings = [
+        home.as_ref().map(|home| home.join(".gitconfig")),
+        config.as_ref().map(|config| config.join("git/config")),
+    ];
+    for path in settings.into_iter().flatten() {
+        match fs::read(path) {
+            Ok(text)
+                if !text
+                    .to_ascii_lowercase()
+                    .windows(12)
+                    .any(|w| w == b"excludesfile") => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    config.map_or_else(
+        || Some(Rules::default()),
+        |config| Rules::read(&config.join("git/ignore")),
+    )
+}

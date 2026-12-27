@@ -85,6 +85,7 @@ dependencies = [
  "libc",
  "memchr",
  "rand_mt",
+ "regex",
  "serde_json",
  "tempfile",
  "tree-sitter",

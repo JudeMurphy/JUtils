@@ -87,7 +87,7 @@ Speed is one half, measured [below](#how-it-compares). The other half is work th
 |**Answers as JSON**|`understand` and the worker|ripgrep with `--json`|
 |**Reads without a shell**|Read-only MCP server|None|
 
-**Where they win:** ripgrep and GNU grep take full regular expressions, and they run on Linux too, JUtils only on macOS. In a folder of thousands of small files, ripgrep is about as fast as `search-many`.
+**Where they win:** ripgrep and GNU grep take full regular expressions, and they run on Linux too, JUtils only on macOS. Both also take look-around or back references, which JUtils passes on to them. All searches against ripgrep, one by one, are in the [benchmarks](docs/benchmarks.md#every-kind-of-search-against-ripgrep).
 
 ## How it compares
 

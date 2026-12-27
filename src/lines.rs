@@ -30,6 +30,16 @@ enum Assert {
     Inside,
     WordStart,
     WordEnd,
+    /// Only the outer side counts, for `rg -w`.
+    OpenStart,
+    OpenEnd,
+}
+/// Where a match may begin and end.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Bounds {
+    Open,
+    Word,
+    Line,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Syntax {
@@ -220,6 +230,13 @@ impl Parser<'_> {
             _ => {
                 // U+017F and U+212A fold to these letters.
                 self.only_ascii |= self.fold && matches!(b, b'k' | b'K' | b's' | b'S');
+                // A repetition would count only the last byte of the character.
+                if self.ripgrep
+                    && !b.is_ascii()
+                    && matches!(rest.first(), Some(b'*' | b'+' | b'?' | b'{'))
+                {
+                    return None;
+                }
                 Ast::Set(self.set(|c| c == b))
             }
         })
@@ -421,7 +438,12 @@ enum Before {
 
 impl Lines {
     /// A line matches when one of the patterns does.
-    pub(crate) fn new(patterns: &[&str], syntax: Syntax, fold: bool, whole: bool) -> Option<Self> {
+    pub(crate) fn new(
+        patterns: &[&str],
+        syntax: Syntax,
+        fold: bool,
+        bounds: Bounds,
+    ) -> Option<Self> {
         let ripgrep = syntax == Syntax::Ripgrep;
         let mut only_ascii = false;
         let mut parts = Vec::new();
@@ -451,10 +473,15 @@ impl Lines {
             parts.push(ast);
         }
         let mut ast = Ast::Any(parts);
-        if whole {
-            let (begin, end) = (Ast::Assert(Assert::Begin), Ast::Assert(Assert::Last));
-            ast = Ast::Cat(vec![begin, ast, end]);
+        let sides = match bounds {
+            Bounds::Open => None,
+            Bounds::Word => Some((Assert::OpenStart, Assert::OpenEnd)),
+            Bounds::Line => Some((Assert::Begin, Assert::Last)),
+        };
+        if let Some((begin, end)) = sides {
+            ast = Ast::Cat(vec![Ast::Assert(begin), ast, Ast::Assert(end)]);
         }
+        only_ascii |= bounds == Bounds::Word;
         let mut nodes = vec![Node::Match];
         let first = compile(&ast, 0, &mut nodes)?;
         let texts = texts(&ast, fold)
@@ -508,6 +535,8 @@ impl Lines {
                                 Assert::Inside => !edge,
                                 Assert::WordStart => !left && right,
                                 Assert::WordEnd => left && !right,
+                                Assert::OpenStart => !left,
+                                Assert::OpenEnd => !right,
                             } {
                                 stack.push(next);
                             }
@@ -599,6 +628,12 @@ impl Lines {
         })
     }
 
+    /// False if no line can match, also not one that is judged elsewhere.
+    pub(crate) fn possible(&self, data: &[u8], fold: bool) -> bool {
+        let texts = self.texts.as_ref();
+        texts.is_none_or(|texts| fold && !data.is_ascii() || texts.is_match(data))
+    }
+
     /// A place inside or at the end of the first matching line. `data` starts with a line.
     pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
         let Some(texts) = &self.texts else {
@@ -633,7 +668,7 @@ impl Lines {
 fn lines_match_like_macos_grep() {
     use std::io::Write;
     // The first letter of a class alone must not pick the lines to look at.
-    let lines = Lines::new(&["[Aa]foo"], Syntax::Extended, false, false).unwrap();
+    let lines = Lines::new(&["[Aa]foo"], Syntax::Extended, false, Bounds::Open).unwrap();
     assert_eq!(lines.find(b"x\nafoo\n"), Some(5));
     // JUTILS_CASES=20000 for the long comparison.
     let cases: usize = std::env::var("JUTILS_CASES").map_or(150, |v| v.parse().unwrap());
@@ -717,7 +752,8 @@ fn lines_match_like_macos_grep() {
             ("-F", Syntax::Fixed),
         ][pick(8).min(4) % 3];
         let (fold, whole) = (pick(4) == 0, pick(8) == 0);
-        let Some(lines) = Lines::new(&[&pattern], syntax, fold, whole) else {
+        let bounds = if whole { Bounds::Line } else { Bounds::Open };
+        let Some(lines) = Lines::new(&[&pattern], syntax, fold, bounds) else {
             continue;
         };
         known += 1;

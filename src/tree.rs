@@ -1,5 +1,5 @@
 //! The arguments of a recursive grep. None leaves the search to macOS grep.
-use crate::lines::{Lines, Syntax};
+use crate::lines::{Bounds, Lines, Syntax};
 use memchr::memmem::Finder;
 use std::ffi::{CStr, CString};
 
@@ -20,11 +20,6 @@ impl Matcher<'_> {
                 .find(|&i| i == 0 || rows[i - 1] == b'\n'),
             Self::Lines(lines) => lines.find(rows),
         }
-    }
-
-    /// The answer is sure to be that of ripgrep only for ASCII text.
-    pub(crate) fn only_ascii(&self) -> bool {
-        matches!(self, Self::Lines(lines) if lines.only_ascii)
     }
 
     /// Fixed text that is nowhere in the bytes cannot match, whatever they decode to.
@@ -147,7 +142,12 @@ impl<'a> Request<'a> {
         {
             return None;
         }
-        let matcher = Self::matcher(&patterns, syntax, given('i'), given('x'), utf8)?;
+        let bounds = if given('x') {
+            Bounds::Line
+        } else {
+            Bounds::Open
+        };
+        let matcher = Self::matcher(&patterns, syntax, given('i'), bounds, utf8)?;
         let mut single = vec![if given('h') { "-h" } else { "-H" }];
         for (c, word) in [
             ('n', "-n"),
@@ -183,12 +183,12 @@ impl<'a> Request<'a> {
         patterns: &[&'a str],
         syntax: Syntax,
         fold: bool,
-        whole: bool,
+        bounds: Bounds,
         utf8: bool,
     ) -> Option<Matcher<'a>> {
         if let &[pattern] = patterns
             && !fold
-            && !whole
+            && bounds == Bounds::Open
         {
             let prefix = syntax != Syntax::Fixed && pattern.starts_with('^');
             let text = if prefix { &pattern[1..] } else { pattern };
@@ -205,7 +205,7 @@ impl<'a> Request<'a> {
         if utf8 {
             return None;
         }
-        Lines::new(patterns, syntax, fold, whole).map(Matcher::Lines)
+        Lines::new(patterns, syntax, fold, bounds).map(Matcher::Lines)
     }
 
     /// The last rule that fits decides, as in macOS grep.
