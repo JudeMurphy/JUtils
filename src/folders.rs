@@ -300,7 +300,7 @@ impl<'a> Judge<'a> {
 }
 
 /// An open folder with the names of its files.
-struct Folder {
+pub(crate) struct Folder {
     stream: *mut libc::DIR,
     shown: Vec<u8>,
     root: usize,
@@ -311,6 +311,47 @@ unsafe impl Send for Folder {}
 unsafe impl Sync for Folder {}
 
 impl Folder {
+    pub(crate) fn open(name: &CStr, nofollow: i32, shown: Vec<u8>, root: usize) -> Option<Self> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | nofollow | libc::O_CLOEXEC;
+        // SAFETY: the name ends with NUL.
+        let fd = unsafe { libc::open(name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the descriptor is a folder, the stream takes it over.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            // SAFETY: nobody took the descriptor.
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        Some(Self {
+            stream,
+            shown,
+            root,
+        })
+    }
+
+    pub(crate) fn next(&mut self) -> Option<Option<(&CStr, u8)>> {
+        // SAFETY: errno distinguishes EOF. The borrow ends before the next readdir.
+        unsafe {
+            *libc::__error() = 0;
+            let entry = libc::readdir(self.stream);
+            if entry.is_null() {
+                return (*libc::__error() == 0).then_some(None);
+            }
+            Some(Some((
+                CStr::from_ptr((*entry).d_name.as_ptr()),
+                (*entry).d_type,
+            )))
+        }
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        // SAFETY: the stream owns the descriptor.
+        unsafe { libc::dirfd(self.stream) }
+    }
+
     fn file(&self, name: &CStr) -> Option<File> {
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: the stream is open for as long as this value lives.
@@ -439,40 +480,11 @@ impl<'a> Search<'a> {
         root: usize,
         found: &mut Vec<Found>,
     ) -> Option<()> {
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let name = CString::new(&path[..path.len().max(2) - 1]).ok()?;
-        // SAFETY: the name ends with NUL.
-        let fd = unsafe { libc::open(name.as_ptr(), flags) };
-        if fd < 0 {
-            return None;
-        }
-        // SAFETY: the descriptor is a folder, the stream takes it over.
-        let stream = unsafe { libc::fdopendir(fd) };
-        if stream.is_null() {
-            // SAFETY: nobody took the descriptor.
-            unsafe { libc::close(fd) };
-            return None;
-        }
-        let folder = Folder {
-            stream,
-            shown: shown.clone(),
-            root,
-        };
+        let mut folder = Folder::open(&name, libc::O_NOFOLLOW, shown.clone(), root)?;
         let mut present = Present::default();
         let mut entries = Vec::new();
-        loop {
-            // SAFETY: errno tells the end from an error. The entry is copied before the next call.
-            let (name, kind) = unsafe {
-                *libc::__error() = 0;
-                let entry = libc::readdir(folder.stream);
-                if entry.is_null() {
-                    if *libc::__error() != 0 {
-                        return None;
-                    }
-                    break;
-                }
-                (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type)
-            };
+        while let Some((name, kind)) = folder.next()? {
             let bytes = name.to_bytes();
             if matches!(bytes, b"." | b"..") {
                 continue;

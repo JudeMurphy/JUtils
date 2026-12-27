@@ -83,7 +83,7 @@ jumps! {
     "/usr/lib/system/libsystem_m.dylib":
         "exp2" "log10" "log2" "logf" "pow";
     "/usr/lib/system/libcommonCrypto.dylib":
-        "CCRandomGenerateBytes" "CC_SHA256_Final" "CC_SHA256_Init" "CC_SHA256_Update";
+        "CCRandomGenerateBytes" "CC_SHA1" "CC_SHA256_Final" "CC_SHA256_Init" "CC_SHA256_Update";
     "/usr/lib/system/libsystem_info.dylib":
         "getgrgid_r" "getgrouplist" "getpwnam_r" "getpwuid_r";
     "/usr/lib/system/libcopyfile.dylib":

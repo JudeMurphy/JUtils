@@ -9,6 +9,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod status;
+
 type Id = [u8; 20];
 const LARGEST: usize = 8 << 20;
 const COMMIT: u8 = 1;
@@ -471,7 +473,7 @@ fn harmless(key: &str, value: &str) -> bool {
 }
 
 /// Every setting of one file. None for a line that is not in the usual form.
-fn settings(path: &Path, abbrev: &mut Option<usize>, tree: &mut bool) -> Option<()> {
+fn settings(path: &Path, abbrev: &mut Option<usize>, tree: &mut bool, status: bool) -> Option<()> {
     let Some(data) = small(path)? else {
         return Some(());
     };
@@ -510,7 +512,7 @@ fn settings(path: &Path, abbrev: &mut Option<usize>, tree: &mut bool) -> Option<
             return None;
         }
         let key = format!("{section}.{}", key.to_ascii_lowercase());
-        if !harmless(&key, value) {
+        if !harmless(&key, value) || (status && !status::setting(&key, value)) {
             return None;
         }
         match key.as_str() {
@@ -553,7 +555,7 @@ fn system(apple: bool) -> Option<Vec<PathBuf>> {
 }
 
 impl Repository {
-    fn open(start: &Path, apple: bool) -> Option<Self> {
+    fn open(start: &Path, apple: bool, status: bool) -> Option<Self> {
         // SAFETY: geteuid has no conditions.
         let user = unsafe { libc::geteuid() };
         let start = fs::canonicalize(start).ok()?;
@@ -615,10 +617,15 @@ impl Repository {
         }
         files.push(common.join("config"));
         for file in files {
-            settings(&file, &mut abbrev, &mut extra)?;
+            settings(&file, &mut abbrev, &mut extra, status)?;
         }
         if extra {
-            settings(&own.join("config.worktree"), &mut abbrev, &mut extra)?;
+            settings(
+                &own.join("config.worktree"),
+                &mut abbrev,
+                &mut extra,
+                status,
+            )?;
         }
         // Git looks for these before it takes a folder as a repository.
         let head = small(&own.join("HEAD"))??;
@@ -1121,7 +1128,7 @@ pub(crate) fn answer(mut args: &[&str], apple: bool) -> Option<Vec<u8>> {
     if !std::env::vars_os().all(|(key, _)| known(&key)) {
         return None;
     }
-    let repo = Repository::open(&folder, apple)?;
+    let repo = Repository::open(&folder, apple, false)?;
     match tool {
         "log" => log(&repo, &folder, rest),
         "show" => {

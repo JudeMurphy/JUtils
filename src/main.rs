@@ -87,7 +87,11 @@ fn own_git(args: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
     if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
         let args: Vec<_> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
-        let answer = history::answer(&args, apple)?;
+        let answer = if !apple && args.contains(&"status") {
+            history::status::read(&args).or_else(|| history::answer(&args, apple))?
+        } else {
+            history::answer(&args, apple)?
+        };
         // A closed pipe ends the program as it ends Git.
         // SAFETY: no other thread runs here.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
