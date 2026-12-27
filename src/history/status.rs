@@ -72,8 +72,8 @@ fn digest(body: &[u8]) -> Option<Id> {
     Some(digest)
 }
 
-/// Only a stage-zero v2 index whose sole extension proves it has HEAD's tree.
-fn index<'a>(data: &'a [u8], tree: &Id) -> Option<Dirs<'a>> {
+/// A stage-zero v2 index and the root tree recorded by its sole extension.
+fn index(data: &[u8]) -> Option<(Dirs<'_>, Id)> {
     let (body, signature) = data.split_at_checked(data.len().checked_sub(20)?)?;
     if digest(body)? != signature || !body.starts_with(b"DIRC\0\0\0\x02") {
         return None;
@@ -122,7 +122,7 @@ fn index<'a>(data: &'a [u8], tree: &Id) -> Option<Dirs<'a>> {
     }
     let root = rest[8..].strip_prefix(format!("\0{count} ").as_bytes())?;
     let nl = memchr::memchr(b'\n', root)?;
-    (root.get(nl + 1..nl + 21)? == tree).then_some(dirs)
+    Some((dirs, root.get(nl + 1..nl + 21)?.try_into().ok()?))
 }
 
 fn scan(
@@ -130,7 +130,7 @@ fn scan(
     dir: &str,
     files: &Files<'_>,
     dirs: &Dirs<'_>,
-    ignored: &Ignores,
+    ignored: Option<&Ignores>,
     stamp: (i64, i64),
     changes: &mut Vec<(bool, String)>,
 ) -> Option<()> {
@@ -144,6 +144,14 @@ fn scan(
         }
         let name = raw.to_str().ok()?;
         if matches!(name, "." | "..") || (dir.is_empty() && name == ".git") {
+            continue;
+        }
+        // Diff visits every indexed parent independently. Untracked entries
+        // cannot affect it, except for attributes which may transform content.
+        if ignored.is_none()
+            && !files.contains_key(name)
+            && !name.eq_ignore_ascii_case(".gitattributes")
+        {
             continue;
         }
         if !plain(name)
@@ -163,7 +171,7 @@ fn scan(
         if kind == libc::DT_DIR {
             let path = full();
             let tracked = dirs.contains_key(path.as_str());
-            let excluded = ignored.matches(&path, true);
+            let excluded = ignored?.matches(&path, true);
             if tracked == excluded {
                 return None;
             }
@@ -177,7 +185,7 @@ fn scan(
             if dirs.contains_key(path.as_str()) {
                 return None;
             }
-            if !ignored.matches(&path, false) {
+            if !ignored?.matches(&path, false) {
                 changes.push((true, path));
             }
             continue;
@@ -448,8 +456,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         *selected = program;
     }
     if stat
-        && (repo.custom_hooks
-            || selected.is_none()
+        && (selected.is_none()
             || std::env::vars_os().any(|(k, v)| {
                 matches!(k.to_str(), Some("LANGUAGE" | "COLUMNS"))
                     || (matches!(k.to_str(), Some("LANG" | "LC_ALL" | "LC_MESSAGES"))
@@ -458,22 +465,29 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     {
         return None;
     }
-    let ignored = Ignores::load(
-        &[
-            global.join("ignore"),
-            own.join("info/exclude"),
-            root.join(".gitignore"),
-        ],
-        repo.ignore_case,
-    )?;
+    let ignored = if stat {
+        None
+    } else {
+        Some(Ignores::load(
+            &[
+                global.join("ignore"),
+                own.join("info/exclude"),
+                root.join(".gitignore"),
+            ],
+            repo.ignore_case,
+        )?)
+    };
     let file = own.join("index");
     let before = fs::symlink_metadata(&file).ok()?;
     let stamp = (before.mtime(), before.mtime_nsec());
+    // Decline unsupported indexes before opening any object packs.
+    let bytes = local(&file)??;
+    let (dirs, tree) = index(&bytes)?;
     let head = repo.named("HEAD")?;
     let commit = repo.commit(head)?;
-    let tree = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
-    let bytes = local(&file)??;
-    let dirs = index(&bytes, &tree)?;
+    if hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)? != tree {
+        return None;
+    }
     // Reject unsupported root entries before dispatching subtree work.
     let mut changes = Vec::new();
     scan(
@@ -481,7 +495,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         "",
         dirs.get("")?,
         &dirs,
-        &ignored,
+        ignored.as_ref(),
         stamp,
         &mut changes,
     )?;
@@ -491,7 +505,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         changes.extend(std::thread::scope(|scope| {
             let mut tasks = Vec::new();
             for chunk in jobs.chunks(jobs.len().div_ceil(workers)) {
-                let (root, dirs, ignored) = (&root, &dirs, &ignored);
+                let (root, dirs, ignored) = (&root, &dirs, ignored.as_ref());
                 let work = move || {
                     let mut found = Vec::new();
                     for &(dir, files) in chunk {
@@ -512,6 +526,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         })?);
     }
     let summary = if stat {
+        if repo.custom_hooks && !changes.is_empty() {
+            return None;
+        }
         Some(replacement_stat(&repo, &root, &dirs, &changes)?)
     } else {
         None
@@ -583,6 +600,14 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     let compare = || assert_eq!(read(args), Some(git(args)));
     compare();
     let stat = &["-C", root.to_str().unwrap(), "diff", "--stat"];
+    let untouched = root.join("src/KeYs");
+    fs::create_dir(&untouched).unwrap();
+    fs::write(untouched.join(".gitignore"), "*\n").unwrap();
+    git(&["config", "core.hooksPath", ".hooks"]);
+    assert_eq!(read(stat), Some(git(stat)));
+    assert_eq!(read(args), None);
+    git(&["config", "--unset", "core.hooksPath"]);
+    fs::remove_dir_all(untouched).unwrap();
     fs::write(root.join("x"), "b\n".repeat(52)).unwrap();
     assert_eq!(read(stat), Some(git(stat)));
     git(&["checkout", "--", "x"]);
