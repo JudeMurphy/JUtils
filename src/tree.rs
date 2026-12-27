@@ -22,14 +22,30 @@ impl Matcher<'_> {
         }
     }
 
-    /// The answer is sure to be that of ripgrep only for ASCII text.
+    /// The answer is sure only for ASCII text.
     pub(crate) fn only_ascii(&self) -> bool {
         matches!(self, Self::Lines(lines) if lines.only_ascii)
     }
 
-    /// Fixed text that is nowhere in the bytes cannot match, whatever they decode to.
+    /// The answer for this valid text can depend on the locale.
+    pub(crate) fn doubtful(&self, text: &[u8]) -> bool {
+        matches!(self, Self::Lines(lines) if lines.doubtful(text))
+    }
+
+    /// Without its fixed text nothing can match, whatever the bytes decode to.
     pub(crate) fn absent(&self, bytes: &[u8]) -> bool {
-        matches!(self, Self::Text(needle, _) if needle.find(bytes).is_none())
+        match self {
+            Self::Text(needle, _) => needle.find(bytes).is_none(),
+            Self::Lines(lines) => lines.texts().is_some_and(|all| !all.is_match(bytes)),
+        }
+    }
+
+    /// The longest of these texts. None when nothing can show that a file has no match.
+    pub(crate) fn longest(&self) -> Option<usize> {
+        match self {
+            Self::Text(needle, _) => Some(needle.needle().len()),
+            Self::Lines(lines) => lines.texts().map(|all| all.max_pattern_len()),
+        }
     }
 }
 
@@ -192,9 +208,7 @@ impl<'a> Request<'a> {
         {
             let prefix = syntax != Syntax::Fixed && pattern.starts_with('^');
             let text = if prefix { &pattern[1..] } else { pattern };
-            // In UTF-8 a regular expression also judges bytes that are no text.
             if (syntax == Syntax::Fixed || crate::records::literal(text))
-                && (!utf8 || syntax == Syntax::Fixed || prefix)
                 && pattern.is_ascii()
                 && !text.is_empty()
                 && !text.contains(['\n', '\0'])
@@ -202,10 +216,10 @@ impl<'a> Request<'a> {
                 return Some(Matcher::Text(Finder::new(text), prefix));
             }
         }
-        if utf8 {
-            return None;
-        }
-        Lines::new(patterns, syntax, fold, whole).map(Matcher::Lines)
+        // The callers give only valid text to a search in a UTF-8 locale.
+        let lines = Matcher::Lines(Lines::new(patterns, syntax, fold, whole, utf8)?);
+        // Files that need macOS grep one by one would cost more than the whole folder there.
+        (!utf8 || !lines.only_ascii() || lines.longest().is_some()).then_some(lines)
     }
 
     /// The last rule that fits decides, as in macOS grep.

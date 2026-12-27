@@ -104,7 +104,8 @@ fn choose(matcher: &Matcher, rows: &[u8], invert: bool, first: bool) -> Vec<(usi
     chosen
 }
 
-pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
+/// With `utf8` grep reads characters. ripgrep always does.
+pub(crate) fn run(tool: &str, args: &[&str], utf8: bool, out: &mut impl Write) -> Outcome {
     let rg = match tool {
         "grep" => false,
         "rg" => true,
@@ -173,7 +174,7 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
         count.unwrap_or(Ok(0)).ok().filter(|&n| n <= 1 << 20)
     };
     let (before, after) = (context('B')?, context('A')?);
-    let matcher = Request::matcher(&patterns, syntax, given('i'), given('x'), false)?;
+    let matcher = Request::matcher(&patterns, syntax, given('i'), given('x'), utf8 && !rg)?;
     // Neither tool searches the file that it writes.
     let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
     let target = File::from(target).metadata().ok()?;
@@ -200,10 +201,11 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             return None;
         }
         // ripgrep reads characters, removes a mark at the start and has more letters and spaces.
-        if rg
+        if (rg || utf8)
             && !rows.is_ascii()
-            && (matcher.only_ascii()
-                || rows.starts_with(b"\xef\xbb\xbf")
+            && (rg && matcher.only_ascii()
+                || matcher.doubtful(&rows)
+                || rg && rows.starts_with(b"\xef\xbb\xbf")
                 || std::str::from_utf8(&rows).is_err())
         {
             return None;
@@ -304,27 +306,31 @@ fn named_searches_answer_like_grep_and_ripgrep() {
         "é",
     ];
     let dir = tempfile::tempdir().unwrap();
-    let mut own = [0; 2];
-    let mut run_as = |rg: bool, args: &[String]| {
+    let mut own = [0; 3];
+    let mut run_as = |rg: bool, utf8: bool, args: &[String]| {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut got = Vec::new();
-        let Some(code) = run(if rg { "rg" } else { "grep" }, &args, &mut got) else {
+        let Some(code) = run(if rg { "rg" } else { "grep" }, &args, utf8, &mut got) else {
             return;
         };
-        own[usize::from(rg)] += 1;
+        own[usize::from(rg) + 2 * usize::from(utf8)] += 1;
         let mut tool = std::process::Command::new(if rg { "rg" } else { "/usr/bin/grep" });
         if rg {
             tool.args(["--no-config", "-j1"]);
         }
         // An installation without ripgrep still tests grep.
-        let Ok(want) = tool.args(&args).env("LC_ALL", "C").output() else {
+        let Ok(want) = tool
+            .args(&args)
+            .env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" })
+            .output()
+        else {
             return;
         };
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         assert_eq!(
             (Some(i32::from(code.unwrap())), text(&got)),
             (want.status.code(), text(&want.stdout)),
-            "rg {rg} {args:?}"
+            "rg {rg} utf8 {utf8} {args:?}"
         );
     };
     for case in 0..cases {
@@ -351,7 +357,7 @@ fn named_searches_answer_like_grep_and_ripgrep() {
             }
         }
         let pattern = PATTERNS[pick(PATTERNS.len())].to_owned();
-        for rg in [false, true] {
+        for (rg, utf8) in [(false, false), (false, true), (true, false)] {
             let mut args = options.clone();
             if !rg && pick(3) > 0 && !args.contains(&"-F".to_owned()) {
                 args.push("-E".to_owned());
@@ -362,7 +368,7 @@ fn named_searches_answer_like_grep_and_ripgrep() {
             }
             args.push(pattern.clone());
             args.extend(paths.iter().cloned());
-            run_as(rg, &args);
+            run_as(rg, utf8, &args);
         }
     }
     assert!(own.iter().all(|&n| n * 4 > cases), "{own:?} of {cases}");

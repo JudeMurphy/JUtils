@@ -295,7 +295,25 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
                 }
             });
         }
-        return Some(capture(cmd, &[], tool, false, out));
+        // The child sits inside the folder, so `-d` names it with a dot there.
+        if path == "." || !head.iter().any(|flags| flags.contains('d')) {
+            return Some(capture(cmd, &[], tool, false, out));
+        }
+        if !path.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let mut row = Vec::new();
+        let code = match capture(cmd, &[], tool, false, &mut row) {
+            Ok(code) => code,
+            Err(e) => return Some(Err(e)),
+        };
+        let (start, end) = ["./\n", ".\n"]
+            .iter()
+            .find_map(|end| Some((row.strip_suffix(end.as_bytes())?, &end[1..])))?;
+        let written = out
+            .write_all(start)
+            .and_then(|()| write!(out, "{path}{end}"));
+        return Some(written.map(|()| code));
     }
     // Data can look exactly like a BSD header. Frame each input ourselves.
     if matches!(tool, "head" | "tail") && paths.len() > 1 {
@@ -365,6 +383,16 @@ fn capture(
         return Err(io::Error::other("read exceeds reply budget"));
     }
     for line in buf.split_inclusive(|&c| c == b'\n') {
+        // The one line about a file that is no text.
+        if tool == "grep"
+            && let Some(alias) = line
+                .strip_prefix(b"Binary file ")
+                .and_then(|rest| rest.strip_suffix(b" matches\n"))
+            && let Some((_, name)) = aliases.iter().find(|(a, _)| a.as_bytes() == alias)
+        {
+            writeln!(out, "Binary file {name} matches")?;
+            continue;
+        }
         let start = match tool {
             "wc" => line.iter().position(|&b| b == b'/'),
             "grep" if labels => Some(0),

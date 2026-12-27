@@ -183,6 +183,7 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
         text.push('\n');
     }
     let mut spans = Vec::new();
+    let mut failed = Vec::new();
     for (index, (old, new)) in edits.iter().enumerate() {
         let first = spans.len();
         let mut from = 0;
@@ -234,12 +235,19 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
                 0,
                 &format!("replacement {}: {count} matches on lines ", index + 1),
             );
-            return Err(io::Error::other(message));
+            failed.push(message);
         }
     }
+    // All of them at once, so that one more try is enough.
+    if !failed.is_empty() {
+        return Err(io::Error::other(failed.join("\n")));
+    }
     spans.sort_unstable_by_key(|s| s.0);
-    if spans.windows(2).any(|w| w[0].1 > w[1].0) {
-        return Err(io::Error::other("overlapping replacements"));
+    if let Some(w) = spans.windows(2).find(|w| w[0].1 > w[1].0) {
+        let line = 1 + memchr::memchr_iter(b'\n', &text.as_bytes()[..w[1].0]).count();
+        return Err(io::Error::other(format!(
+            "overlapping replacements at line {line}"
+        )));
     }
 
     let mut changed = String::with_capacity(text.len());

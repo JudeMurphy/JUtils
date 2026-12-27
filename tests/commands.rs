@@ -1365,6 +1365,37 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
     for i in 0..300 {
         assert_eq!(fs::read(many.join(i.to_string())).unwrap(), b"b\n");
     }
+    // Every block that does not fit is named in the first answer.
+    let wrong = |s: &str| block(&format!("{s}\n"), "z\n");
+    let r = run(
+        &[],
+        &format!(
+            "src/a.rs\n{}{}b c.md\n{}",
+            wrong("fn on() {"),
+            wrong("fn tw() {"),
+            wrong("# He")
+        ),
+    );
+    for part in [
+        "src/a.rs: replacement 1: 0",
+        "\nreplacement 2: 0",
+        "\nb c.md: replacement 1: 0",
+    ] {
+        assert!(r.0 == Some(1) && r.2.contains(part), "{} {part}", r.2);
+    }
+    let r = run(
+        &[],
+        &format!(
+            "src/a.rs\n{}{}",
+            wrong("    old();\n}"),
+            wrong("}\n\nfn two() {")
+        ),
+    );
+    assert!(
+        r.0 == Some(1) && r.2.contains("overlapping replacements at line 3"),
+        "{}",
+        r.2
+    );
     // A miss stays short and says what the eye cannot see.
     let long = format!("a{}\n", "é".repeat(200_000));
     let twice = format!(
@@ -1447,4 +1478,41 @@ fn a_search_counts_what_it_leaves_out_and_takes_one_root() {
     let r = run(&["search-many", "--root", "src", "--root", "keys", "needle"]);
     assert_eq!((r.0, r.1.as_str()), (Some(2), ""));
     assert!(r.2.contains("usage") || r.2.contains("--root"), "{r:?}");
+}
+
+#[test]
+fn a_count_replaces_the_lines_and_date_takes_every_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("f"), "foo x\nb\nFoo \u{e9}\n").unwrap();
+    let ask = |program: &str, words: &[&str], locale: &str| {
+        let r = Command::new(program)
+            .args(words)
+            .current_dir(p)
+            .env("LC_ALL", locale)
+            .env_remove("COMMAND_MODE")
+            .output()
+            .unwrap();
+        (r.status.code(), String::from_utf8(r.stdout).unwrap())
+    };
+    let ours = env!("CARGO_BIN_EXE_jutils");
+    for locale in ["C", "en_US.UTF-8"] {
+        for syntax in ["-E", "-F", "-G"] {
+            for flags in [
+                "-nc", "-cn", "-ncv", "-nci", "-nch", "-nl", "-nq", "-cl", "-cm1", "-n",
+            ] {
+                let words = [flags, syntax, "foo", "f"];
+                let got = ask(ours, &[&["grep"][..], &words].concat(), locale);
+                assert_eq!(
+                    got,
+                    ask("/usr/bin/grep", &words, locale),
+                    "{locale} {words:?}"
+                );
+            }
+        }
+    }
+    for words in [&["-r", "1", "+%s"][..], &["-u", "-r", "86400"], &["+%Y"]] {
+        let got = ask(ours, &[&["date"][..], words].concat(), "C");
+        assert_eq!(got, ask("/bin/date", words, "C"), "{words:?}");
+    }
 }

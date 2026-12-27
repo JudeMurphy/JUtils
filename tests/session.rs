@@ -1112,3 +1112,57 @@ fn dedicated_mcp_tools_keep_edits_out_of_the_server() {
     ));
     assert_eq!(r["error"]["code"], -32602);
 }
+
+#[test]
+fn answers_name_the_file_that_was_asked_for() {
+    let tmp = fixture();
+    fs::write(tmp.path().join("nul"), "foo\0\n").unwrap();
+    // A text that only looks like the message stays as it is.
+    fs::write(tmp.path().join("text"), "Binary file nul matches foo\n").unwrap();
+    fs::create_dir(tmp.path().join("folder")).unwrap();
+    let asked = [
+        &["grep", "foo", "nul"][..],
+        &["grep", "-n", "foo", "nul", "text"],
+        &["grep", "-H", "foo", "nul"],
+        &["grep", "-h", "foo", "text", "nul"],
+        &["grep", "-c", "foo", "nul", "text"],
+        &["grep", "-nc", "-E", "foo", "text"],
+        &["ls", "-d", "folder"],
+        &["ls", "-ld", "folder"],
+        &["ls", "-dF", "folder"],
+        &["ls", "-dp", "folder"],
+        &["ls", "-d"],
+        &["ls", "-a", "folder"],
+    ];
+    let mut mcp = Client::new(tmp.path(), &["--mcp"]);
+    let request = |method: &str, params: Value| json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    mcp.send(request("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})));
+    mcp.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let answer = mcp.send(request(
+        "tools/call",
+        json!({"name":"jutils_read","arguments":{"reads":asked}}),
+    ));
+    let rows: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    for (words, row) in asked.iter().zip(rows.as_array().unwrap()) {
+        let folder = if words[0] == "ls" {
+            "/bin/"
+        } else {
+            "/usr/bin/"
+        };
+        let want = Command::new(folder.to_owned() + words[0])
+            .args(&words[1..])
+            .current_dir(tmp.path())
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert_eq!(
+            (row["status"].as_i64(), row["out"].as_str()),
+            (
+                want.status.code().map(i64::from),
+                std::str::from_utf8(&want.stdout).ok()
+            ),
+            "{words:?} {row}"
+        );
+    }
+}

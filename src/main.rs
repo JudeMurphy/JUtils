@@ -172,6 +172,27 @@ mod recursive {
     }
 
     impl Search<'_> {
+        /// A large file without the text of the pattern needs no decoding.
+        fn lacks(&self, f: &mut fs::File, n: usize, buf: &mut Vec<u8>) -> Option<bool> {
+            let Some(keep) = self.request.matcher.longest().map(|n| n - 1) else {
+                return Some(false);
+            };
+            buf.resize(buf.len().max(FILE_LIMIT), 0);
+            let (mut left, mut carry) = (n, 0);
+            while left > 0 {
+                let take = left.min(FILE_LIMIT - carry);
+                f.read_exact(&mut buf[carry..carry + take]).ok()?;
+                left -= take;
+                let len = carry + take;
+                if !self.request.matcher.absent(&buf[..len]) {
+                    return Some(false);
+                }
+                carry = keep.min(len);
+                buf.copy_within(len - carry..len, 0);
+            }
+            Some(true)
+        }
+
         fn file(&self, path: &Path, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
             let mut f = OpenOptions::new()
                 .read(true)
@@ -198,7 +219,8 @@ mod recursive {
             if (self.utf8 || matches!(self.request.matcher, Matcher::Text(_, true)))
                 && n > FILE_LIMIT
             {
-                return None;
+                let lacks = self.lacks(&mut f, n, buf)?;
+                return (lacks && crate::diff::unchanged(&f, &meta)).then(Vec::new);
             }
             let size = n.min(FILE_LIMIT);
             if buf.len() < size {
@@ -216,14 +238,18 @@ mod recursive {
                 let take = remaining.min(size - carry);
                 f.read_exact(&mut data[carry..carry + take]).ok()?;
                 if remaining == n {
-                    if self.utf8
-                        && (memchr(0, data).is_some() || std::str::from_utf8(data).is_err())
-                    {
+                    if self.utf8 {
                         // Absent ASCII bytes cannot match, whatever the rest decodes to.
                         if self.request.matcher.absent(data) {
                             break 'blocks;
                         }
-                        return None;
+                        if memchr(0, data).is_some()
+                            || !data.is_ascii()
+                                && (std::str::from_utf8(data).is_err()
+                                    || self.request.matcher.doubtful(data))
+                        {
+                            return None;
+                        }
                     }
                     // BSD grep classifies only the first 32 KiB.
                     binary = memchr(0, &data[..size.min(32768)]).is_some();
@@ -411,6 +437,7 @@ mod recursive {
         // UTF-8 results and files stay private until every path is safe.
         let mut private = utf8 || destination.is_some();
         let mut staged = Vec::new();
+        let mut alone_there = 0;
         let mut emit =
             |i: usize, result: Option<Vec<u8>>, out: &mut dyn Write| -> crate::files::Outcome {
                 match result {
@@ -426,6 +453,11 @@ mod recursive {
                         staged.extend_from_slice(&bytes);
                     }
                     None if (private || status == 1) && apart(&paths[i]) => {
+                        // Many files of their own cost more than one search there.
+                        alone_there += usize::from(utf8 && request.matcher.only_ascii());
+                        if private && alone_there > 24 {
+                            return None;
+                        }
                         // One image or large file must not send the whole tree to native grep.
                         let child = grep(&paths[i]).output().ok()?;
                         if !child.stderr.is_empty() {
@@ -612,7 +644,9 @@ fn grep_or_native(
         return Ok(result);
     }
     #[cfg(target_os = "macos")]
-    if c && let Some(result) = named::run("grep", args, out) {
+    if (c || records::verified_utf8_locale())
+        && let Some(result) = named::run("grep", args, !c, out)
+    {
         return Ok(result);
     }
     let mut cmd = Command::new("/usr/bin/grep");
@@ -769,7 +803,9 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         "run" if !gnu => return run::command(&args),
         #[cfg(target_os = "macos")]
-        "failures" | "changes" | "edit" | "replace" if !gnu && args.len() == 1 && args[0] == "--help" => {
+        "failures" | "changes" | "edit" | "replace"
+            if !gnu && args.len() == 1 && args[0] == "--help" =>
+        {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
@@ -829,14 +865,7 @@ fn main() -> ExitCode {
         "ps" if !gnu => "/bin/",
         "diff" => "/usr/bin/",
         "shasum" | "comm" | "rev" if !gnu => "/usr/bin/",
-        "date"
-            if !gnu
-                && args.len() == 2
-                && args[0] == "-u"
-                && args[1].as_encoded_bytes().starts_with(b"+") =>
-        {
-            "/bin/"
-        }
+        "date" if !gnu => "/bin/",
         "rg" if !gnu => "",
         "git" if !gnu => return exec("git".as_ref(), &args),
         "apple-git" if !gnu => {
@@ -961,7 +990,7 @@ fn main() -> ExitCode {
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
         #[cfg(target_os = "macos")]
         ("rg", Some(a)) if fast => {
-            files::run(tool, a, c, &mut out).or_else(|| named::run(tool, a, &mut out))
+            files::run(tool, a, c, &mut out).or_else(|| named::run(tool, a, false, &mut out))
         }
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
         _ => None,
@@ -1153,8 +1182,8 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
                 .or_else(|| recursive_stage(tool, argv, c, out))
                 .or_else(|| {
                     // ripgrep does not follow the locale.
-                    (c || *tool == "rg")
-                        .then(|| named::run(tool, argv, out))
+                    (c || *tool == "rg" || records::verified_utf8_locale())
+                        .then(|| named::run(tool, argv, !c, out))
                         .flatten()
                 })
                 .or_else(|| native_read::run(tool, argv, out))
@@ -1283,13 +1312,26 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
     let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    // Over the size up to which a file is checked as a whole.
+    let large = "line \u{e9}\n".repeat(400_000);
+    let hit = format!("{large}foo at the end\n");
     for (name, data) in [
-        ("src/main.ts", "import \"./main.css\"\nfoo(1)\n\nend"),
-        ("src/a.test.ts", "Foo bar\nfoo_bar\n  foo\n"),
-        ("src/node_modules/x.ts", "foo(2)\nmain.css\n"),
-        ("lib/b.py", "def foo():\n\tx = 9$\nmainXcss\n"),
-        ("lib/image", "\0foo end\n"),
-        ("one.md", "foo\nbar|foo\n"),
+        (
+            "src/main.ts",
+            b"import \"./main.css\"\nfoo(1)\n\nend".as_slice(),
+        ),
+        ("src/a.test.ts", b"Foo bar\nfoo_bar\n  foo\n"),
+        ("src/node_modules/x.ts", b"foo(2)\nmain.css\n"),
+        ("lib/b.py", b"def foo():\n\tx = 9$\nmainXcss\n"),
+        ("lib/image", b"\0foo end\n"),
+        ("lib/latin", b"caf\xe9 foo\nfoo caf\xe9\n\xe9\n"),
+        (
+            "lib/word",
+            "caf\u{e9}\n\u{e9}foo\nfo\u{e9}o\n\u{20ac}\nfoo \u{212a}\n".as_bytes(),
+        ),
+        ("lib/large", large.as_bytes()),
+        ("lib/hit", hit.as_bytes()),
+        ("one.md", b"foo\nbar|foo\n"),
     ] {
         let path = root.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1301,7 +1343,7 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
         format!("{root}/lib"),
         format!("{root}/one.md"),
     );
-    for line in [
+    for (line, utf8) in [
         "-rnE main\\.css|base\\.css SRC LIB",
         "-rnE main.css --include=*.ts --include=*.py ROOT",
         "-rnE foo\\( SRC --exclude-dir=node_modules",
@@ -1317,7 +1359,17 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
         "-rnF -e foo( -e bar| ROOT",
         "-RnE zzz+ ROOT",
         "-rnE foo ONE --include=*.md",
-    ] {
+        "-rn foo ROOT",
+        "-rn import SRC LIB",
+        "-rnE f.o|caf.$ ROOT",
+        "-rnE ^.$ SRC ONE",
+        "-rnE ^[^o]+$ SRC",
+        "-rn foo[[:alpha:]] ROOT",
+        "-rni foo ROOT",
+    ]
+    .iter()
+    .flat_map(|line| [(line, false), (line, true)])
+    {
         let words = line
             .replace("SRC", &src)
             .replace("LIB", &lib)
@@ -1326,17 +1378,17 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
         let args: Vec<_> = words.split(' ').collect();
         let want = Command::new("/usr/bin/grep")
             .args(&args)
-            .env("LC_ALL", "C")
+            .env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" })
             .output()
             .unwrap();
         let mut out = Vec::new();
-        let code = recursive::run(&args, &mut out, None, false)
-            .unwrap_or_else(|| panic!("{line} went to native grep"))
+        let code = recursive::run(&args, &mut out, None, utf8)
+            .unwrap_or_else(|| panic!("{line} {utf8} went to native grep"))
             .unwrap();
         assert_eq!(
             (Some(i32::from(code)), String::from_utf8_lossy(&out)),
             (want.status.code(), String::from_utf8_lossy(&want.stdout)),
-            "{line}"
+            "{line} {utf8}"
         );
         assert!(want.stderr.is_empty(), "{line}");
     }

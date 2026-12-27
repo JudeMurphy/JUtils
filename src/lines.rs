@@ -53,7 +53,7 @@ pub(crate) struct Lines {
     end: Vec<bool>,
     /// Finds texts of which every matching line has at least one.
     texts: Option<AhoCorasick>,
-    /// ripgrep can answer otherwise where a character has several bytes.
+    /// The locale or ripgrep can answer otherwise where a character has several bytes.
     pub(crate) only_ascii: bool,
 }
 
@@ -82,6 +82,7 @@ struct Parser<'a> {
     at: usize,
     extended: bool,
     ripgrep: bool,
+    utf8: bool,
     only_ascii: bool,
     fold: bool,
     depth: usize,
@@ -192,13 +193,16 @@ impl Parser<'_> {
         Some(match b {
             b'\\' => return self.escape(),
             b'.' => {
-                self.only_ascii |= !rest.starts_with(b"*");
-                Ast::Set(self.set(|_| true))
+                let any = self.set(|_| true);
+                return Some(self.character(any));
             }
             b'[' => {
                 let negated = rest.starts_with(b"^");
                 let set = self.class()?;
-                self.only_ascii |= self.fold || negated && self.peek() != Some(b'*');
+                self.only_ascii |= self.fold;
+                if negated {
+                    return Some(self.character(set));
+                }
                 Ast::Set(set)
             }
             b'(' if self.extended => return self.group(),
@@ -223,6 +227,30 @@ impl Parser<'_> {
                 Ast::Set(self.set(|c| c == b))
             }
         })
+    }
+
+    /// One character of a set with all others. Any number of them needs no count of the bytes.
+    fn character(&mut self, set: Set) -> Ast {
+        if self.peek() == Some(b'*') {
+            return Ast::Set(set);
+        }
+        if !self.utf8 {
+            self.only_ascii = true;
+            return Ast::Set(set);
+        }
+        // Valid text only, so the first byte alone tells the length.
+        let next = || Ast::Set(matching(|b| (0x80..0xc0).contains(&b)));
+        let long = |first: std::ops::Range<u8>, more: usize| {
+            let mut parts = vec![Ast::Set(matching(|b| first.contains(&b)))];
+            parts.extend((0..more).map(|_| next()));
+            Ast::Cat(parts)
+        };
+        Ast::Any(vec![
+            Ast::Set([set[0], set[1], 0, 0]),
+            long(0xc0..0xe0, 1),
+            long(0xe0..0xf0, 2),
+            long(0xf0..0xf8, 3),
+        ])
     }
 
     fn group(&mut self) -> Option<Ast> {
@@ -277,6 +305,7 @@ impl Parser<'_> {
                 return None;
             }
             if b == b'[' && self.eat(b":") {
+                self.only_ascii = true;
                 let test: fn(&u8) -> bool = if self.eat(b"space:]") {
                     |&b| space(b)
                 } else if self.eat(b"alpha:]") {
@@ -421,12 +450,19 @@ enum Before {
 
 impl Lines {
     /// A line matches when one of the patterns does.
-    pub(crate) fn new(patterns: &[&str], syntax: Syntax, fold: bool, whole: bool) -> Option<Self> {
+    /// With `utf8` the answer holds for valid text, and with `only_ascii` for ASCII alone.
+    pub(crate) fn new(
+        patterns: &[&str],
+        syntax: Syntax,
+        fold: bool,
+        whole: bool,
+        utf8: bool,
+    ) -> Option<Self> {
         let ripgrep = syntax == Syntax::Ripgrep;
         let mut only_ascii = false;
         let mut parts = Vec::new();
         for text in patterns {
-            if text.is_empty() || text.contains(['\n', '\0']) {
+            if text.is_empty() || text.contains(['\n', '\0']) || utf8 && !text.is_ascii() {
                 return None;
             }
             let mut p = Parser {
@@ -434,6 +470,7 @@ impl Lines {
                 at: 0,
                 extended: matches!(syntax, Syntax::Extended | Syntax::Ripgrep),
                 ripgrep,
+                utf8,
                 only_ascii: false,
                 fold,
                 depth: 0,
@@ -599,6 +636,32 @@ impl Lines {
         })
     }
 
+    /// Texts of which every match contains one.
+    pub(crate) fn texts(&self) -> Option<&AhoCorasick> {
+        self.texts.as_ref()
+    }
+
+    /// Can a line with characters of several bytes match otherwise in the locale?
+    pub(crate) fn doubtful(&self, data: &[u8]) -> bool {
+        if !self.only_ascii || data.is_ascii() {
+            return false;
+        }
+        let Some(texts) = &self.texts else {
+            return true;
+        };
+        let mut at = 0;
+        while let Some(hit) = texts.find(&data[at..]) {
+            let hit = at + hit.start();
+            let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
+            let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
+            if !data[start..end].is_ascii() {
+                return true;
+            }
+            at = end;
+        }
+        false
+    }
+
     /// A place inside or at the end of the first matching line. `data` starts with a line.
     pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
         let Some(texts) = &self.texts else {
@@ -633,7 +696,7 @@ impl Lines {
 fn lines_match_like_macos_grep() {
     use std::io::Write;
     // The first letter of a class alone must not pick the lines to look at.
-    let lines = Lines::new(&["[Aa]foo"], Syntax::Extended, false, false).unwrap();
+    let lines = Lines::new(&["[Aa]foo"], Syntax::Extended, false, false, false).unwrap();
     assert_eq!(lines.find(b"x\nafoo\n"), Some(5));
     // JUTILS_CASES=20000 for the long comparison.
     let cases: usize = std::env::var("JUTILS_CASES").map_or(150, |v| v.parse().unwrap());
@@ -704,22 +767,67 @@ fn lines_match_like_macos_grep() {
         ",",
     ];
     const TEXT: &[&str] = &[
-        "a", "b", "ab", "foo", "_", "9", " ", ".", "\t", "A", "B", "-", "\"", "/", "\u{e9}", "{",
-        "}", "]", "(", ")", "|", "*", "+", "?", "\\", "^", "$", "\n", "\n", "\n", ",", "w", "\0",
+        "a",
+        "b",
+        "ab",
+        "foo",
+        "_",
+        "9",
+        " ",
+        ".",
+        "\t",
+        "A",
+        "B",
+        "-",
+        "\"",
+        "/",
+        "\u{e9}",
+        "{",
+        "}",
+        "]",
+        "(",
+        ")",
+        "|",
+        "*",
+        "+",
+        "?",
+        "\\",
+        "^",
+        "$",
+        "\n",
+        "\n",
+        "\n",
+        ",",
+        "w",
+        "\0",
+        // The locale without letters of several bytes stops before these.
+        "\u{20ac}",
+        "\u{1f600}",
+        "\u{17f}",
+        "\u{212a}",
+        "\u{130}",
+        "k",
+        "s",
+        "\u{2028}",
     ];
     let mut known = 0;
     for case in 0..cases {
         let pattern: String = (0..1 + pick(6)).map(|_| ATOMS[pick(ATOMS.len())]).collect();
-        let text: String = (0..pick(60)).map(|_| TEXT[pick(TEXT.len())]).collect();
+        let utf8 = pick(2) == 0;
+        let known_text = if utf8 { TEXT.len() } else { TEXT.len() - 8 };
+        let text: String = (0..pick(60)).map(|_| TEXT[pick(known_text)]).collect();
         let (flag, syntax) = [
             ("-E", Syntax::Extended),
             ("-G", Syntax::Basic),
             ("-F", Syntax::Fixed),
         ][pick(8).min(4) % 3];
         let (fold, whole) = (pick(4) == 0, pick(8) == 0);
-        let Some(lines) = Lines::new(&[&pattern], syntax, fold, whole) else {
+        let Some(lines) = Lines::new(&[&pattern], syntax, fold, whole, utf8) else {
             continue;
         };
+        if utf8 && (text.contains('\0') || lines.doubtful(text.as_bytes())) {
+            continue;
+        }
         known += 1;
         let mut got = String::new();
         let mut at = 0;
@@ -744,7 +852,8 @@ fn lines_match_like_macos_grep() {
             at = (end + 1).min(text.len());
         }
         let mut cmd = std::process::Command::new("/usr/bin/grep");
-        cmd.env("LC_ALL", "C").args([flag, "-an"]);
+        cmd.env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" });
+        cmd.args([flag, "-an"]);
         cmd.args(fold.then_some("-i")).args(whole.then_some("-x"));
         let mut child = cmd
             .args(["-e", &pattern])
@@ -757,7 +866,7 @@ fn lines_match_like_macos_grep() {
         let want = child.wait_with_output().unwrap();
         assert!(
             want.stderr.is_empty() && got == String::from_utf8_lossy(&want.stdout),
-            "case {case} {flag} {pattern:?} fold {fold} whole {whole} text {text:?}\ngot {got:?}\nwant {want:?}"
+            "case {case} {flag} {pattern:?} fold {fold} whole {whole} utf8 {utf8} text {text:?}\ngot {got:?}\nwant {want:?}"
         );
     }
     assert!(known > cases / 5, "{known}");

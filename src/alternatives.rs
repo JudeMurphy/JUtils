@@ -74,7 +74,7 @@ pub(crate) fn run(
     let invert = flags.contains('v');
     // Nobody sees discarded lines, so their numbers and text do not matter.
     let count = first || flags.contains('c');
-    let number = !first && flags.contains('n');
+    let number = !count && flags.contains('n');
     // The first hit in the buffer names the next line to look at. A line whose
     // own hits all miss their anchors is passed over as a whole.
     let selected = |text: &[u8]| {

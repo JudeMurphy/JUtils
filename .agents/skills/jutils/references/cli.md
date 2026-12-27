@@ -19,7 +19,7 @@ Use `rg -nF` in a batch for one explicit, unconfigured text file. A standalone p
 
 | Task | Arguments after `jutils` |
 | --- | --- |
-| Match UTF-8 bytes | `grep -n -F 'café' notes` or `grep -nF 'café' notes`. No Unicode normalization. Use standalone grep for invalid UTF-8, NUL bytes or case folding in UTF-8 locales. |
+| Match UTF-8 bytes | `grep -n -F 'café' notes` or `grep -nF 'café' notes`. No Unicode normalization. Files with invalid UTF-8 or NUL bytes go to native grep by themselves. |
 | Locate literal hits | `grep -Fn ERROR report.txt` or `grep -in error report.txt` for a short ASCII term ignoring case |
 | Count whole-line matches | `grep -Fxc 'src/main.rs' paths.txt` |
 | Count records, including an unterminated one | `awk 'END {print NR}' report.txt`. `wc -l` counts newline bytes. |
@@ -38,7 +38,7 @@ A compatible macOS JBash can execute `jutils batch head -n 2 file ::: wc -l file
 
 ## Several patterns, ranges and files
 
-Use `grep -nE '^Error|failed$' FILE` for anchored alternatives, or `grep -F -e abc -e xyz FILE` for literal strings. Use byte order for `grep -viE 'foo|bar' FILE`, `ls -t DIR` and `comm -23 left right`. The two comm inputs should be sorted and newline-terminated. Complex expressions such as `a.*b`, locale-sensitive folding and `ls -ld DIR` need the standalone tool.
+Use `grep -nE '^Error|failed$' FILE` for anchored alternatives, or `grep -F -e abc -e xyz FILE` for literal strings. Use byte order for `grep -viE 'foo|bar' FILE`, `ls -t DIR` and `comm -23 left right`. The two comm inputs should be sorted and newline-terminated. Expressions such as `a.*b` and `-i` work in every locale.
 
 Use `sed -n -e 1,4p -e 3p FILE` or `sed -n '1,4p;3p' FILE` to print line 3 twice. Short positive `head -6 FILE`, `tail -1 FILE`, `wc -l A B` and `shasum -a 256 A B` share the batch, agent and MCP readers. Other hash algorithms delegate.
 
