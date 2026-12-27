@@ -1,4 +1,4 @@
-//! Exact file comparisons and a single unambiguous edit. Decide before writing.
+//! Exact file comparisons, single edits and isolated blank-line deletions. Decide before writing.
 use crate::{
     files::{Outcome, regular_info},
     records::split,
@@ -99,6 +99,12 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Outcome {
         return None;
     }
     let change = edit(&old, &new)?;
+    if !single(&change) {
+        if unified || start != 0 || remaining != 0 || !stable() {
+            return None;
+        }
+        return blank_deletions(&change, out);
+    }
     if start != 0 && lines(change.before) < 4 || remaining != 0 && lines(change.after) < 3 {
         return None;
     }
@@ -215,25 +221,59 @@ fn edit<'a>(a: &'a [u8], b: &'a [u8]) -> Option<Edit<'a>> {
     }
     let (old, after) = a.split_at(a.len() - tail);
     let new = &b[..b.len() - tail];
-    // A matching row inside the edit or across its boundary can give BSD a
-    // different alignment. Leave such cases and large rewrites to native diff.
-    if !old.is_empty() && !new.is_empty() || !after.is_empty() {
-        if old.len() + new.len() > 65536 || lines(old) + lines(new) > 32 {
-            return None;
-        }
-        let first = split(after).next();
-        if split(old).any(|x| Some(x) == first || split(new).any(|y| x == y))
-            || split(new).any(|x| Some(x) == first)
-        {
-            return None;
-        }
-    }
     Some(Edit {
         before,
         old,
         new,
         after,
     })
+}
+
+// With the common ends removed, BSD keeps the earliest matching rows.
+// Accept only complete files with separated, single blank lines removed.
+fn blank_deletions(change: &Edit<'_>, out: &mut impl Write) -> Outcome {
+    if change.after.starts_with(b"\n") {
+        return None;
+    }
+    let mut kept = split(change.new).peekable();
+    let mut deleted = Vec::new();
+    for (i, row) in split(change.old).enumerate() {
+        if kept.next_if_eq(&row).is_none() {
+            if row != b"\n" || deleted.len() == 32 || deleted.last() == Some(&i) {
+                return None;
+            }
+            deleted.push(i + 1);
+        }
+    }
+    if kept.next().is_some() || deleted.len() < 2 {
+        return None;
+    }
+    let prior = lines(change.before);
+    Some(
+        deleted
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(n, i)| writeln!(out, "{}d{}\n< ", prior + i, prior + i - n - 1))
+            .map(|_| 1),
+    )
+}
+
+fn single(change: &Edit<'_>) -> bool {
+    let (old, new, after) = (change.old, change.new, change.after);
+    // A matching row inside the edit or across its boundary can give BSD a
+    // different alignment. Leave such cases and large rewrites to native diff.
+    if !old.is_empty() && !new.is_empty() || !after.is_empty() {
+        if old.len() + new.len() > 65536 || lines(old) + lines(new) > 32 {
+            return false;
+        }
+        let first = split(after).next();
+        if split(old).any(|x| Some(x) == first || split(new).any(|y| x == y))
+            || split(new).any(|x| Some(x) == first)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn lines(data: &[u8]) -> usize {
@@ -305,4 +345,28 @@ impl Edit<'_> {
             rows(out, b"> ", self.new)
         }
     }
+}
+
+#[test]
+fn isolated_deleted_lines_stay_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    std::fs::write(&a, b"a\n\nb\nc\n\n\nd\ne\n\nf\n").unwrap();
+    std::fs::write(&b, b"a\nb\nc\n\nd\ne\nf\n").unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+        run(&[a.to_str().unwrap(), b.to_str().unwrap()], &mut out)
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert_eq!(out, b"2d1\n< \n6d4\n< \n9d6\n< \n");
+
+    // BSD retains the first blank in the last pair even beside a common suffix.
+    std::fs::write(&a, "\n\na\n\n\né\n").unwrap();
+    std::fs::write(&b, "\na\n\né\n").unwrap();
+    out.clear();
+    assert!(run(&[a.to_str().unwrap(), b.to_str().unwrap()], &mut out).is_none());
+    assert!(out.is_empty());
 }
