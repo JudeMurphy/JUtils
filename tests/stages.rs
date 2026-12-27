@@ -290,6 +290,9 @@ fn a_repository_cannot_run_a_program() {
 fn writers_and_program_options_are_refused() {
     let dir = repository();
     let p = dir.path();
+    // Here the option is the text to look for.
+    let r = batch(p, &["rg", "-e", "--pre=cat", "src"]);
+    assert_eq!((r.status.code(), r.stdout.len()), (Some(1), 0), "{r:?}");
     for line in [
         "git commit -m x",
         "git add .",
@@ -315,7 +318,6 @@ fn writers_and_program_options_are_refused() {
         "rg --pre cat x src",
         "rg -z x src",
         "rg -f src/a.rs x",
-        "rg -e --pre=cat src",
         "grep -rnf f2.txt src",
         "grep x -f f2.txt src",
         "grep -rn --null x src",

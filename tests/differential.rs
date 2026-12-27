@@ -351,7 +351,7 @@ fn expect(result: Output, status: i32, bytes: &[u8]) {
 }
 
 #[test]
-fn ripgrep_reads_only_explicit_files() {
+fn ripgrep_answers_files_and_folders_without_ripgrep() {
     let c = Case::new();
     let path = env::var_os("PATH").unwrap();
     let installed = env::split_paths(&path).any(|dir| dir.join("rg").is_file());
@@ -435,21 +435,22 @@ fn ripgrep_reads_only_explicit_files() {
             }
         }
     }
-    for bytes in [
-        b"a\nlater\0".as_slice(),
-        b"\xef\xbb\xbfa",
-        b"\xfe\xffab",
-        b"\xff\xfeab",
-    ] {
+    for bytes in [b"a\nlater\0".as_slice(), b"\xfe\xffab", b"\xff\xfeab"] {
         c.put(bytes);
         expect(c.j(&["batch", "rg", "-nF", "a", "in"]), 2, b"");
     }
+    c.put(b"\xef\xbb\xbfa");
+    expect(c.j(&["batch", "rg", "-nF", "a", "in"]), 0, b"1:a\n");
     c.put(b"a\n");
+    fs::remove_file(&captured).unwrap();
+    expect(c.j(&["batch", "rg", "--files"]), 0, b"in\n");
+    expect(c.j(&["batch", "rg", "-F", "a", "."]), 0, b"./in:a\n");
+    expect(c.j(&["batch", "rg", "a", "in", "."]), 0, b"in:a\n./in:a\n");
     for args in [
-        &["--files"][..],
-        &["-no", "a", "in"],
-        &["-F", "a", "."],
-        &["a", "in", "."],
+        &["-no", "a", "in"][..],
+        &["--pre", "cat", "a", "in"],
+        &["--pre=cat", "a", "."],
+        &["-z", "a", "."],
     ] {
         expect(c.j(&[&["batch", "rg"], args].concat()), 2, b"");
     }

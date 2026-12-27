@@ -1,8 +1,8 @@
-//! Searches in named files with the answers of macOS grep or ripgrep.
+//! Searches in named files with the answers of macOS grep.
 //! None means that nothing was written and the tool itself has to answer.
 use crate::files::{self, Outcome};
-use crate::lines::Syntax;
-use crate::tree::{self, Matcher, Request};
+use crate::lines::{Bounds, Syntax};
+use crate::tree::{self, Request};
 use memchr::{memchr, memchr_iter, memrchr};
 use std::{
     fs::File,
@@ -14,17 +14,17 @@ use std::{
 const FILE_LIMIT: u64 = 2 << 20;
 const TOTAL_LIMIT: usize = 32 << 20;
 
-struct Output {
-    text: Vec<u8>,
-    numbered: bool,
-    before: usize,
-    after: usize,
+pub(crate) struct Output {
+    pub(crate) text: Vec<u8>,
+    pub(crate) numbered: bool,
+    pub(crate) before: usize,
+    pub(crate) after: usize,
 }
 
 impl Output {
-    fn line(&mut self, name: Option<&str>, number: usize, mark: u8, line: &[u8]) {
+    fn line(&mut self, name: Option<&[u8]>, number: usize, mark: u8, line: &[u8]) {
         if let Some(name) = name {
-            self.text.extend_from_slice(name.as_bytes());
+            self.text.extend_from_slice(name);
             self.text.push(mark);
         }
         if self.numbered {
@@ -36,7 +36,7 @@ impl Output {
     }
 
     /// The chosen lines of one file with the lines around them.
-    fn file(&mut self, name: Option<&str>, rows: &[u8], chosen: &[(usize, usize)]) {
+    pub(crate) fn file(&mut self, name: Option<&[u8]>, rows: &[u8], chosen: &[(usize, usize)]) {
         let end = |at: usize| memchr(b'\n', &rows[at..]).map_or(rows.len(), |i| at + i);
         // The first line that is not printed yet, and how many lines are before it.
         let (mut next, mut number) = (0, 0);
@@ -80,11 +80,16 @@ impl Output {
 }
 
 /// Start and end of every line that matches, or of every other line.
-fn choose(matcher: &Matcher, rows: &[u8], invert: bool, first: bool) -> Vec<(usize, usize)> {
+pub(crate) fn choose(
+    find: &dyn Fn(&[u8]) -> Option<usize>,
+    rows: &[u8],
+    invert: bool,
+    first: bool,
+) -> Vec<(usize, usize)> {
     let mut chosen = Vec::new();
     let mut at = 0;
     while at < rows.len() && !(first && !chosen.is_empty()) {
-        let hit = matcher.find(&rows[at..]).map(|i| {
+        let hit = find(&rows[at..]).map(|i| {
             let start = memrchr(b'\n', &rows[at..at + i]).map_or(at, |i| at + i + 1);
             let end = memchr(b'\n', &rows[at + i..]).map_or(rows.len(), |n| at + i + n);
             (start, end)
@@ -104,36 +109,17 @@ fn choose(matcher: &Matcher, rows: &[u8], invert: bool, first: bool) -> Vec<(usi
     chosen
 }
 
-/// With `utf8` grep reads characters. ripgrep always does.
-pub(crate) fn run(tool: &str, args: &[&str], utf8: bool, out: &mut impl Write) -> Outcome {
-    let rg = match tool {
-        "grep" => false,
-        "rg" => true,
-        _ => return None,
-    };
+/// With `utf8` grep reads characters.
+pub(crate) fn run(args: &[&str], utf8: bool, out: &mut impl Write) -> Outcome {
     let (short, long, mut paths) = tree::words(args)?;
-    let known = if rg {
-        "nlciIvHFxeABC"
-    } else {
-        "nlciIvHFxeABChEGas"
-    };
     let given = |c| short.iter().any(|&(flag, _)| flag == c);
-    let own = long.contains(&"--no-config");
-    if short.iter().any(|&(c, _)| !known.contains(c))
-        || long.iter().any(|&word| match word {
-            "--color=never" => false,
-            "--no-config" | "--no-heading" => !rg,
-            _ => true,
-        })
+    if short
+        .iter()
+        .any(|&(c, _)| !"nlciIvHFxeABChEGas".contains(c))
+        || long.iter().any(|&word| word != "--color=never")
         || given('l') && given('c')
-        || given('H') && given(if rg { 'I' } else { 'h' })
-        || std::env::var_os(if rg {
-            "RIPGREP_CONFIG_PATH"
-        } else {
-            "GREP_OPTIONS"
-        })
-        .is_some()
-            && !own
+        || given('H') && given('h')
+        || std::env::var_os("GREP_OPTIONS").is_some()
     {
         return None;
     }
@@ -143,7 +129,7 @@ pub(crate) fn run(tool: &str, args: &[&str], utf8: bool, out: &mut impl Write) -
         'G' => Some(Syntax::Basic),
         _ => None,
     });
-    let syntax = syntax.unwrap_or(if rg { Syntax::Ripgrep } else { Syntax::Basic });
+    let syntax = syntax.unwrap_or(Syntax::Basic);
     let mut patterns: Vec<_> = short.iter().filter(|(c, _)| *c == 'e').collect();
     let first;
     if patterns.is_empty() {
@@ -154,31 +140,26 @@ pub(crate) fn run(tool: &str, args: &[&str], utf8: bool, out: &mut impl Write) -
         patterns.push(&first);
     }
     let patterns: Vec<&str> = patterns.iter().map(|(_, text)| *text).collect();
-    if paths.is_empty()
-        || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096
-        || rg && !patterns.iter().all(|p| p.is_ascii())
-    {
+    if paths.is_empty() || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096 {
         return None;
     }
-    // grep takes the last of these options, ripgrep the more exact one.
+    // The last of these options counts.
     let context = |side: char| {
-        let last = |test: &dyn Fn(char) -> bool| {
-            let found = short.iter().rev().find(|(c, _)| test(*c));
-            found.map(|(_, count)| count.parse::<usize>())
-        };
-        let count = if rg {
-            last(&|c| c == side).or_else(|| last(&|c| c == 'C'))
-        } else {
-            last(&|c| c == side || c == 'C')
-        };
-        count.unwrap_or(Ok(0)).ok().filter(|&n| n <= 1 << 20)
+        let last = short.iter().rev().find(|(c, _)| *c == side || *c == 'C');
+        let count = last.map_or(Ok(0), |(_, count)| count.parse::<usize>());
+        count.ok().filter(|&n| n <= 1 << 20)
     };
     let (before, after) = (context('B')?, context('A')?);
-    let matcher = Request::matcher(&patterns, syntax, given('i'), given('x'), utf8 && !rg)?;
+    let bounds = if given('x') {
+        Bounds::Line
+    } else {
+        Bounds::Open
+    };
+    let matcher = Request::matcher(&patterns, syntax, given('i'), bounds, utf8)?;
     // Neither tool searches the file that it writes.
     let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
     let target = File::from(target).metadata().ok()?;
-    let hidden = given(if rg { 'I' } else { 'h' });
+    let hidden = given('h');
     let names = !hidden && (given('H') || paths.len() > 1);
     let mut output = Output {
         text: Vec::new(),
@@ -200,18 +181,14 @@ pub(crate) fn run(tool: &str, args: &[&str], utf8: bool, out: &mut impl Write) -
         if rows.len() as u64 > FILE_LIMIT || memchr(0, &rows).is_some() {
             return None;
         }
-        // ripgrep reads characters, removes a mark at the start and has more letters and spaces.
-        if (rg || utf8)
+        if utf8
             && !rows.is_ascii()
-            && (rg && matcher.only_ascii()
-                || matcher.doubtful(&rows)
-                || rg && rows.starts_with(b"\xef\xbb\xbf")
-                || std::str::from_utf8(&rows).is_err())
+            && (matcher.doubtful(&rows) || std::str::from_utf8(&rows).is_err())
         {
             return None;
         }
         let name = names.then_some(path);
-        let chosen = choose(&matcher, &rows, given('v'), given('l'));
+        let chosen = choose(&|rows| matcher.find(rows), &rows, given('v'), given('l'));
         if !chosen.is_empty() {
             code = 0;
         }
@@ -220,15 +197,12 @@ pub(crate) fn run(tool: &str, args: &[&str], utf8: bool, out: &mut impl Write) -
                 writeln!(output.text, "{path}").ok()?;
             }
         } else if given('c') {
-            if rg && chosen.is_empty() {
-                continue;
-            }
             if let Some(name) = name {
                 write!(output.text, "{name}:").ok()?;
             }
             writeln!(output.text, "{}", chosen.len()).ok()?;
         } else {
-            output.file(name, &rows, &chosen);
+            output.file(name.map(str::as_bytes), &rows, &chosen);
         }
         if output.text.len() > TOTAL_LIMIT {
             return None;
@@ -310,7 +284,12 @@ fn named_searches_answer_like_grep_and_ripgrep() {
     let mut run_as = |rg: bool, utf8: bool, args: &[String]| {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut got = Vec::new();
-        let Some(code) = run(if rg { "rg" } else { "grep" }, &args, utf8, &mut got) else {
+        let code = if rg {
+            crate::folders::run(&args, true, &mut got)
+        } else {
+            run(&args, utf8, &mut got)
+        };
+        let Some(code) = code else {
             return;
         };
         own[usize::from(rg) + 2 * usize::from(utf8)] += 1;

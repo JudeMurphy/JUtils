@@ -1,0 +1,883 @@
+//! Folder searches with the answers of ripgrep, without starting it.
+//! None means that nothing was written and ripgrep itself has to answer.
+use crate::files::Outcome;
+use crate::lines::{Bounds, Syntax};
+use crate::named::{Output, choose};
+use crate::rules::{Choice, Level, Present, Rules};
+use crate::tree::{Matcher, Request};
+use memchr::{memchr, memrchr};
+use regex::bytes::{Regex, RegexBuilder};
+use std::{
+    ffi::{CStr, CString},
+    fs::File,
+    io::{self, Read, Seek, Write},
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd, RawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
+    },
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::Scope,
+    time::{Duration, Instant},
+};
+
+/// Larger files and answers go to ripgrep, which streams them.
+const FILE_LIMIT: usize = 64 << 20;
+const TOTAL_LIMIT: usize = 64 << 20;
+/// ripgrep reads folders in pieces of this size and stops before the piece with a NUL.
+const PIECE: usize = 64 << 10;
+/// From this size on ripgrep's engine is worth its start.
+const LARGE: usize = 1 << 20;
+/// Files that a thread takes at a time. Threads in one folder wait for each other.
+const GROUP: usize = 128;
+
+#[derive(Default)]
+struct Ask<'a> {
+    patterns: Vec<&'a str>,
+    paths: Vec<&'a str>,
+    globs: Rules,
+    fixed: bool,
+    fold: bool,
+    word: bool,
+    whole: bool,
+    invert: bool,
+    number: bool,
+    list: bool,
+    count: bool,
+    /// Only the names of the files that would be searched.
+    files: bool,
+    hidden: bool,
+    all: bool,
+    names: Option<bool>,
+    around: usize,
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+impl<'a> Ask<'a> {
+    fn new(args: &[&'a str]) -> Option<Self> {
+        let mut ask = Self::default();
+        let mut config = std::env::var_os("RIPGREP_CONFIG_PATH").is_some();
+        let mut unrestricted = 0;
+        let mut rest = args.iter().copied();
+        while let Some(word) = rest.next() {
+            if word == "--" {
+                ask.paths.extend(rest);
+                break;
+            }
+            if let Some(long) = word.strip_prefix("--") {
+                let (name, value) = match long.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (long, None),
+                };
+                let letter = match name {
+                    "regexp" => 'e',
+                    "glob" => 'g',
+                    "after-context" => 'A',
+                    "before-context" => 'B',
+                    "context" => 'C',
+                    "threads" => 'j',
+                    "color" | "sort" => {
+                        let value = value.or_else(|| rest.next())?;
+                        // The order of the paths is always the sorted one.
+                        if value != if name == "color" { "never" } else { "path" } {
+                            return None;
+                        }
+                        continue;
+                    }
+                    _ if value.is_some() => return None,
+                    "line-number" => 'n',
+                    "no-line-number" => 'N',
+                    "files-with-matches" => 'l',
+                    "count" => 'c',
+                    "ignore-case" => 'i',
+                    "case-sensitive" => 's',
+                    "invert-match" => 'v',
+                    "line-regexp" => 'x',
+                    "word-regexp" => 'w',
+                    "fixed-strings" => 'F',
+                    "with-filename" => 'H',
+                    "no-filename" => 'I',
+                    "hidden" => '.',
+                    "no-ignore" => {
+                        ask.all = true;
+                        continue;
+                    }
+                    "files" => {
+                        ask.files = true;
+                        continue;
+                    }
+                    "no-config" => {
+                        config = false;
+                        continue;
+                    }
+                    "no-heading" => continue,
+                    _ => return None,
+                };
+                if "egABCj".contains(letter) {
+                    ask.value(letter, value.or_else(|| rest.next())?)?;
+                } else {
+                    ask.flag(letter)?;
+                }
+                continue;
+            }
+            let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+                ask.paths.push(word);
+                continue;
+            };
+            for (i, letter) in flags.char_indices() {
+                if "egABCj".contains(letter) {
+                    let value = &flags[i + 1..];
+                    let value = value.strip_prefix('=').unwrap_or(value);
+                    let given = i + 1 < flags.len();
+                    ask.value(letter, if given { value } else { rest.next()? })?;
+                    break;
+                }
+                if letter == 'u' {
+                    unrestricted += 1;
+                    ask.all = true;
+                    ask.hidden |= unrestricted == 2;
+                    continue;
+                }
+                ask.flag(letter)?;
+            }
+        }
+        if !ask.files && ask.patterns.is_empty() {
+            if ask.paths.is_empty() {
+                return None;
+            }
+            ask.patterns.push(ask.paths.remove(0));
+        }
+        let odd = config
+            || unrestricted > 2
+            || ask.list && ask.count
+            || ask.word && ask.whole
+            || ask.files && (ask.list || ask.count || !ask.patterns.is_empty())
+            || ask.paths.iter().any(|path| path.is_empty() || *path == "-")
+            || ask.patterns.iter().map(|p| p.len()).sum::<usize>() > 4096;
+        (!odd).then_some(ask)
+    }
+
+    fn flag(&mut self, letter: char) -> Option<()> {
+        match letter {
+            'n' => self.number = true,
+            'N' => self.number = false,
+            'l' => self.list = true,
+            'c' => self.count = true,
+            'i' => self.fold = true,
+            's' => self.fold = false,
+            'v' => self.invert = true,
+            'x' => self.whole = true,
+            'w' => self.word = true,
+            'F' => self.fixed = true,
+            'H' => self.names = Some(true),
+            'I' => self.names = Some(false),
+            '.' => self.hidden = true,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn value(&mut self, letter: char, value: &'a str) -> Option<()> {
+        let count = || value.parse().ok().filter(|&n: &usize| n <= 1 << 20);
+        match letter {
+            'e' => self.patterns.push(value),
+            'g' => self.globs.add(value)?,
+            'A' => self.after = Some(count()?),
+            'B' => self.before = Some(count()?),
+            'C' => self.around = count()?,
+            // The answer does not depend on the number of threads.
+            _ => drop(count()?),
+        }
+        Some(())
+    }
+}
+
+struct Judge<'a> {
+    /// The fast way for plain text and for ASCII lines.
+    matcher: Option<Matcher<'a>>,
+    /// ripgrep's own engine for everything else.
+    exact: OnceLock<Option<Regex>>,
+    source: String,
+    fold: bool,
+}
+
+impl<'a> Judge<'a> {
+    fn new(ask: &Ask<'a>) -> Option<Self> {
+        let (bounds, sides) = match (ask.word, ask.whole) {
+            (true, _) => (Bounds::Word, [r"\b{start-half}", r"\b{end-half}"]),
+            (_, true) => (Bounds::Line, ["^", "$"]),
+            _ => (Bounds::Open, ["", ""]),
+        };
+        let (syntax, parts): (_, Vec<_>) = if ask.fixed {
+            let escaped = ask.patterns.iter().map(|p| regex::escape(p));
+            (Syntax::Fixed, escaped.collect())
+        } else {
+            let given = ask.patterns.iter().map(|&p| p.to_owned());
+            (Syntax::Ripgrep, given.collect())
+        };
+        // The other case of such a letter can have other bytes, or be an ASCII letter.
+        let plain = !ask.fold || ask.patterns.iter().all(|p| p.is_ascii());
+        let judge = Self {
+            matcher: plain
+                .then(|| Request::matcher(&ask.patterns, syntax, ask.fold, bounds, false))
+                .flatten(),
+            exact: OnceLock::new(),
+            source: format!("{}(?:(?:{})){}", sides[0], parts.join(")|(?:"), sides[1]),
+            fold: ask.fold,
+        };
+        if judge.matcher.is_none() {
+            // Line ends, the ends of the text and most flags mean something else in ripgrep.
+            let odd = |p: &&str| {
+                let flags = p
+                    .split("(?")
+                    .skip(1)
+                    .any(|rest| !rest.starts_with([':', 'i']));
+                flags
+                    || ["\n", "\0", r"\n", r"\x", r"\u", r"\U", r"\A", r"\z"]
+                        .iter()
+                        .any(|s| p.contains(s))
+            };
+            if ask.patterns.iter().any(odd) {
+                return None;
+            }
+            judge.exact()?;
+        }
+        Some(judge)
+    }
+
+    fn exact(&self) -> Option<&Regex> {
+        let build = || {
+            RegexBuilder::new(&self.source)
+                .case_insensitive(self.fold)
+                .multi_line(true)
+                .build()
+                .ok()
+        };
+        self.exact.get_or_init(build).as_ref()
+    }
+
+    /// The chosen lines. None if ripgrep's syntax does not take the pattern.
+    fn lines(&self, rows: &[u8], invert: bool, first: bool) -> Option<Vec<(usize, usize)>> {
+        let sure = match &self.matcher {
+            Some(Matcher::Text(..)) => true,
+            Some(Matcher::Lines(lines)) => {
+                if !invert && !lines.possible(rows, self.fold) {
+                    return Some(Vec::new());
+                }
+                rows.len() < LARGE
+                    && (rows.is_ascii() || !lines.only_ascii && std::str::from_utf8(rows).is_ok())
+            }
+            None => false,
+        };
+        if sure && let Some(matcher) = &self.matcher {
+            return Some(choose(&|rows| matcher.find(rows), rows, invert, first));
+        }
+        let exact = self.exact()?;
+        let find = |rows: &[u8]| {
+            let mut at = 0;
+            while at < rows.len() {
+                let hit = exact.find(&rows[at..])?;
+                let start = memrchr(b'\n', &rows[at..at + hit.start()]).map_or(at, |i| at + i + 1);
+                if start == rows.len() {
+                    return None;
+                }
+                let end = memchr(b'\n', &rows[start..]).map_or(rows.len(), |i| start + i);
+                // A match that goes on in the next line does not count.
+                if at + hit.end() <= end || exact.is_match(&rows[start..end]) {
+                    return Some(start);
+                }
+                at = end + 1;
+            }
+            None
+        };
+        Some(choose(&find, rows, invert, first))
+    }
+}
+
+/// An open folder with the names of its files.
+struct Folder {
+    stream: *mut libc::DIR,
+    shown: Vec<u8>,
+    root: usize,
+}
+// SAFETY: the stream is read by one thread before it is shared. Then only its descriptor counts.
+unsafe impl Send for Folder {}
+// SAFETY: see above.
+unsafe impl Sync for Folder {}
+
+impl Folder {
+    fn file(&self, name: &CStr) -> Option<File> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: the stream is open for as long as this value lives.
+        let fd = unsafe { libc::openat(libc::dirfd(self.stream), name.as_ptr(), flags) };
+        // SAFETY: a new descriptor belongs to nobody else.
+        (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // SAFETY: opened by fdopendir and closed only here.
+        unsafe { libc::closedir(self.stream) };
+    }
+}
+
+enum Task {
+    Folder {
+        path: Vec<u8>,
+        shown: Vec<u8>,
+        level: Option<Arc<Level>>,
+        root: usize,
+    },
+    Files(Arc<Folder>, Vec<CString>),
+}
+
+#[derive(Default)]
+struct Queue {
+    tasks: Vec<Task>,
+    busy: usize,
+    waiting: usize,
+    threads: usize,
+}
+
+struct Found {
+    root: usize,
+    shown: Vec<u8>,
+    text: Vec<u8>,
+}
+
+struct Search<'a> {
+    ask: &'a Ask<'a>,
+    judge: Option<Judge<'a>>,
+    choice: Choice,
+    names: bool,
+    /// Device and number of the file that takes the answer.
+    target: Option<(u64, u64)>,
+    limit: usize,
+    queue: Mutex<Queue>,
+    more: Condvar,
+    failed: AtomicBool,
+    /// ripgrep explains itself when its filters leave nothing in the current folder.
+    searched: AtomicBool,
+    size: AtomicUsize,
+    found: Mutex<Vec<Found>>,
+}
+
+impl<'a> Search<'a> {
+    fn work<'s>(&'s self, scope: &'s Scope<'s, '_>) {
+        let mut found = Vec::new();
+        let mut buffer = Vec::new();
+        while let Some(task) = self.next() {
+            let done = match task {
+                Task::Folder {
+                    path,
+                    shown,
+                    level,
+                    root,
+                } => self.folder(scope, path, shown, level, root, &mut found),
+                Task::Files(folder, names) => names
+                    .iter()
+                    .try_for_each(|name| self.member(&folder, name, &mut buffer, &mut found)),
+            };
+            if done.is_none() {
+                self.failed.store(true, Ordering::Relaxed);
+            }
+            let mut queue = self.queue.lock().unwrap();
+            queue.busy -= 1;
+            if queue.busy == 0 && queue.tasks.is_empty() || done.is_none() {
+                self.more.notify_all();
+            }
+        }
+        self.found.lock().unwrap().append(&mut found);
+    }
+
+    fn next(&self) -> Option<Task> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if self.failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(task) = queue.tasks.pop() {
+                queue.busy += 1;
+                return Some(task);
+            }
+            if queue.busy == 0 {
+                return None;
+            }
+            queue.waiting += 1;
+            queue = self.more.wait(queue).unwrap();
+            queue.waiting -= 1;
+        }
+    }
+
+    fn give<'s>(&'s self, scope: &'s Scope<'s, '_>, tasks: Vec<Task>) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.tasks.extend(tasks);
+        // The thread that gives takes one of them itself.
+        let free = queue.tasks.len().saturating_sub(1);
+        for _ in 0..free.min(queue.waiting) {
+            self.more.notify_one();
+        }
+        for _ in queue.waiting..free.min(queue.waiting + self.limit - queue.threads) {
+            queue.threads += 1;
+            scope.spawn(|| self.work(scope));
+        }
+    }
+
+    /// Both paths end with a slash, the shown one can be empty.
+    fn folder<'s>(
+        &'s self,
+        scope: &'s Scope<'s, '_>,
+        mut path: Vec<u8>,
+        mut shown: Vec<u8>,
+        level: Option<Arc<Level>>,
+        root: usize,
+        found: &mut Vec<Found>,
+    ) -> Option<()> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let name = CString::new(&path[..path.len().max(2) - 1]).ok()?;
+        // SAFETY: the name ends with NUL.
+        let fd = unsafe { libc::open(name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the descriptor is a folder, the stream takes it over.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            // SAFETY: nobody took the descriptor.
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let folder = Folder {
+            stream,
+            shown: shown.clone(),
+            root,
+        };
+        let mut present = Present::default();
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: errno tells the end from an error. The entry is copied before the next call.
+            let (name, kind) = unsafe {
+                *libc::__error() = 0;
+                let entry = libc::readdir(folder.stream);
+                if entry.is_null() {
+                    if *libc::__error() != 0 {
+                        return None;
+                    }
+                    break;
+                }
+                (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type)
+            };
+            let bytes = name.to_bytes();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            present.note(bytes);
+            match kind {
+                libc::DT_DIR | libc::DT_REG => {
+                    entries.push((name.to_owned(), kind == libc::DT_DIR));
+                }
+                libc::DT_UNKNOWN => return None,
+                _ => {}
+            }
+        }
+        let level = if self.ask.all {
+            None
+        } else {
+            let place = Path::new(std::ffi::OsStr::from_bytes(&path));
+            Some(Level::below(level, place, present)?)
+        };
+        let (long, short) = (path.len(), shown.len());
+        let mut names = Vec::new();
+        let mut tasks = Vec::new();
+        for (name, inner) in entries {
+            path.extend_from_slice(name.to_bytes());
+            shown.extend_from_slice(name.to_bytes());
+            if self.choice.wants(level.as_deref(), &path, &shown, inner) {
+                if inner {
+                    path.push(b'/');
+                    shown.push(b'/');
+                    tasks.push(Task::Folder {
+                        path: path.clone(),
+                        shown: shown.clone(),
+                        level: level.clone(),
+                        root,
+                    });
+                } else if self.ask.files {
+                    found.push(Found {
+                        root,
+                        shown: shown.clone(),
+                        text: Vec::new(),
+                    });
+                } else {
+                    self.searched.store(true, Ordering::Relaxed);
+                    names.push(name);
+                }
+            }
+            path.truncate(long);
+            shown.truncate(short);
+        }
+        let folder = Arc::new(folder);
+        while !names.is_empty() {
+            let rest = names.split_off(names.len().min(GROUP));
+            tasks.push(Task::Files(folder.clone(), names));
+            names = rest;
+        }
+        self.give(scope, tasks);
+        Some(())
+    }
+
+    fn member(
+        &self,
+        folder: &Folder,
+        name: &CStr,
+        buffer: &mut Vec<u8>,
+        found: &mut Vec<Found>,
+    ) -> Option<()> {
+        let mut file = folder.file(name)?;
+        if self.is_target(&file)? {
+            return Some(());
+        }
+        let size = read(&mut file, buffer)?;
+        drop(file);
+        let shown = || [&folder.shown[..], name.to_bytes()].concat();
+        if let Some(text) = self.text(&buffer[..size], &shown, false)? {
+            self.keep(folder.root, shown(), text, found)?;
+        }
+        Some(())
+    }
+
+    fn is_target(&self, file: &File) -> Option<bool> {
+        let Some(target) = self.target else {
+            return Some(false);
+        };
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()) == target)
+    }
+
+    fn keep(
+        &self,
+        root: usize,
+        shown: Vec<u8>,
+        text: Vec<u8>,
+        found: &mut Vec<Found>,
+    ) -> Option<()> {
+        let size = shown.len() + text.len();
+        let before = self.size.fetch_add(size, Ordering::Relaxed);
+        found.push(Found { root, shown, text });
+        (before + size <= TOTAL_LIMIT).then_some(())
+    }
+
+    /// The answer for one file, or nothing when no line was chosen.
+    fn text(
+        &self,
+        rows: &[u8],
+        shown: &dyn Fn() -> Vec<u8>,
+        given: bool,
+    ) -> Option<Option<Vec<u8>>> {
+        let judge = self.judge.as_ref()?;
+        // Text in two bytes per character is translated by ripgrep.
+        if rows.starts_with(b"\xff\xfe") || rows.starts_with(b"\xfe\xff") {
+            return None;
+        }
+        let mark = rows.starts_with(b"\xef\xbb\xbf");
+        let mut rows = if mark { &rows[3..] } else { rows };
+        let mut warning = None;
+        if let Some(nul) = memchr(0, rows) {
+            if given {
+                return None;
+            }
+            // Only whole lines of the pieces before the one with the NUL are searched.
+            // The first three bytes are a piece if a line ends there, ripgrep looks for a mark.
+            let mut whole = match memrchr(b'\n', &rows[..rows.len().min(3)]) {
+                Some(end) if nul > 2 => end + 1,
+                _ => 0,
+            };
+            while whole + PIECE <= nul {
+                whole += memrchr(b'\n', &rows[whole..whole + PIECE]).map(|i| i + 1)?;
+            }
+            rows = &rows[..whole];
+            if self.ask.count || judge.lines(rows, self.ask.invert, true)?.is_empty() {
+                return Some(None);
+            }
+            if self.ask.list && !self.ask.invert {
+                return Some(Some(Vec::new()));
+            }
+            if mark || self.ask.list || self.before() + self.after() > 0 {
+                return None;
+            }
+            warning = Some(nul);
+        }
+        let ask = self.ask;
+        let chosen = judge.lines(rows, ask.invert, ask.list)?;
+        if chosen.is_empty() {
+            return Some(None);
+        }
+        if ask.list {
+            return Some(Some(Vec::new()));
+        }
+        if ask.count {
+            return Some(Some(format!("{}\n", chosen.len()).into_bytes()));
+        }
+        let shown = shown();
+        let name = self.names.then_some(&shown[..]);
+        let mut output = Output {
+            text: Vec::new(),
+            numbered: ask.number,
+            before: self.before(),
+            after: self.after(),
+        };
+        output.file(name, rows, &chosen);
+        if let Some(nul) = warning {
+            if let Some(name) = name {
+                output.text.extend_from_slice(name);
+                output.text.extend_from_slice(b": ");
+            }
+            let note = "WARNING: stopped searching binary file after match";
+            writeln!(
+                output.text,
+                "{note} (found \"\\0\" byte around offset {nul})"
+            )
+            .ok()?;
+        }
+        Some(Some(output.text))
+    }
+
+    fn before(&self) -> usize {
+        self.ask.before.unwrap_or(self.ask.around)
+    }
+    fn after(&self) -> usize {
+        self.ask.after.unwrap_or(self.ask.around)
+    }
+}
+
+fn read(file: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
+    if buffer.len() < PIECE {
+        buffer.resize(PIECE, 0);
+    }
+    // A regular file gives everything that fits.
+    let size = file.read(buffer).ok()?;
+    if size < buffer.len() {
+        return Some(size);
+    }
+    if file.metadata().ok()?.len() > FILE_LIMIT as u64 {
+        return None;
+    }
+    file.read_to_end(buffer).ok()?;
+    Some(buffer.len())
+}
+
+/// The whole input of a pipe. None when it takes a break or does not end soon.
+fn drain(input: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
+    let start = Instant::now();
+    buffer.clear();
+    loop {
+        let mut ready = libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll gets one valid entry.
+        if unsafe { libc::poll(&mut ready, 1, 50) } < 1 {
+            return None;
+        }
+        let size = buffer.len();
+        buffer.resize(size + PIECE, 0);
+        let more = input.read(&mut buffer[size..]);
+        buffer.truncate(size + *more.as_ref().unwrap_or(&0));
+        let more = more.ok()?;
+        if more == 0 {
+            return Some(buffer.len());
+        }
+        if buffer.len() > FILE_LIMIT || start.elapsed() > Duration::from_millis(200) {
+            return None;
+        }
+    }
+}
+
+/// ripgrep goes on with what was already read and with the rest as it comes.
+fn hand_over(args: &[&str], taken: &[u8], mut input: File) -> io::Result<u8> {
+    let mut rg = Command::new("rg")
+        .args(crate::stages::rg_threads())
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut to) = rg.stdin.take() {
+        // ripgrep can end before its input does.
+        let _ = to
+            .write_all(taken)
+            .and_then(|()| io::copy(&mut input, &mut to));
+    }
+    let status = rg.wait()?;
+    let signal = status.signal().unwrap_or_default();
+    Ok(status.code().unwrap_or(128 + signal) as u8)
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Nothing waits at this input, so ripgrep would search the current folder.
+pub(crate) fn quiet(fd: RawFd) -> bool {
+    let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat fills the value when it succeeds.
+    let mode = unsafe {
+        if libc::fstat(fd, meta.as_mut_ptr()) != 0 {
+            return false;
+        }
+        meta.assume_init().st_mode & libc::S_IFMT
+    };
+    !matches!(mode, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK)
+}
+
+pub(crate) fn run(args: &[&str], quiet: bool, out: &mut impl Write) -> Outcome {
+    let mut ask = Ask::new(args)?;
+    let globs = std::mem::take(&mut ask.globs);
+    let piped = ask.paths.is_empty() && !quiet && !ask.files;
+    let roots = if piped {
+        Vec::new()
+    } else if ask.paths.is_empty() {
+        vec!["."]
+    } else {
+        ask.paths.clone()
+    };
+    let current = std::env::current_dir().ok()?;
+    let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
+    let target = File::from(target).metadata().ok()?;
+    let mut search = Search {
+        judge: if ask.files {
+            None
+        } else {
+            Some(Judge::new(&ask)?)
+        },
+        choice: Choice::new(globs, ask.hidden, ask.all, &current)?,
+        names: ask.names.unwrap_or(roots.len() > 1),
+        ask: &ask,
+        target: target.is_file().then(|| (target.dev(), target.ino())),
+        // macOS opens files one after the other, so more threads cost more than they bring.
+        limit: cores().min(if crate::stages::rg_threads().is_some() {
+            5
+        } else {
+            6
+        }),
+        queue: Mutex::default(),
+        more: Condvar::new(),
+        failed: AtomicBool::new(false),
+        searched: AtomicBool::new(false),
+        size: AtomicUsize::new(0),
+        found: Mutex::default(),
+    };
+    let mut tasks = Vec::new();
+    let mut files = Vec::new();
+    for (root, &path) in roots.iter().enumerate() {
+        // ripgrep compares such paths with the rules in its own way.
+        if path.starts_with("././") || path == "./." || path.contains("//") {
+            return None;
+        }
+        let mut meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.is_symlink() {
+            meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+        }
+        if meta.is_file() {
+            files.push((root, path));
+            continue;
+        }
+        if !meta.is_dir() || crate::files::on_devfs(&meta)? {
+            return None;
+        }
+        search.names = ask.names.unwrap_or(true);
+        let place = std::fs::canonicalize(path).ok()?;
+        let level = if ask.all {
+            None
+        } else {
+            search.choice.above(&place)?
+        };
+        let slash = |mut path: Vec<u8>| {
+            if path.last() != Some(&b'/') {
+                path.push(b'/');
+            }
+            path
+        };
+        tasks.push(Task::Folder {
+            path: slash(place.as_os_str().as_bytes().to_vec()),
+            shown: if ask.paths.is_empty() {
+                Vec::new()
+            } else {
+                slash(path.as_bytes().to_vec())
+            },
+            level,
+            root,
+        });
+    }
+    let mut buffer = Vec::new();
+    let mut given = Vec::new();
+    if piped {
+        let shown = || b"<stdin>".to_vec();
+        let mut input = File::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
+        let place = input.stream_position().ok();
+        let size = match place {
+            Some(_) => read(&mut input, &mut buffer),
+            None => drain(&mut input, &mut buffer),
+        };
+        let text = size.and_then(|size| search.text(&buffer[..size], &shown, true));
+        match (text, place) {
+            (Some(Some(text)), _) => search.keep(0, shown(), text, &mut given)?,
+            (Some(None), _) => {}
+            (None, Some(place)) => {
+                input.seek(io::SeekFrom::Start(place)).ok()?;
+                return None;
+            }
+            (None, None) => return Some(hand_over(args, &buffer, input)),
+        }
+    }
+    for (root, path) in files {
+        let shown = || path.as_bytes().to_vec();
+        let mut text = Some(Vec::new());
+        if !ask.files {
+            let (mut file, _) = crate::files::regular_info(path)?;
+            if search.is_target(&file)? {
+                return None;
+            }
+            let size = read(&mut file, &mut buffer)?;
+            text = search.text(&buffer[..size], &shown, true)?;
+        }
+        if let Some(text) = text {
+            search.keep(root, shown(), text, &mut given)?;
+        }
+    }
+    search.queue.get_mut().unwrap().tasks = tasks;
+    search.queue.get_mut().unwrap().threads = 1;
+    std::thread::scope(|scope| search.work(scope));
+    let nothing = ask.paths.is_empty() && !piped && !ask.files && !search.searched.into_inner();
+    if nothing || search.failed.into_inner() {
+        return None;
+    }
+    let mut found = search.found.into_inner().unwrap();
+    found.append(&mut given);
+    // Folder by folder, as ripgrep sorts.
+    let key = |shown: &[u8]| -> Vec<u8> {
+        let slash = |&b: &u8| if b == b'/' { 0 } else { b };
+        shown.iter().map(slash).collect()
+    };
+    found.sort_by_cached_key(|found| (found.root, key(&found.shown)));
+    let around = ask.before.unwrap_or(ask.around) + ask.after.unwrap_or(ask.around) > 0;
+    let plain = ask.list || ask.files;
+    let mut write = || {
+        for (i, found) in found.iter().enumerate() {
+            if plain || ask.count && search.names {
+                out.write_all(&found.shown)?;
+                out.write_all(if plain { b"\n" } else { b":" })?;
+            } else if around && i > 0 && !ask.count {
+                out.write_all(b"--\n")?;
+            }
+            out.write_all(&found.text)?;
+        }
+        Ok(u8::from(found.is_empty()))
+    };
+    Some(write())
+}

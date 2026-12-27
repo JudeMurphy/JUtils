@@ -390,6 +390,42 @@ The first four timings are median launch and empty-file copy times in millisecon
 
 [Files and processes](../bench/m4-agents.csv) · [Tools and workflows](../bench/m4-tools.csv) · [Path checks](../bench/m4-navigation.csv) · [Recursive discovery](../bench/m4-discovery.csv) · [Numbered output](../bench/m4-numbered.csv) · [Counts and excerpts](../bench/m4-counts.csv) · [Filters and paths](../bench/m4-selectors.csv) · [Record excerpts](../bench/m4-excerpts.csv) · [Lookups](../bench/m4-lookups.csv) · [Record lengths](../bench/m4-lengths.csv) · [Byte totals by size](../bench/m4-length-scale.csv) · [Directories](../bench/m4-directories.csv) · [Stress tests](../bench/m4-dense.csv) · [Streaming counts](../bench/m4-stream.csv) · [Startup](../bench/m4-counts-startup.csv)
 
+### Every kind of search against ripgrep
+
+`jutils rg` against ripgrep 16.0.0, 31 rounds each in random order, on a Mac busy with other work (load 65 on 32 cores). Every answer had the same lines and exit code. CPU is user plus system time in milliseconds. Won means a 5% better median and ahead in at least 22 rounds. Of 27 cases JUtils won 14, 13 are ties and none is lost.
+
+| Search | JUtils ms (CPU) | ripgrep ms (CPU) | JUtils ahead | |
+|---|---:|---:|---:|---|
+| 128 files, rare word | 12.5 (8) | 15.7 (21) | 27 of 31 | won |
+| 4,096 files, rare word | 99.9 (327) | 105.8 (513) | 17 of 31 | tie |
+| 4,096 files, no hit | 117.9 (274) | 122.2 (433) | 20 of 31 | tie |
+| 4,096 files, pattern | 109.6 (290) | 103.2 (434) | 15 of 31 | tie |
+| 4,096 files, hidden and ignored too | 94.2 (273) | 115.0 (427) | 20 of 31 | tie |
+| 20,480 files, rare word | 786.3 (2598) | 1017.5 (7631) | 20 of 31 | tie |
+| 20,480 files, `-g '*.ts' -l` | 470.1 (1979) | 819.6 (6134) | 28 of 31 | won |
+| project, rare word | 120.2 (460) | 170.8 (1528) | 24 of 31 | won |
+| project, common word | 119.3 (435) | 118.0 (690) | 19 of 31 | tie |
+| project, `-i` | 117.6 (458) | 124.3 (754) | 25 of 31 | won |
+| project, `-w` | 138.3 (477) | 129.8 (726) | 18 of 31 | tie |
+| project, `-l` | 120.1 (456) | 228.2 (1404) | 30 of 31 | won |
+| project, `-c` | 84.6 (313) | 177.0 (1107) | 31 of 31 | won |
+| project, `-C2` | 86.4 (328) | 93.9 (540) | 22 of 31 | won |
+| project, pattern | 81.0 (308) | 86.8 (492) | 26 of 31 | won |
+| project, three words | 79.5 (301) | 83.5 (492) | 21 of 31 | tie |
+| project, accented letter | 91.8 (346) | 93.9 (545) | 22 of 31 | tie |
+| project, two globs | 35.6 (119) | 38.8 (183) | 22 of 31 | won |
+| project, no hit | 107.8 (399) | 110.9 (602) | 20 of 31 | tie |
+| project, `--files` | 11.6 (21) | 14.7 (36) | 30 of 31 | won |
+| one small file | 6.6 (4) | 7.7 (5) | 24 of 31 | won |
+| 18 MB file, rare word | 8.7 (9) | 10.1 (7) | 26 of 31 | won |
+| 18 MB file, `-c` | 12.1 (9) | 12.6 (9) | 20 of 31 | tie |
+| 18 MB file, `-i` | 12.3 (9) | 12.5 (9) | 16 of 31 | tie |
+| 18 MB file, pattern | 12.3 (9) | 12.8 (9) | 22 of 31 | tie |
+| small file as input | 7.6 (4) | 9.5 (6) | 26 of 31 | won |
+| 18 MB file as input | 9.4 (6) | 9.8 (7) | 15 of 31 | tie |
+
+Why the 4,096 small files are a tie: macOS needs about 20 µs to open a file, for every program, and opens them mostly one after the other. JUtils takes as long there as a program that only opens and reads the files. Repeat it with `python3 bench/ripgrep.py target/release/jutils "$(command -v rg)"`. No number exists for an idle Mac.
+
 ## How to reproduce
 
 Build the [universal binary](guide.md#build-and-use), then run these commands from the project root. The Rust driver generates fixtures, checks results and times commands in one process. Use `--only` to run selected cases.

@@ -1,5 +1,5 @@
 //! The arguments of a recursive grep. None leaves the search to macOS grep.
-use crate::lines::{Lines, Syntax};
+use crate::lines::{Bounds, Lines, Syntax};
 use memchr::memmem::Finder;
 use std::ffi::{CStr, CString};
 
@@ -51,6 +51,8 @@ impl Matcher<'_> {
 
 pub(crate) struct Request<'a> {
     pub(crate) matcher: Matcher<'a>,
+    /// macOS grep reads a file with NUL byte by byte, whatever the locale.
+    pub(crate) bytes: Option<Matcher<'a>>,
     pub(crate) roots: Vec<&'a str>,
     pub(crate) list: bool,
     pub(crate) numbered: bool,
@@ -163,7 +165,18 @@ impl<'a> Request<'a> {
         {
             return None;
         }
-        let matcher = Self::matcher(&patterns, syntax, given('i'), given('x'), utf8)?;
+        let bounds = if given('x') {
+            Bounds::Line
+        } else {
+            Bounds::Open
+        };
+        let matcher = Self::matcher(&patterns, syntax, given('i'), bounds, utf8)?;
+        let bytes = match matcher {
+            Matcher::Lines(_) if utf8 => {
+                Some(Self::matcher(&patterns, syntax, given('i'), bounds, false)?)
+            }
+            _ => None,
+        };
         let mut single = vec![if given('h') { "-h" } else { "-H" }];
         for (c, word) in [
             ('n', "-n"),
@@ -184,6 +197,7 @@ impl<'a> Request<'a> {
         single.push("--");
         Some(Self {
             matcher,
+            bytes,
             roots,
             list: given('l'),
             numbered: given('n'),
@@ -199,12 +213,12 @@ impl<'a> Request<'a> {
         patterns: &[&'a str],
         syntax: Syntax,
         fold: bool,
-        whole: bool,
+        bounds: Bounds,
         utf8: bool,
     ) -> Option<Matcher<'a>> {
         if let &[pattern] = patterns
             && !fold
-            && !whole
+            && bounds == Bounds::Open
         {
             let prefix = syntax != Syntax::Fixed && pattern.starts_with('^');
             let text = if prefix { &pattern[1..] } else { pattern };
@@ -217,7 +231,7 @@ impl<'a> Request<'a> {
             }
         }
         // The callers give only valid text to a search in a UTF-8 locale.
-        let lines = Matcher::Lines(Lines::new(patterns, syntax, fold, whole, utf8)?);
+        let lines = Matcher::Lines(Lines::new(patterns, syntax, fold, bounds, utf8)?);
         // Files that need macOS grep one by one would cost more than the whole folder there.
         (!utf8 || !lines.only_ascii() || lines.longest().is_some()).then_some(lines)
     }

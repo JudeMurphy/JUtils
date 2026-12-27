@@ -17,7 +17,7 @@ description: Use JUtils on macOS to trace one or more symbols, identify candidat
 | A single file, path check, transformation or diff | `jutils TOOL ARGS...` or the project's required utility. Use shell builtins for a single `pwd`, `cd` or existence check. |
 | Shell control flow, redirection or individual pipeline statuses | Use JBash if adopted or the specified interpreter. Use JTerm for a requested visible session. |
 
-Preserve project search rules. Use native `rg` for ignore-aware discovery, `git ls-files` for tracked paths and syntax-aware tools for code structure. Keep each operation within the caller's sandbox, project and approvals. Do not install or configure anything merely to use this skill.
+Preserve project search rules. Use `jutils rg` or a `batch` stage `rg [OPTIONS] PATTERN [FOLDER]` for ignore-aware search and `rg --files -g GLOB` for discovery. Lines, exit codes and ignore rules are those of ripgrep, paths come sorted, and ripgrep itself runs only for forms such as `-o`, `-m`, `--json` or `-P`. In MCP `rg` takes named files only, use `jutils_understand` or an index read for folders there. Use `git ls-files` for tracked paths and syntax-aware tools for code structure. Keep each operation within the caller's sandbox, project and approvals. Do not install or configure anything merely to use this skill.
 
 ## Check the context before editing
 
