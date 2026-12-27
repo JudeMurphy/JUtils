@@ -187,13 +187,16 @@ fn compare(root: &Path, stage: &[&str], locale: &str) {
 
 #[test]
 fn stages_match_the_shell_pipeline() {
-    let dir = repository();
     // JUTILS_CASES=3000 for the long comparison.
     let total: usize = std::env::var("JUTILS_CASES").map_or(96, |v| v.parse().unwrap());
     std::thread::scope(|s| {
         for worker in 0..4 {
-            let root = dir.path();
             s.spawn(move || {
+                let dir = repository();
+                let root = dir.path();
+                // Git status can remove index.lock while another worker's grep walks .git.
+                fs::File::create_new(root.join(".git/test-worker"))
+                    .expect("each pipeline worker needs its own repository");
                 let mut seed = 0x9e37_79b9_u64 + worker as u64 * 7919;
                 let mut pick = |n: usize| {
                     seed = seed
