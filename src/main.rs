@@ -1057,7 +1057,15 @@ fn main() -> ExitCode {
         "date" if !gnu => "/bin/",
         "rg" if !gnu => "",
         "git" if !gnu => {
-            return own_git(&args, false).unwrap_or_else(|| exec("git".as_ref(), &args));
+            if let Some(code) = own_git(&args, false) {
+                return code;
+            }
+            #[cfg(target_os = "macos")]
+            if args.iter().any(|arg| arg == "status") && !history::status::can_delegate(&args) {
+                eprintln!("jutils: cannot exclude private paths from Git status");
+                return ExitCode::from(2);
+            }
+            return exec("git".as_ref(), &args);
         }
         "apple-git" if !gnu => {
             // Recognize only known global options, forwarding the original argv unchanged.
