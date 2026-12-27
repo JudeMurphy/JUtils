@@ -349,9 +349,11 @@ impl Edit<'_> {
 
 #[test]
 fn isolated_deleted_lines_stay_native() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a");
-    let b = dir.path().join("b");
+    // The worker accepts only paths relative to its working directory.
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let root = std::path::Path::new(dir.path().file_name().unwrap());
+    let a = root.join("a");
+    let b = root.join("b");
     std::fs::write(&a, b"a\n\nb\nc\n\n\nd\ne\n\nf\n").unwrap();
     std::fs::write(&b, b"a\nb\nc\n\nd\ne\nf\n").unwrap();
     let mut out = Vec::new();
