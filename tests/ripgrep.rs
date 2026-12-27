@@ -481,10 +481,24 @@ fn capitals_of_every_letter_match_with_the_fold_option() {
         ("-iFc", "\u{212a}", "ascii", "1\n"),
         ("-c", "\u{c9}", "in", "1\n"),
     ] {
-        let args = [options, pattern, file].map(str::to_owned);
         let bin = env!("CARGO_BIN_EXE_jutils");
-        let got = run(bin, &["batch", "rg"], &args, dir.path(), dir.path(), None);
-        assert_eq!(String::from_utf8_lossy(&got.stdout), count, "{args:?}");
+        let input = dir.path().join(file);
+        // Every way in has to give the same answer.
+        for (first, place, input) in [
+            (&["batch", "rg"][..], &[file][..], None),
+            (&["rg"], &[file], None),
+            (&["batch", "rg", "-I", "-g", file], &["."], None),
+            (&["rg"], &[], Some(input.as_path())),
+        ] {
+            let args: Vec<_> = [&[options, pattern], place].concat();
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let got = run(bin, first, &args, dir.path(), dir.path(), input);
+            assert_eq!(
+                String::from_utf8_lossy(&got.stdout),
+                count,
+                "{first:?} {args:?}"
+            );
+        }
     }
 }
 

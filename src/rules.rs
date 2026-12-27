@@ -497,3 +497,40 @@ fn global() -> Option<Rules> {
         |config| Rules::read(&config.join("git/ignore")),
     )
 }
+
+#[test]
+fn globs_fit_whole_paths_at_their_edges() {
+    let long = "a".repeat(126);
+    for (glob, path, want) in [
+        ("*", "", true),
+        ("*", "a", true),
+        ("*", "a/b", false),
+        ("?", "", false),
+        ("?", "/", false),
+        ("a*", "a", true),
+        ("a*b*c", "abcbc", true),
+        ("a*b*c", "abcb", false),
+        ("*a", "ba/a", false),
+        ("**/a", "a", true),
+        ("**/a", "b/c/a", true),
+        ("**/a", "ba", false),
+        ("a/**/b", "a/b", true),
+        ("a/**/b", "a/c/d/b", true),
+        ("a/**/b", "ab", false),
+        ("a/**/b", "a/cb", false),
+        ("a/**", "a", false),
+        ("a/**", "a/", true),
+        ("a/**", "a/b/c", true),
+        ("[!a]", "/", true),
+        ("[!a]", "", false),
+        ("[a-c]x", "bx", true),
+        (&long, &long, true),
+        (&long, &long[1..], false),
+    ] {
+        let tokens = tokens(glob.as_bytes()).unwrap();
+        assert_eq!(fits(&tokens, path.as_bytes()), want, "{glob} {path}");
+    }
+    // Longer globs are left to ripgrep.
+    assert_eq!(tokens(&[b'a'; 127]), None);
+    assert_eq!(tokens(&[b'?'; 100_000]), None);
+}
