@@ -403,7 +403,10 @@ fn a_checkout_is_read_without_the_programs_it_names() {
     git(&sub, &["config", "filter.s.clean", evil]);
     fs::write(sub.join(".gitattributes"), "a.rs filter=s\n").unwrap();
     let (ok, text, rows) = read();
-    assert!(!p.join("hook.ran").exists(), "fsmonitor or submodule filter");
+    assert!(
+        !p.join("hook.ran").exists(),
+        "fsmonitor or submodule filter"
+    );
     assert!(ok && text.contains("+two"), "{text}");
     for row in &rows {
         assert_eq!(row["status"], 0, "{row}");
