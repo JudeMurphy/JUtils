@@ -321,10 +321,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         {
             let (start, end) = sed_range(range)?;
             let mut f = regular(path)?;
-            Some(lines(&mut f, false, start, end, out).and_then(|_| {
-                // BSD sed still reads past the selected range and can encounter errors.
-                blocks(f, |_| Ok(())).map(|_| 0)
-            }))
+            Some(print_range(&mut f, start, end, out))
         }
         (
             "grep" | "pwd" | "basename" | "dirname" | "readlink" | "realpath" | "stat" | "rg"
@@ -674,6 +671,54 @@ pub(crate) fn count(
     }
     writeln!(out)?;
     Ok(0)
+}
+
+fn print_range(input: impl Read, start: usize, end: usize, out: &mut impl Write) -> io::Result<u8> {
+    // BSD sed reads through EOF even after the last match. Keep the same buffer
+    // for both phases and preserve the drain's interrupted-read handling.
+    let mut input = input;
+    let mut buf = [0; BLOCK];
+    let mut line = 1;
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => return Ok(0),
+            Ok(n) if line <= end => out.write_all(line_range(&buf[..n], &mut line, start, end))?,
+            Ok(_) => (),
+            Err(e) if line > end && e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sed_range_reads_one_block_then_checks_eof() {
+    struct Source {
+        data: io::Cursor<Vec<u8>>,
+        reads: usize,
+        fail: bool,
+    }
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            let n = self.data.read(buf)?;
+            if n == 0 && self.fail {
+                return Err(io::Error::other("late read error"));
+            }
+            Ok(n)
+        }
+    }
+    for fail in [false, true] {
+        let mut input = Source {
+            data: io::Cursor::new(b"line\n".repeat(16_000)),
+            reads: 0,
+            fail,
+        };
+        let mut out = Vec::new();
+        assert_eq!(print_range(&mut input, 10, 40, &mut out).is_err(), fail);
+        assert_eq!(out, b"line\n".repeat(31));
+        assert_eq!(input.reads, 2);
+    }
 }
 
 fn lines(
