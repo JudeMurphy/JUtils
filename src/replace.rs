@@ -223,10 +223,8 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
                         .lines()
                         .skip(near - 1)
                         .take(old.lines().count().min(12));
-                    s.extend(real.map(|l| match l.floor_char_boundary(300) {
-                        cut if cut < l.len() => format!("\n{}… ({} bytes)", &l[..cut], l.len()),
-                        _ => format!("\n{l}"),
-                    }));
+                    let mut wanted = old.lines();
+                    s.extend(real.map(|l| excerpt(l, wanted.next().unwrap_or(""))));
                 }
                 s
             } else {
@@ -274,6 +272,11 @@ fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io
         lines,
     })
 }
+struct Staged {
+    directory: File,
+    tmp: tempfile::NamedTempFile,
+}
+
 struct Plan<'a> {
     path: &'a Path,
     file: File,
@@ -290,8 +293,14 @@ impl Plan<'_> {
         Ok(())
     }
     fn commit(&self, before_commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        self.stage()?
+            .map_or(Ok(()), |s| self.swap(s, before_commit))
+    }
+
+    /// The new file, complete, beside the old one. None when nothing changes.
+    fn stage(&self) -> io::Result<Option<Staged>> {
         if self.text == self.changed {
-            return Ok(());
+            return Ok(None);
         }
         let parent = self
             .path
@@ -301,13 +310,22 @@ impl Plan<'_> {
         let directory = physical(parent, libc::O_DIRECTORY)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(self.changed.as_bytes())?;
+        copy_metadata(&self.file, tmp.as_file())?;
+        Ok(Some(Staged { directory, tmp }))
+    }
+
+    fn swap(
+        &self,
+        staged: Staged,
+        before_commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         publish(
-            &directory,
+            &staged.directory,
             self.path,
             &self.file,
             &self.original,
             &self.text,
-            tmp,
+            staged.tmp,
             before_commit,
         )
     }
@@ -411,6 +429,7 @@ pub(super) fn edit(args: &[OsString]) -> io::Result<()> {
         ));
     }
     let groups = blocks(&io::read_to_string(io::stdin().lock())?)?;
+    more_handles();
     let mut plans = Vec::new();
     let mut failed = Vec::new();
     for (path, edits) in groups.iter() {
@@ -452,6 +471,7 @@ fn multi() -> io::Result<()> {
         .as_array()
         .filter(|a| !a.is_empty())
         .ok_or_else(|| io::Error::other("expected a nonempty array of {path, edits}"))?;
+    more_handles();
     let mut plans = Vec::new();
     for group in groups {
         let fail = || io::Error::other("expected {path, edits:[{old,new}]}");
@@ -492,24 +512,61 @@ fn multi() -> io::Result<()> {
     )
 }
 
+/// Each file keeps up to three handles open, macOS starts with 256.
+fn more_handles() {
+    // SAFETY: the pointer is a local structure of the right type.
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < 10_240 {
+            limit.rlim_cur = limit.rlim_max.min(10_240);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 fn commit(plans: &[Plan]) -> io::Result<()> {
     for plan in plans {
         plan.check()?
     }
-    for (i, plan) in plans.iter().enumerate() {
-        plan.commit(|| Ok(())).map_err(|e| {
-            let finished = plans[..i]
-                .iter()
-                .filter(|p| p.text != p.changed)
-                .map(|p| p.path.display().to_string())
-                .collect::<Vec<_>>();
+    // Everything that can fail for a usual reason comes before the first file changes.
+    let mut staged = Vec::new();
+    for plan in plans {
+        let ready = plan.stage().map_err(|e| {
+            let path = plan.path.display();
+            io::Error::other(format!("nothing changed, {path}: {e}"))
+        })?;
+        staged.extend(ready.map(|s| (plan, s)));
+    }
+    let mut finished = Vec::new();
+    for (plan, ready) in staged {
+        plan.swap(ready, || Ok(())).map_err(|e| {
             io::Error::other(format!(
                 "{}: {e}, already replaced: {finished:?}",
                 plan.path.display()
             ))
         })?;
+        finished.push(plan.path.display().to_string());
     }
     Ok(())
+}
+
+/// A line of the file as it is. A long one starts a little before the first difference.
+fn excerpt(line: &str, wanted: &str) -> String {
+    if line.len() <= 300 {
+        return format!("\n{line}");
+    }
+    let pairs = line.bytes().zip(wanted.bytes());
+    let same = pairs.take_while(|(a, b)| a == b).count();
+    let from = line.floor_char_boundary(same.saturating_sub(60));
+    let to = line.floor_char_boundary(from + 300);
+    let dots = |cut: bool| if cut { "…" } else { "" };
+    format!(
+        "\n{}{}{} (bytes {from} to {to} of {})",
+        dots(from > 0),
+        &line[from..to],
+        dots(to < line.len()),
+        line.len()
+    )
 }
 
 fn closest(text: &str, old: &str) -> usize {
@@ -613,17 +670,7 @@ fn metadata_matches(a: &File, b: &File) -> io::Result<bool> {
     Ok(true)
 }
 
-fn publish(
-    directory: &File,
-    path: &Path,
-    file: &File,
-    original: &Metadata,
-    text: &str,
-    mut tmp: tempfile::NamedTempFile,
-    before_commit: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let ready = tmp.as_file();
+fn copy_metadata(file: &File, ready: &File) -> io::Result<()> {
     ready.try_lock()?;
     let written = ready.metadata()?.modified()?;
     // SAFETY: both descriptors remain open. No data fork is copied.
@@ -643,7 +690,20 @@ fn publish(
     if !metadata_matches(file, ready)? {
         return Err(io::Error::other("cannot preserve file metadata"));
     }
-    let candidate = ready.metadata()?;
+    Ok(())
+}
+
+fn publish(
+    directory: &File,
+    path: &Path,
+    file: &File,
+    original: &Metadata,
+    text: &str,
+    mut tmp: tempfile::NamedTempFile,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let candidate = tmp.as_file().metadata()?;
     let fd = directory.as_raw_fd();
     let dest = std::ffi::CString::new(path.file_name().unwrap().as_encoded_bytes())?;
     let temp = std::ffi::CString::new(tmp.path().file_name().unwrap().as_encoded_bytes())?;

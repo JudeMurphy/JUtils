@@ -1,4 +1,4 @@
-use std::{fs, process::Command};
+use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
 fn cli(root: &std::path::Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_jutils"));
     c.current_dir(root);
@@ -1237,7 +1237,7 @@ fn a_repository_below_the_current_folder_is_searched() {
     // Git runs programs that a repository names, so changes need a step into it.
     fs::write(p.join("hook"), "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
     let mut mode = fs::metadata(p.join("hook")).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    mode.set_mode(0o755);
     fs::set_permissions(p.join("hook"), mode).unwrap();
     let hook = p.join("hook");
     for name in ["one", "tree", "deep/sub"] {
@@ -1336,6 +1336,35 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
         assert!(r.2.contains(why), "{} {why}", r.2);
         assert_eq!(r.3, [a, "# Head\n\nx\ny\nx"]);
     }
+    // A folder that takes no new file stops the call before the first file changes.
+    let locked = p.join("src");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let both = format!("b c.md\n{}{good}", block("# Head\n", "# New\n"));
+    let r = run(&[], &both);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((r.0, r.1.as_str()), (Some(1), ""));
+    assert!(r.2.contains("nothing changed, src/a.rs: "), "{}", r.2);
+    assert_eq!(r.3, [a, "# Head\n\nx\ny\nx"]);
+    assert_eq!(fs::read_dir(p).unwrap().count(), 3, "leftover file");
+    // More files than the usual limit of open handles.
+    let many = p.join("many");
+    fs::create_dir(&many).unwrap();
+    let mut input = String::new();
+    for i in 0..300 {
+        fs::write(many.join(i.to_string()), "a\n").unwrap();
+        input += &format!("many/{i}\n{}", block("a\n", "b\n"));
+    }
+    fs::write(p.join("in"), input).unwrap();
+    let r = Command::new("/bin/sh")
+        .args(["-c", "ulimit -Sn 256; exec \"$0\" edit <in"])
+        .arg(env!("CARGO_BIN_EXE_jutils"))
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    for i in 0..300 {
+        assert_eq!(fs::read(many.join(i.to_string())).unwrap(), b"b\n");
+    }
     // A miss stays short and says what the eye cannot see.
     let long = format!("a{}\n", "é".repeat(200_000));
     let twice = format!(
@@ -1343,7 +1372,16 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
         block("fn one() {\n", "fn 1() {\n")
     );
     for (file, input, why) in [
-        (long.as_str(), block("ab\n", "z\n"), "… (400001 bytes)\n"),
+        (
+            long.as_str(),
+            block("ab\n", "z\n"),
+            "… (bytes 0 to 299 of 400001)\n",
+        ),
+        (
+            &format!("{}yz\n", "x".repeat(500)),
+            block(&format!("{}zz\n", "x".repeat(500)), "z\n"),
+            "xyz (bytes 440 to 502 of 502)\n",
+        ),
         ("one\r\n", block("one\n", "z\n"), "the file has CRLF"),
         ("one\n", block("one\r\n", "z\n"), "the block has CRLF"),
         ("\u{feff}one\n", block("one\n", "z\n"), "a UTF-8 mark"),

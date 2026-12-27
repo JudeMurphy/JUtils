@@ -364,7 +364,7 @@ src/main.rs
 >>>>>>> REPLACE
 ```
 
-A path applies to all blocks after it, up to the next path. Every SEARCH part has to match whole lines exactly once in the file as it was at the start. If one block does not fit, nothing is written, the exit code is 1 and the message shows the closest lines as they are. An empty REPLACE part deletes the lines. The answer names each file with its changed lines, `--show` prints them. A text that has a line with one of the markers needs `jutils replace`. Between two files the write is not atomic: if one cannot be written, the message names those already changed.
+A path applies to all blocks after it, up to the next path. Every SEARCH part has to match whole lines exactly once in the file as it was at the start. If one block does not fit, nothing is written, the exit code is 1 and the message shows the closest lines as they are, a long line around the first difference. An empty REPLACE part deletes the lines. The answer names each file with its changed lines, `--show` prints them. A text that has a line with one of the markers needs `jutils replace`. All new files are complete on disk before the first one takes its place, so a folder without write permission or a full disk changes nothing. If another program changes a file in the moment of the exchange, the message names the files already changed.
 
 Use `jutils replace < edits.json` for multiple files. Input example
 `[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
