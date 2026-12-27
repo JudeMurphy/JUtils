@@ -148,6 +148,7 @@ impl Server {
                 };
                 self.initialized = true;
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
+                    "instructions":"The rolling macOS comparison across three tools has 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons remain open.",
                     "serverInfo":{"name":"jutils-agent","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),

@@ -283,7 +283,10 @@ fn the_skill_names_the_tools_that_the_server_offers() {
     for flags in [&["--mcp"][..], &["--mcp", "--trusted-git"]] {
         let mut c = Client::new(tmp.path(), flags);
         let init = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}});
-        c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":init}));
+        let hello = c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":init}));
+        let score = hello["result"]["instructions"].as_str().unwrap();
+        assert!(score.contains("losses") && skill.contains(score));
+        assert!(include_str!("../README.md").contains(score));
         c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         let list = c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();

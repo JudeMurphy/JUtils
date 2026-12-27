@@ -98,6 +98,10 @@ Speed is one half, measured [below](#how-it-compares). The other half is work th
 
 ## How it compares
 
+The rolling macOS comparison across three tools has 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons remain open.
+
+The score combines measurements from different runs. The tables below show individual workloads. A median within 5% counts as a tie. Otherwise at least three quarters of the pairs must agree for a win or loss.
+
 **Time** is the median for the whole command, startup included. **Speed** is how often it finishes per second. The last column compares each tool with JUtils.
 
 macOS and GNU use their own `cat`, `sed`, `sort`, `grep` and `find`.
