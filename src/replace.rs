@@ -146,6 +146,11 @@ fn apply(
     prepare(path, all, rules(args)?)?.commit(before_commit)
 }
 fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
+    plan(path, all, false, edits)
+}
+
+/// With `lines` a match has to start at a line, and the last line needs no line end.
+fn plan(path: &Path, all: bool, lines: bool, edits: Vec<(String, String)>) -> io::Result<Plan<'_>> {
     let mut file = open(path)?;
     file.try_lock()?;
     use std::os::macos::fs::MetadataExt as _;
@@ -169,6 +174,11 @@ fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<P
         return Err(io::Error::other("file contains NUL"));
     }
 
+    // Every line counts, also a last one without its line end.
+    let open_end = lines && !text.is_empty() && !text.ends_with('\n');
+    if open_end {
+        text.push('\n');
+    }
     let mut spans = Vec::new();
     for (index, (old, new)) in edits.iter().enumerate() {
         let first = spans.len();
@@ -176,14 +186,16 @@ fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<P
         let finder = memchr::memmem::Finder::new(old);
         while let Some(off) = finder.find(&text.as_bytes()[from..]) {
             let at = from + off;
-            spans.push((at, at + old.len(), new));
+            if !lines || at == 0 || text.as_bytes()[at - 1] == b'\n' {
+                spans.push((at, at + old.len(), new));
+            }
             from = at + 1;
         }
         let count = spans.len() - first;
         if count == 0 || (!all && count != 1) {
             let mut line = 1;
             let mut prev = 0;
-            let lines = spans[first..]
+            let found = spans[first..]
                 .iter()
                 .map(|&(at, _, _)| {
                     line += memchr::memchr_iter(b'\n', &text.as_bytes()[prev..at]).count();
@@ -191,15 +203,29 @@ fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<P
                     line.to_string()
                 })
                 .collect::<Vec<_>>();
-            let lines = if lines.is_empty() {
-                format!("none, closest line {}", closest(&text, old))
+            let mut message = if found.is_empty() {
+                let near = closest(&text, old);
+                let mut s = format!("none, closest line {near}");
+                if lines {
+                    if text.contains("\r\n") {
+                        s.push_str(" (the file has CRLF line ends)");
+                    }
+                    // The lines as they are, so that the next try needs no read.
+                    let real = text
+                        .lines()
+                        .skip(near - 1)
+                        .take(old.lines().count().min(12));
+                    s.extend(real.map(|l| format!("\n{l}")));
+                }
+                s
             } else {
-                lines.join(", ")
+                found.join(", ")
             };
-            return Err(io::Error::other(format!(
-                "replacement {}: {count} matches on lines {lines}",
-                index + 1
-            )));
+            message.insert_str(
+                0,
+                &format!("replacement {}: {count} matches on lines ", index + 1),
+            );
+            return Err(io::Error::other(message));
         }
     }
     spans.sort_unstable_by_key(|s| s.0);
@@ -222,6 +248,12 @@ fn prepare(path: &Path, all: bool, edits: Vec<(String, String)>) -> io::Result<P
         cursor = end;
     }
     changed.push_str(&text[cursor..]);
+    if open_end {
+        text.pop();
+        if changed.ends_with('\n') {
+            changed.pop();
+        }
+    }
     Ok(Plan {
         path,
         file,
@@ -300,6 +332,109 @@ impl Plan<'_> {
     }
 }
 
+type Groups = Vec<(String, Vec<(String, String)>)>;
+
+/// Blocks as models write them: a path, then SEARCH and REPLACE between markers.
+fn blocks(input: &str) -> io::Result<Groups> {
+    let mut groups: Groups = Vec::new();
+    let mut path: Option<&str> = None;
+    let mut unused = None;
+    let mut lines = input.split_inclusive('\n').enumerate();
+    let bad =
+        |line: usize, what: &str| io::Error::other(format!("input line {}: {what}", line + 1));
+    while let Some((at, line)) = lines.next() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name != "<<<<<<< SEARCH" {
+            if let Some(at) = unused.replace(at) {
+                return Err(bad(at, "expected <<<<<<< SEARCH after the path"));
+            }
+            path = Some(name);
+            continue;
+        }
+        let path = path.ok_or_else(|| bad(at, "expected a path before <<<<<<< SEARCH"))?;
+        unused = None;
+        let (mut old, mut new, mut middle) = (String::new(), String::new(), false);
+        loop {
+            let (n, line) = lines
+                .next()
+                .ok_or_else(|| bad(at, "this block has no >>>>>>> REPLACE"))?;
+            match line.trim_end() {
+                "=======" if !middle => middle = true,
+                ">>>>>>> REPLACE" if middle => break,
+                "<<<<<<< SEARCH" | "=======" | ">>>>>>> REPLACE" => {
+                    return Err(bad(
+                        n,
+                        "a marker inside a block, use jutils replace for this text",
+                    ));
+                }
+                _ if middle => new.push_str(line),
+                _ => old.push_str(line),
+            }
+        }
+        if old.is_empty() || old.contains('\0') || new.contains('\0') {
+            return Err(bad(at, "SEARCH needs the text that is there now"));
+        }
+        match groups.iter_mut().find(|g| g.0 == path) {
+            Some(group) => group.1.push((old, new)),
+            None => groups.push((path.to_owned(), vec![(old, new)])),
+        }
+    }
+    if let Some(at) = unused {
+        return Err(bad(at, "expected <<<<<<< SEARCH after the path"));
+    }
+    if groups.is_empty() {
+        return Err(bad(0, "expected a path, then a <<<<<<< SEARCH block"));
+    }
+    Ok(groups)
+}
+
+/// Changes whole lines in several files. A block that does not fit exactly once stops all.
+pub(super) fn edit(args: &[OsString]) -> io::Result<()> {
+    let show = args == ["--show"];
+    if !show && !args.is_empty() {
+        return Err(io::Error::other(
+            "expected blocks on stdin and at most --show",
+        ));
+    }
+    let groups = blocks(&io::read_to_string(io::stdin().lock())?)?;
+    let mut plans = Vec::new();
+    let mut failed = Vec::new();
+    for (path, edits) in groups.iter() {
+        match plan(Path::new(path), false, true, edits.clone()) {
+            Ok(plan) => plans.push(plan),
+            Err(e) => failed.push(format!("{path}: {e}")),
+        }
+    }
+    if !failed.is_empty() {
+        return Err(io::Error::other(format!(
+            "nothing changed\n{}",
+            failed.join("\n")
+        )));
+    }
+    commit(&plans)?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    shown(
+        plans
+            .iter()
+            .try_for_each(|plan| {
+                if show {
+                    return plan.report(&mut out);
+                }
+                let at = |&(a, b): &(usize, usize)| match b {
+                    _ if plan.text == plan.changed => "same".to_owned(),
+                    b if b > a + 1 => format!("{a}-{}", b - 1),
+                    _ => a.to_string(),
+                };
+                let lines: Vec<_> = plan.lines.iter().map(at).collect();
+                writeln!(out, "{}:{}", plan.path.display(), lines.join(","))
+            })
+            .and_then(|()| out.flush()),
+    )
+}
+
 fn multi() -> io::Result<()> {
     let input: serde_json::Value = serde_json::from_reader(io::stdin().lock())?;
     let groups = input
@@ -336,7 +471,18 @@ fn multi() -> io::Result<()> {
                 .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
         );
     }
-    for plan in &plans {
+    commit(&plans)?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    shown(
+        plans
+            .iter()
+            .try_for_each(|plan| plan.report(&mut out))
+            .and_then(|()| out.flush()),
+    )
+}
+
+fn commit(plans: &[Plan]) -> io::Result<()> {
+    for plan in plans {
         plan.check()?
     }
     for (i, plan) in plans.iter().enumerate() {
@@ -352,13 +498,7 @@ fn multi() -> io::Result<()> {
             ))
         })?;
     }
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    shown(
-        plans
-            .iter()
-            .try_for_each(|plan| plan.report(&mut out))
-            .and_then(|()| out.flush()),
-    )
+    Ok(())
 }
 
 fn closest(text: &str, old: &str) -> usize {

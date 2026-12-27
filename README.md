@@ -48,8 +48,15 @@ jutils search-many --root src -- TODO FIXME
 # Branch, recent commits, status and diffs of a checkout
 jutils changes
 
-# Replace exact text and see the changed lines
-jutils replace src/main.rs --show < edits.json
+# Change lines in one or more files: all blocks fit exactly once, or nothing changes
+jutils edit <<'EOF'
+src/main.rs
+<<<<<<< SEARCH
+    let limit = 10;
+=======
+    let limit = 20;
+>>>>>>> REPLACE
+EOF
 ```
 
 A batch runs every read. A miss or a missing file is named on stderr, and the first non-zero status comes back at the end.
@@ -82,7 +89,7 @@ Speed is one half, measured [below](#how-it-compares). The other half is work th
 |**Run a test, short answer**|`run` keeps the full log and the exit code|`npm test \| tail` returns the code of `tail`|
 |**Only the failures of a test run**|`failures` for five test runners|None|
 |**Wait for a line in a log**|`wait`, then shows the end of the log|GNU `tail` waits for a process, not for text|
-|**Replace one exact text**|`replace` refuses if it occurs twice|GNU `sed -i` changes every matching line|
+|**Replace one exact text**|`edit` and `replace` refuse if it occurs twice|GNU `sed -i` changes every matching line|
 |**Leave out what Git ignores**|`search-many` and `understand`|ripgrep and fd do it too, GNU grep does not|
 |**Answers as JSON**|`understand` and the worker|ripgrep with `--json`|
 |**Reads without a shell**|Read-only MCP server|None|
@@ -218,6 +225,6 @@ LC_ALL=C jutils pipe cat -n src/main.rs :: sed -n 40,60p
 - In a batch, uncommitted changes inside a Git submodule are left out without a message. A changed file that needs a clean filter, such as Git LFS, is an error. Use plain Git for both.
 - `jutils run` starts one program without a shell. For pipes, `&&` or variables, run a script.
 - `jutils failures` can miss a crash message it does not know. The exit status of the test runner decides.
-- `jutils replace` writes files. Each old text must match exactly once. [Read the safety limits](docs/guide.md#replace-exact-text-with-the-standalone-cli) before editing.
+- `jutils edit` and `jutils replace` write files. Each old text must match exactly once. [Read the safety limits](docs/guide.md#replace-exact-text-with-the-standalone-cli) before editing.
 
 [Command guide](docs/guide.md) · [Agent workflows](docs/agent-commands.md) · [Earlier benchmarks](docs/benchmarks.md) · [Verification](docs/guide.md#verification)

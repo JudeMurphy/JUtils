@@ -187,7 +187,7 @@ impl Git {
     }
 
     pub fn read(&self, args: &[&str]) -> io::Result<Value> {
-        let mut cmd = self.command();
+        let mut cmd;
         let mut input = Vec::new();
         match args {
             ["status" | "changes"] => {

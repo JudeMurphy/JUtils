@@ -1285,6 +1285,78 @@ fn a_repository_below_the_current_folder_is_searched() {
 }
 
 #[test]
+fn edit_changes_whole_lines_in_all_files_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("src")).unwrap();
+    let a = "fn one() {\n    old();\n}\n\nfn two() {\n    bold();\n}";
+    let run = |args: &[&str], input: &str| {
+        fs::write(p.join("src/a.rs"), a).unwrap();
+        fs::write(p.join("b c.md"), "# Head\n\nx\ny\nx").unwrap();
+        fs::write(p.join("in"), input).unwrap();
+        let r = cli(p)
+            .arg("edit")
+            .args(args)
+            .stdin(fs::File::open(p.join("in")).unwrap())
+            .output()
+            .unwrap();
+        let text = |b| String::from_utf8(b).unwrap();
+        let files = ["src/a.rs", "b c.md"].map(|f| fs::read_to_string(p.join(f)).unwrap());
+        (r.status.code(), text(r.stdout), text(r.stderr), files)
+    };
+    let block =
+        |old: &str, new: &str| format!("<<<<<<< SEARCH\n{old}=======\n{new}>>>>>>> REPLACE\n");
+    // Two files, two blocks in one of them, an insertion, a deletion and an open last line.
+    let input = format!(
+        "src/a.rs\n{}\n{}\nb c.md\n{}",
+        block("    old();\n", "    new();\n    more();\n"),
+        block("    bold();\n}\n", "}\n"),
+        block("# Head\n\n", "")
+    );
+    let r = run(&[], &input);
+    let want = "src/a.rs:2-3,7\nb c.md:1\n";
+    assert_eq!((r.0, r.1.as_str(), r.2.as_str()), (Some(0), want, ""));
+    let text = "fn one() {\n    new();\n    more();\n}\n\nfn two() {\n}";
+    assert_eq!(r.3, [text, "x\ny\nx"]);
+    let r = run(&["--show"], &input);
+    assert!(r.1.contains("src/a.rs:3:    more();\n"), "{}", r.1);
+    // Nothing is written when one block fits nowhere, twice or only inside a line.
+    let good = format!("src/a.rs\n{}", block("}\n\n", "}\n"));
+    for (bad, why) in [
+        (block("x\n", "z\n"), "2 matches on lines 3, 5"),
+        (
+            block("ead\n", "z\n"),
+            "0 matches on lines none, closest line 1",
+        ),
+        (block("# Heat\n", "z\n"), "closest line 1\n# Head\n"),
+    ] {
+        let r = run(&[], &format!("{good}b c.md\n{bad}"));
+        assert_eq!((r.0, r.1.as_str()), (Some(1), ""), "{bad}");
+        assert!(r.2.starts_with("jutils edit: nothing changed\nb c.md: "));
+        assert!(r.2.contains(why), "{} {why}", r.2);
+        assert_eq!(r.3, [a, "# Head\n\nx\ny\nx"]);
+    }
+    // Input that could mean something else is refused.
+    let one = block("x\n", "y\n");
+    for bad in [
+        String::new(),
+        one.clone(),
+        "src/a.rs\n".into(),
+        format!("src/a.rs\nb c.md\n{one}"),
+        format!("{good}b c.md\n"),
+        format!("src/a.rs\n{}", block("", "y\n")),
+        format!("src/a.rs\n{}", block("Title\n=======\n", "y\n")),
+        format!("src/a.rs\n{}", good.trim_end().trim_end_matches("REPLACE")),
+        good.replace(">>>>>>> REPLACE", ""),
+    ] {
+        let r = run(&[], &bad);
+        assert_eq!((r.0, r.1.as_str()), (Some(1), ""), "{bad}");
+        assert!(r.2.starts_with("jutils edit: input line "), "{}", r.2);
+        assert_eq!(r.3[0], a);
+    }
+}
+
+#[test]
 fn a_search_counts_what_it_leaves_out_and_takes_one_root() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();

@@ -56,6 +56,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils failures LOG  (Jest, Playwright, pytest, cargo, Gradle)
        jutils changes  (branch, HEAD, recent commits, status, staged and unstaged diffs)
        jutils git [ARG ...] | jutils apple-git [ARG ...]
+       jutils edit [--show] < blocks  (path, <<<<<<< SEARCH, old lines, =======, new lines, >>>>>>> REPLACE)
        jutils replace < edits.json  (array of {path, edits: [{old, new}]})
        jutils replace FILE [--all] [--show] [--files OLD_FILE NEW_FILE ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
@@ -768,7 +769,7 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         "run" if !gnu => return run::command(&args),
         #[cfg(target_os = "macos")]
-        "failures" | "changes" | "replace" if !gnu && args.len() == 1 && args[0] == "--help" => {
+        "failures" | "changes" | "edit" | "replace" if !gnu && args.len() == 1 && args[0] == "--help" => {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
@@ -800,11 +801,16 @@ fn main() -> ExitCode {
             };
         }
         #[cfg(target_os = "macos")]
-        "replace" if !gnu => {
-            return match replace::run(&args) {
+        "edit" | "replace" if !gnu => {
+            let run = if tool == "edit" {
+                replace::edit
+            } else {
+                replace::run
+            };
+            return match run(&args) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("jutils replace: {err}");
+                    eprintln!("jutils {tool}: {err}");
                     ExitCode::FAILURE
                 }
             };

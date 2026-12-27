@@ -353,6 +353,19 @@ Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by
 
 ## Edit several files, wait, and read test logs
 
+Use `jutils edit` to change whole lines in one or more files. It reads blocks from standard input:
+
+```text
+src/main.rs
+<<<<<<< SEARCH
+    let limit = 10;
+=======
+    let limit = 20;
+>>>>>>> REPLACE
+```
+
+A path applies to all blocks after it, up to the next path. Every SEARCH part has to match whole lines exactly once in the file as it was at the start. If one block does not fit, nothing is written, the exit code is 1 and the message shows the closest lines as they are. An empty REPLACE part deletes the lines. The answer names each file with its changed lines, `--show` prints them. A text that has a line with one of the markers needs `jutils replace`. Between two files the write is not atomic: if one cannot be written, the message names those already changed.
+
 Use `jutils replace < edits.json` for multiple files. Input example
 `[{"path":"a","edits":[{"old":"first","new":"second"}]},{"path":"b","edits":[{"old":"red","new":"blue"}]}]`.
 Each old value must appear exactly once in the original and spans cannot overlap. Locks and all matches are checked before publication. Each file is exchanged atomically. An interruption or I/O failure during publication can leave a completed prefix. Inspect the files before retrying. Success prints new lines with two lines of context. CLI only.
