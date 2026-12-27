@@ -220,8 +220,12 @@ impl<'a> Judge<'a> {
             let given = ask.patterns.iter().map(|&p| p.to_owned());
             (Syntax::Ripgrep, given.collect())
         };
+        // The other case of such a letter can have other bytes, or be an ASCII letter.
+        let plain = !ask.fold || ask.patterns.iter().all(|p| p.is_ascii());
         let judge = Self {
-            matcher: Request::matcher(&ask.patterns, syntax, ask.fold, bounds, false),
+            matcher: plain
+                .then(|| Request::matcher(&ask.patterns, syntax, ask.fold, bounds, false))
+                .flatten(),
             exact: OnceLock::new(),
             source: format!("{}(?:(?:{})){}", sides[0], parts.join(")|(?:"), sides[1]),
             fold: ask.fold,
@@ -771,6 +775,10 @@ pub(crate) fn run(args: &[&str], quiet: bool, out: &mut impl Write) -> Outcome {
     let mut tasks = Vec::new();
     let mut files = Vec::new();
     for (root, &path) in roots.iter().enumerate() {
+        // ripgrep compares such paths with the rules in its own way.
+        if path.starts_with("././") || path == "./." || path.contains("//") {
+            return None;
+        }
         let mut meta = std::fs::symlink_metadata(path).ok()?;
         if meta.is_symlink() {
             meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;

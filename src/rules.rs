@@ -13,9 +13,9 @@ enum Token {
     Byte(u8),
     Any,
     Star,
-    /// `**/` at the start, `/**/` in the middle and `/**` at the end.
+    /// `**/` at the start or after a slash.
     Before,
-    Between,
+    /// `/**` at the end.
     Behind,
     Class(bool, Vec<(u8, u8)>),
 }
@@ -76,7 +76,10 @@ fn tokens(text: &[u8]) -> Option<Vec<Token>> {
                         i += 1;
                         match out.pop()? {
                             Token::Byte(b'/') if next.is_none() => Token::Behind,
-                            Token::Byte(b'/') => Token::Between,
+                            Token::Byte(b'/') => {
+                                out.push(Token::Byte(b'/'));
+                                Token::Before
+                            }
                             // One `**/` directly after another.
                             _ => return None,
                         }
@@ -115,37 +118,54 @@ fn tokens(text: &[u8]) -> Option<Vec<Token>> {
         };
         out.push(token);
     }
-    // Every star can try each place in the name.
-    (out.iter().filter(|t| **t == Token::Star).count() <= 6).then_some(out)
+    // One bit for each token, one for the end and one for a `**/` in front.
+    (out.len() < 127).then_some(out)
 }
 
+fn within(set: &[(u8, u8)], b: u8) -> bool {
+    set.iter().any(|&(low, high)| low <= b && b <= high)
+}
+
+/// Follows every way through the glob at once, so many stars cost no more time than one.
 fn fits(glob: &[Token], text: &[u8]) -> bool {
-    let Some((token, glob)) = glob.split_first() else {
-        return text.is_empty();
-    };
-    let folders = |text: &[u8]| {
-        fits(glob, text) || memchr::memchr_iter(b'/', text).any(|i| fits(glob, &text[i + 1..]))
-    };
-    match token {
-        Token::Before => folders(text),
-        Token::Between => text.first() == Some(&b'/') && folders(&text[1..]),
-        Token::Behind => text.first() == Some(&b'/'),
-        Token::Star => {
-            let end = memchr::memchr(b'/', text).unwrap_or(text.len());
-            (0..=end).any(|i| fits(glob, &text[i..]))
-        }
-        _ => {
-            let Some((&b, text)) = text.split_first() else {
-                return false;
+    // Bit i: the text so far fits the first i tokens.
+    let mut now = 1u128;
+    let mut start = true;
+    for at in 0..=text.len() {
+        let byte = text.get(at).copied();
+        let mut next = 0;
+        while now != 0 {
+            let i = now.trailing_zeros() as usize;
+            now &= now - 1;
+            let Some(token) = glob.get(i) else {
+                if byte.is_none() {
+                    return true;
+                }
+                continue;
             };
-            let good = match token {
-                Token::Byte(want) => b == *want,
-                Token::Class(not, set) => set.iter().any(|&(l, h)| l <= b && b <= h) != *not,
-                _ => b != b'/',
+            // A star can be empty, `**/` ends only where a name starts.
+            if *token == Token::Star || *token == Token::Before && start {
+                now |= 1 << (i + 1);
+            }
+            let Some(b) = byte else { continue };
+            let (stays, goes) = match token {
+                Token::Star => (b != b'/', false),
+                Token::Before => (true, false),
+                Token::Behind if b == b'/' => return true,
+                Token::Behind => (false, false),
+                Token::Any => (false, b != b'/'),
+                Token::Byte(want) => (false, b == *want),
+                Token::Class(not, set) => (false, within(set, b) != *not),
             };
-            good && fits(glob, text)
+            next |= u128::from(stays) << i | u128::from(goes) << (i + 1);
         }
+        now = next;
+        if now == 0 {
+            return false;
+        }
+        start = byte == Some(b'/');
     }
+    false
 }
 
 #[derive(Debug)]
@@ -196,14 +216,14 @@ impl Rules {
         if line.is_empty() || line.ends_with('\\') {
             return None;
         }
-        let name = !fixed && !line.contains('/');
+        let mut name = !fixed && !line.contains('/');
         let mut text = line.to_owned();
         if text.ends_with("/**") {
             text.push_str("/*");
         }
         let mut written = Vec::new();
         braces(text.as_bytes(), &mut written)?;
-        let globs: Vec<_> = written
+        let mut globs: Vec<_> = written
             .iter()
             .map(|text| tokens(text))
             .collect::<Option<_>>()?;
@@ -218,6 +238,15 @@ impl Rules {
             } else if self.others.last() != Some(&index) {
                 debug_assert!(!glob.is_empty());
                 self.others.push(index);
+            }
+        }
+        // `[!x]` can be a slash too, then the folders above count.
+        let slash =
+            |token: &Token| matches!(token, Token::Class(not, set) if within(set, b'/') != *not);
+        if name && globs.iter().flatten().any(slash) {
+            name = false;
+            for glob in &mut globs {
+                glob.insert(0, Token::Before);
             }
         }
         self.rules.push(Rule {
@@ -297,6 +326,8 @@ pub(crate) struct Present {
     pub(crate) files: [bool; 3],
     pub(crate) git: bool,
     pub(crate) jj: bool,
+    /// Such a name in capitals. ripgrep reads it with `--sort` and not without.
+    pub(crate) odd: bool,
 }
 
 impl Present {
@@ -306,12 +337,17 @@ impl Present {
         }
         self.git |= name == b".git";
         self.jj |= name == b".jj";
+        let mut known = FILES.iter().chain(&[".git", ".jj"]);
+        self.odd |= known.any(|&n| name != n.as_bytes() && name.eq_ignore_ascii_case(n.as_bytes()));
     }
 }
 
 impl Level {
     /// `path` is absolute and ends with a slash.
     pub(crate) fn below(above: Option<Arc<Level>>, path: &Path, has: Present) -> Option<Arc<Self>> {
+        if has.odd {
+            return None;
+        }
         let repository = has.git || has.jj;
         let start = path.as_os_str().len();
         if let Some(above) = &above

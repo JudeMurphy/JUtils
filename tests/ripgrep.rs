@@ -65,6 +65,10 @@ const RULES: &[&str] = &[
     "a/**",
     "a/**/b",
     "[!a]",
+    "*o*b*",
+    "a*/**/*b",
+    "*[!x]a*b*",
+    "**/*b*/**",
     "caf\u{e9}",
     "!.env",
     "!.hid/",
@@ -110,6 +114,9 @@ const LINES: &[&str] = &[
     "aa",
     "\u{e9}",
     "barfoo",
+    "\u{c9} foo",
+    "\u{e4}\u{416}",
+    "\u{c4}\u{436}",
     "foo-bar",
 ];
 const PATTERNS: &[&str] = &[
@@ -140,6 +147,11 @@ const PATTERNS: &[&str] = &[
     "x*",
     "caf\u{e9}",
     "zzz",
+    "\u{c9}",
+    "\u{e4}",
+    "\u{416}|x",
+    "foo|\u{c9}x?",
+    "\u{17f}",
     "\\S+foo",
 ];
 
@@ -413,7 +425,10 @@ fn each_kind_of_ignore_file_counts_in_its_order() {
         ("work/.gitignore", "git.txt\n!kept.txt\nboth.txt\n"),
         ("work/.ignore", "ignore.txt\n!both.txt\nlast.txt\n"),
         ("work/.rgignore", "rg.txt\n!last.txt\n"),
-        ("work/a/.gitignore", "!git.txt\n"),
+        // The class stands for the slash in `b/x9`.
+        ("work/a/.gitignore", "!git.txt\n*b[!y]x9\n"),
+        ("work/a/b/x9", "x\n"),
+        ("work/a/c/x9", "x\n"),
     ] {
         let path = home.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -431,7 +446,7 @@ fn each_kind_of_ignore_file_counts_in_its_order() {
         String::from_utf8(got.stdout).unwrap()
     };
     let bin = env!("CARGO_BIN_EXE_jutils");
-    let want = "a/both.txt\na/free.txt\na/git.txt\na/kept.txt\na/last.txt\n\
+    let want = "a/both.txt\na/c/x9\na/free.txt\na/git.txt\na/kept.txt\na/last.txt\n\
                 both.txt\nfree.txt\nkept.txt\nlast.txt\n";
     assert_eq!(list(bin, &["batch", "rg"], &["-l", "x"]), want);
     if let Some(rg) = ripgrep() {
@@ -444,5 +459,119 @@ fn each_kind_of_ignore_file_counts_in_its_order() {
             let theirs = list(&rg, &["--no-config", "--sort", "path"], options);
             assert_eq!(list(bin, &["batch", "rg"], options), theirs, "{options:?}");
         }
+    }
+}
+
+#[test]
+fn capitals_of_every_letter_match_with_the_fold_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "\u{e9} foo\n\u{c9} foo\n\u{e4}\n\u{c4}\n\u{436}\n\u{416}\ns\nk\n";
+    fs::write(dir.path().join("in"), text).unwrap();
+    fs::write(dir.path().join("ascii"), "s\nk\n").unwrap();
+    for (options, pattern, file, count) in [
+        ("-ic", "\u{c9}", "in", "2\n"),
+        ("-ic", "\u{e4}", "in", "2\n"),
+        ("-ic", "\u{416}", "in", "2\n"),
+        ("-ivc", "\u{c9}", "in", "6\n"),
+        ("-ic", "foo|\u{c4}", "in", "4\n"),
+        ("-ic", "\u{e9}|x", "in", "2\n"),
+        ("-iFc", "\u{c9} F", "in", "2\n"),
+        // The long s and the Kelvin sign are capitals of ASCII letters.
+        ("-ic", "\u{17f}|\u{212a}", "ascii", "2\n"),
+        ("-iFc", "\u{212a}", "ascii", "1\n"),
+        ("-c", "\u{c9}", "in", "1\n"),
+    ] {
+        let args = [options, pattern, file].map(str::to_owned);
+        let bin = env!("CARGO_BIN_EXE_jutils");
+        let got = run(bin, &["batch", "rg"], &args, dir.path(), dir.path(), None);
+        assert_eq!(String::from_utf8_lossy(&got.stdout), count, "{args:?}");
+    }
+}
+
+/// Any repository can bring such a rule along.
+#[test]
+fn a_rule_with_many_stars_takes_no_time() {
+    use wait_timeout::ChildExt;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    for (name, text) in [("a".repeat(200), "x\n"), ("a".repeat(199) + "b", "x\n")] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let six = "*a*a*a*a*a*b";
+    let many = "*a*a*a*a*a*a*a*a*a*a*b";
+    for (rule, globs) in [
+        (six, &[][..]),
+        (many, &[]),
+        ("**/*a*a*b/**/*a*a*b", &[]),
+        ("none", &["-g", "!*a*a*a*a*a*b"]),
+    ] {
+        fs::write(dir.path().join(".gitignore"), rule).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .args(["batch", "rg", "-c", "x"])
+            .args(globs)
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            // Without ripgrep a refusal is red too.
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        let ended = child.wait_timeout(limit).unwrap();
+        if ended.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(
+            ended.and_then(|status| status.code()),
+            Some(0),
+            "{rule} {globs:?}"
+        );
+        let mut got = String::new();
+        child.stdout.unwrap().read_to_string(&mut got).unwrap();
+        let other = if rule.contains("**") {
+            "a".repeat(199) + "b:1\n"
+        } else {
+            String::new()
+        };
+        assert_eq!(got, "a".repeat(200) + ":1\n" + &other, "{rule}");
+    }
+}
+
+/// ripgrep reads `.GitIgnore` with `--sort` and not without, so it answers such calls itself.
+#[test]
+fn ignore_files_in_other_spellings_are_left_to_ripgrep() {
+    for name in [".GitIgnore", ".IGNORE", ".GIT"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), "a\n").unwrap();
+        fs::write(dir.path().join("a"), "x\n").unwrap();
+        let bin = env!("CARGO_BIN_EXE_jutils");
+        for (option, code) in [("-l", 2), ("-luu", 0)] {
+            let args = [option, "x"].map(str::to_owned);
+            let got = run(bin, &["batch", "rg"], &args, dir.path(), dir.path(), None);
+            assert_eq!(got.status.code(), Some(code), "{name} {option}");
+        }
+    }
+}
+
+/// ripgrep matches its rules against such paths as written, and its versions differ.
+#[test]
+fn folders_with_odd_dots_are_left_to_ripgrep() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("lib/a"), "x\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_jutils");
+    for (folder, code) in [
+        ("./.", 2),
+        ("././lib", 2),
+        (".//lib", 2),
+        ("./lib", 0),
+        (".", 0),
+    ] {
+        let args = ["-l", "x", folder].map(str::to_owned);
+        let got = run(bin, &["batch", "rg"], &args, dir.path(), dir.path(), None);
+        assert_eq!(got.status.code(), Some(code), "{folder}");
     }
 }
