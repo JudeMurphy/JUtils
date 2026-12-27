@@ -112,10 +112,17 @@ fn merge(
     step().transpose()
 }
 
+/// `date -u` in the languages that call the days Sun and Mon.
+const PLAIN_DATE: &str = "%a %b %e %H:%M:%S UTC %Y";
+
 // Keep names, timezone extensions, padding modifiers and parsing with BSD date.
 pub(crate) fn date(args: &[&str], out: &mut impl Write) -> Outcome {
-    let ["-u", fmt] = args else { return None };
-    let format = fmt.strip_prefix('+')?;
+    let format = match args {
+        // The names in it are those of the locale. A host shell has checked its own.
+        ["-u"] if crate::EMBEDDED || english_time() => PLAIN_DATE,
+        ["-u", format] => format.strip_prefix('+')?,
+        _ => return None,
+    };
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
@@ -128,6 +135,18 @@ pub(crate) fn date(args: &[&str], out: &mut impl Write) -> Outcome {
     )
 }
 
+fn english_time() -> bool {
+    let name = ["LC_ALL", "LC_TIME", "LANG"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|name| !name.is_empty());
+    name.is_none_or(|name| {
+        ["C", "POSIX", "C.UTF-8", "en_US.UTF-8"]
+            .iter()
+            .any(|own| name == *own)
+    })
+}
+
 fn utc(format: &str, seconds: libc::time_t) -> Option<Vec<u8>> {
     if format == "%s" {
         return Some(seconds.to_string().into_bytes());
@@ -137,7 +156,7 @@ fn utc(format: &str, seconds: libc::time_t) -> Option<Vec<u8>> {
     }
     let mut chars = format.bytes();
     while let Some(b) = chars.next() {
-        if b == b'%' && !b"%YymdHMSFTjwu".contains(&chars.next()?) {
+        if format != PLAIN_DATE && b == b'%' && !b"%YymdHMSFTjwu".contains(&chars.next()?) {
             return None;
         }
     }
@@ -170,8 +189,11 @@ fn fixed_utc_formats() {
         (0, "%Y-%m-%dT%H:%M:%SZ", "1970-01-01T00:00:00Z"),
         (951782400, "%F %T %j", "2000-02-29 00:00:00 060"),
         (123456789, "%s", "123456789"),
+        (951782400, "at %H, be", "at 00, be"),
+        (951782400, PLAIN_DATE, "Tue Feb 29 00:00:00 UTC 2000"),
+        (0, PLAIN_DATE, "Thu Jan  1 00:00:00 UTC 1970"),
     ] {
         assert_eq!(utc(format, stamp).unwrap(), want.as_bytes());
     }
-    assert!(utc("%Z", 0).is_none());
+    assert!(utc("%Z", 0).is_none() && utc("%a", 0).is_none());
 }

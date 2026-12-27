@@ -982,6 +982,13 @@ fn shared_reads_never_expose_replace_or_paths_outside_root() {
         ["wc", "-l", "empty", "test file"],
         ["ls", "-t", "."],
         ["ls", "-t", "escape/."],
+        ["ls", "-d", ".."],
+        ["ls", "-d", "escape"],
+        ["ls", "empty", ".."],
+        ["ls", "-dt", "empty", "escape/empty"],
+        ["ls", ".", "escape"],
+        ["sed", "-n", "/a/p", "../empty"],
+        ["sed", "-n", "/a/,$p", "escape/empty"],
         ["wc", "-l", "test file", "../test file"],
         ["shasum", "-a", "256", "../empty"],
         ["replace", "test file", "--files", "test file", "empty"]

@@ -205,8 +205,9 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 | `sed -n '/^error/p' FILE` | Filter records with the same ASCII literals and optional anchors as the awk filters. Preserve a missing final newline. |
 | `sed -n '$=' FILE` | Stream the total record count. No output on empty input. |
 | `sed -n 30,100p FILE` | One positive line number (`30p`) or an inclusive ascending range. Reads to EOF to catch errors. |
+| `sed -n '/^fn main/,/^}/p' FILE` | Lines from one match to another, also `/a/,+5p`, `10,/b/p`, `/a/,$p`, several commands with `;` or `-e`, and `-E`. One text file up to 8 MiB. |
 | `sed 's/old/new/g' FILE` | Global literal substitution on bounded text. ASCII letters, digits, spaces, underscores and hyphens. Search length 1–128 bytes, replacement may be empty. |
-| `ls [DIR]` | One name per line in byte order. `-A` includes hidden names and `-a` adds `.` and `..`. Either can combine with `-1`. Root defaults to `-A`. No color or block size overrides. |
+| `ls [DIR]`, `ls NAME ...` | One name per line in byte order. Several folders get a heading each. `-d` and `-t` work with names. `-A` includes hidden names and `-a` adds `.` and `..`. Either can combine with `-1`. Root defaults to `-A`. No color or block size overrides. |
 | `find DIR [-maxdepth N] [-name PATTERN] [-type KIND] [-print]` | Physical walk, including hidden names. Use a positive depth, `f`, `d` or `l` and either order of name and type. Names allow ASCII letters, digits, spaces, `._+-` and an optional leading or trailing `*`. Use `-print0` for NUL separators. |
 | `wc -l FILE` | Also `-c`, `-lc`, `-cl` and `wc -l < FILE`. In the C or POSIX locale, `wc FILE` and `wc -w FILE` also count words. |
 | `sort FILE`, `sort -r FILE`, `sort -u FILE` | Bytewise order on bounded text up to 1,000,000 LF bytes. `-u` also handles larger sets with repeated lines under the limits below. |
@@ -249,9 +250,9 @@ Use captured output for the fast paths. The CLI, batch, agent and `jutils_read` 
 | --- | --- |
 | `grep -nE '^Error\|failed$' log`, `grep -F -e foo -e bar log` | One text file, up to 128 literal alternatives with optional anchors for ERE. Flags include `-n`, `-v`, `-c`, `-h` and byte-locale `-i`. Other expressions follow the row for patterns in named files. |
 | `shasum -a 256 a b` | Streams regular files through macOS CommonCrypto. Other algorithms delegate. |
-| `sed -n '10,20p;15p' log`, `sed -n -e 1p -e 3,5p log` | Decimal addresses in input order. Overlaps print once per matching command. Relative addresses delegate. |
+| `sed -n '10,20p;15p' log`, `sed -n -e 1p -e 3,5p log` | Decimal addresses in input order. Overlaps print once per matching command. |
 | `head -6 log`, `tail -1 log`, `wc -l a b` | Positive short counts without leading zeros. Multiple paths print the BSD total. |
-| `ls -t src` | Byte locale, one physical directory, no color overrides. Use standalone `ls -l` or `ls -ld` for long listings. |
+| `ls -t src`, `ls -dt out/*` | Byte locale, no color overrides. Use standalone `ls -l` or `ls -ld` for long listings. |
 
 Other bounded reads include `date -u +%Y-%m-%d`, `rev file` and, in byte order, `comm -23 left right` on sorted newline-terminated text. Uncertain forms such as timezone names and unterminated sort input on a 4 KiB boundary delegate, or are refused in a batch. A batch never launches a fallback program.
 

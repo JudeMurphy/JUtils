@@ -29,12 +29,14 @@ impl Collator {
             .iter()
             .filter_map(std::env::var_os)
             .find(|name| !name.is_empty())?;
-        if name == "C.UTF-8" {
-            return Some(Self { locale: None });
+        match name.to_str()? {
+            "C.UTF-8" => Some(Self { locale: None }),
+            "en_US.UTF-8" => Self::english(),
+            _ => None,
         }
-        if name != "en_US.UTF-8" {
-            return None;
-        }
+    }
+
+    pub(crate) fn english() -> Option<Self> {
         // SAFETY: the name is terminated and no base locale is given.
         let locale = unsafe {
             libc::newlocale(

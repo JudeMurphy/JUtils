@@ -96,7 +96,7 @@ Only for an authorized edit, run `~/.local/bin/jutils replace FILE --files OLD_F
 
 Project queries respect .gitignore. The root may lie in a repository below the current folder. Repositories below the root are left out and named as skipped. A root without files to read is an error. Check literal_lines for every literal site in scanned code, including Vue, Kotlin and Swift. Check index.skipped and index.literal_only before relying on syntax results. `search-many` names generated files and files over 2 MiB on line zero and ends with one line zero that counts every skipped file by reason. Use jutils_search_many with terms in MCP and jutils_impact only on an authorized --trusted-git server.
 
-Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Use jutils_read in MCP. Every CLI stage runs. No writes or shell programs.
+Group multi-file head, tail, wc, grep context or sed -n ranges with batch and :::. Ranges can be patterns: `sed -n '/^fn main/,/^}/p' file` or `sed -n '/ERROR/,+5p' log`. Use jutils_read in MCP. Every CLI stage runs. No writes or shell programs.
 
 Use `jutils edit` to change whole lines or parts of lines in one or more files. It reads blocks from standard input:
 

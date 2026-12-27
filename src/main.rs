@@ -32,6 +32,8 @@ mod rules;
 #[cfg(target_os = "macos")]
 mod run;
 #[cfg(target_os = "macos")]
+mod sed;
+#[cfg(target_os = "macos")]
 mod sha256;
 mod sorted;
 #[cfg(target_os = "macos")]
@@ -737,7 +739,7 @@ fn grep_or_native(
     }
     #[cfg(target_os = "macos")]
     if (c || records::verified_utf8_locale())
-        && let Some(result) = named::run(args, !c, out)
+        && let Some(result) = named::run(std::path::Path::new(""), args, !c, out)
     {
         return Ok(result);
     }
@@ -1076,7 +1078,17 @@ fn main() -> ExitCode {
         },
         #[cfg(target_os = "macos")]
         ("sed" | "cut" | "awk" | "sort" | "uniq" | "wc" | "comm", Some(a)) if fast && !c => {
-            files::run(tool, a, c, &mut out).or_else(|| records::batch_text(tool, a, &mut out))
+            let done =
+                files::run(tool, a, c, &mut out).or_else(|| records::batch_text(tool, a, &mut out));
+            if tool == "sed" {
+                sed::or_ranges(done, a, c, &mut out)
+            } else {
+                done
+            }
+        }
+        #[cfg(target_os = "macos")]
+        ("sed", Some(a)) if fast => {
+            sed::or_ranges(files::run(tool, a, c, &mut out), a, true, &mut out)
         }
         ("batch", Some(a)) if fast => return batch(a, c, &mut out),
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
@@ -1273,11 +1285,12 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
                 .or_else(|| recursive_stage(tool, argv, c, out))
                 .or_else(|| {
                     (*tool == "grep" && (c || records::verified_utf8_locale()))
-                        .then(|| named::run(argv, !c, out))
+                        .then(|| named::run(std::path::Path::new(""), argv, !c, out))
                         .flatten()
                 })
                 .or_else(|| match *tool {
                     "rg" => folders::run(argv, true, out),
+                    "sed" => sed::or_ranges(None, argv, c, out),
                     _ => None,
                 })
                 .or_else(|| native_read::run(tool, argv, out))

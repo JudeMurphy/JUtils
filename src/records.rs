@@ -435,6 +435,62 @@ pub(crate) fn ordered(
     }
 }
 
+/// `sort` on the text before a pipe, without a collator by bytes.
+#[allow(dead_code)] // Only a host shell has the whole text.
+pub(crate) fn sort_text(
+    options: &[&str],
+    data: &[u8],
+    collator: Option<&Collator>,
+    out: &mut impl Write,
+) -> Outcome {
+    let mut given = String::new();
+    for option in options {
+        given.push_str(option.strip_prefix('-').filter(|flags| !flags.is_empty())?);
+    }
+    let has = |flag| given.contains(flag);
+    if given.contains(|c| !"nru".contains(c))
+        || has('u') && given.len() > 1
+        || memchr(0, data).is_some()
+        || collator.is_some_and(|collator| !collator.certain(data))
+    {
+        return None;
+    }
+    if !has('n') {
+        return ordered(data, has('u'), has('r'), collator, out);
+    }
+    if data.len().is_multiple_of(4096) && !data.is_empty() && !data.ends_with(b"\n") {
+        return None;
+    }
+    // Equal numbers follow the order of the whole lines.
+    let mut rows = Vec::new();
+    ordered(data, false, false, collator, &mut rows)?.ok()?;
+    let mut rows: Vec<(u64, &[u8])> = split(&rows)
+        .map(|row| Some((leading_number(body(row))?, row)))
+        .collect::<Option<_>>()?;
+    rows.sort_by_key(|row| row.0);
+    if has('r') {
+        rows.reverse();
+    }
+    Some(
+        rows.iter()
+            .try_for_each(|(_, row)| out.write_all(row))
+            .map(|()| 0),
+    )
+}
+
+/// Signs, fractions and lines without a number stay with sort.
+fn leading_number(line: &[u8]) -> Option<u64> {
+    let digits = line.trim_ascii_start();
+    let end = digits
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if end == 0 || end > 18 || !matches!(digits.get(end), None | Some(b' ' | b'\t')) {
+        return None;
+    }
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
 fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) -> io::Result<u8> {
     for line in lines {
         out.write_all(line)?;
@@ -759,18 +815,53 @@ fn field_spec(options: &[&str]) -> Option<(u8, usize)> {
     Some((sep.as_bytes()[0], field))
 }
 
-fn slice(range: &str, input: impl Read, out: &mut impl Write) -> Outcome {
+/// The first and last place, and whether the rest of the line follows.
+fn places(range: &str) -> Option<(usize, usize, bool)> {
     let (lo, hi) = range.split_once('-').unwrap_or((range, range));
     let first = number(lo)?;
     let last = if hi.is_empty() { first } else { number(hi)? };
-    if first > last || last > 2048 {
-        return None;
+    (first <= last && last <= 2048).then_some((first, last, hi.is_empty()))
+}
+
+/// `cut` in a UTF-8 locale, where `-c` counts characters.
+#[allow(dead_code)] // Only a host shell has the whole text.
+pub(crate) fn cut_text(options: &[&str], text: &str, out: &mut impl Write) -> Outcome {
+    let range = match options {
+        ["-c", range] => range,
+        [arg] if arg.starts_with("-c") => &arg[2..],
+        _ => return cut_input(options, text.as_bytes(), out),
+    };
+    if text.is_ascii() {
+        return slice(range, text.as_bytes(), out);
     }
+    let (first, last, open) = places(range)?;
+    for row in text.split_inclusive('\n') {
+        let line = row.strip_suffix('\n').unwrap_or(row);
+        let ends = std::iter::once(line.len());
+        let mut places = line.char_indices().map(|(at, _)| at).chain(ends);
+        let from = places.nth(first - 1).unwrap_or(line.len());
+        let to = places.nth(last - first);
+        let end = to.filter(|_| !open).unwrap_or(line.len());
+        if let Err(error) = out.write_all(&line.as_bytes()[from..end]) {
+            return Some(Err(error));
+        }
+        // As in `slice`.
+        if (row.len() > line.len() || to.is_some())
+            && let Err(error) = out.write_all(b"\n")
+        {
+            return Some(Err(error));
+        }
+    }
+    Some(Ok(0))
+}
+
+fn slice(range: &str, input: impl Read, out: &mut impl Write) -> Outcome {
+    let (first, last, open) = places(range)?;
     Some(
         chunks(input, |buf| {
             for row in split(buf) {
                 let line = body(row);
-                let end = if hi.is_empty() {
+                let end = if open {
                     line.len()
                 } else {
                     last.min(line.len())
@@ -1426,15 +1517,7 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
         ("uniq", [] | ["-c"]) => {
             let collator = Collator::new()?;
             let data = text(regular(path)?)?;
-            std::str::from_utf8(&data).ok()?;
-            // Texts that only collate alike are one group for BSD uniq.
-            let mut last: Option<&[u8]> = None;
-            for (row, _) in runs(&data) {
-                if let Some(last) = last.replace(body(row)) {
-                    collator.order(last, body(row))?;
-                }
-            }
-            return Some(uniq(&data, !opts.is_empty(), out));
+            return collated_uniq(&data, !opts.is_empty(), &collator, out);
         }
         ("wc", [] | ["-w"]) if !path.starts_with('-') && verified_utf8_locale() => {
             return crate::files::word_count(
@@ -1900,6 +1983,24 @@ fn distinct(input: impl Read, sorted: bool, out: &mut impl Write) -> Outcome {
         rows.sort_unstable_by_key(|r| r.1);
     }
     Some(write_lines(rows.iter().map(|(row, _)| row.as_ref()), out))
+}
+
+/// `uniq` in the order of a UTF-8 locale.
+pub(crate) fn collated_uniq(
+    data: &[u8],
+    count: bool,
+    collator: &Collator,
+    out: &mut impl Write,
+) -> Outcome {
+    std::str::from_utf8(data).ok()?;
+    // Texts that only collate alike are one group for BSD uniq.
+    let mut last: Option<&[u8]> = None;
+    for (row, _) in runs(data) {
+        if let Some(last) = last.replace(body(row)) {
+            collator.order(last, body(row))?;
+        }
+    }
+    Some(uniq(data, count, out))
 }
 
 pub(crate) fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result<u8> {
