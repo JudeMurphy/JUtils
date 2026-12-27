@@ -13,35 +13,7 @@ const GITS: [&str; 2] = [
     "/Library/Developer/CommandLineTools/usr/bin/git",
     "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
 ];
-pub(crate) fn private(p: &str) -> bool {
-    p.split('/').any(|part| {
-        let n = part.to_ascii_lowercase();
-        n.starts_with(".env")
-            || n.starts_with(".tabl_runtime_env")
-            || matches!(
-                n.as_str(),
-                ".git"
-                    | ".ssh"
-                    | "keys"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | "credentials.json"
-                    | "secrets.json"
-            )
-            || [
-                ".p8",
-                ".pem",
-                ".key",
-                ".p12",
-                ".pfx",
-                ".keystore",
-                ".jks",
-                ".mobileprovision",
-            ]
-            .iter()
-            .any(|e| n.ends_with(e))
-    })
-}
+pub(crate) use crate::files::privacy::private;
 /// Folder names that are never read.
 fn left_out() -> Vec<&'static str> {
     EXCLUDED
@@ -88,6 +60,7 @@ fn listed(base: &str, root: &str) -> io::Result<Vec<u8>> {
     for d in left_out() {
         git.arg(format!("--exclude={d}/"));
     }
+    crate::session_git::exclude_private(&mut git);
     let output = git.current_dir(base).arg("--").arg(root).output()?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(io::Error::other("cannot enumerate project files"));
@@ -121,9 +94,6 @@ struct Listing {
 fn paths(root: &str, source: bool) -> io::Result<Listing> {
     validate_root(root)?;
     open(Path::new(root), true)?;
-    if private(root) {
-        return Err(io::Error::other("private path"));
-    }
     let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
     let (base, below) = if explicit { (root, ".") } else { split(root) };
     let (names, cut) = match ignored::files(base, below, &left_out()) {
@@ -133,6 +103,10 @@ fn paths(root: &str, source: bool) -> io::Result<Listing> {
             listed(base, below)?
                 .split(|&b| b == 0)
                 .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    !s.split(|&b| b == b'/')
+                        .any(crate::files::privacy::component)
+                })
                 .map(|raw| std::str::from_utf8(raw).map(str::to_owned))
                 .collect::<Result<_, _>>()
                 .map_err(|_| io::Error::other("non-UTF8 project path"))?,
@@ -149,17 +123,7 @@ fn paths(root: &str, source: bool) -> io::Result<Listing> {
         .filter(|p| !private(p))
         .map(|p| (format!("{}/", full(p).display()), "tool folder"))
         .collect();
-    // Only cache the name policy for consecutive siblings. An open must
-    // still check every path component, even when the spelling is unchanged.
-    let mut parent = ("", false);
     for p in &names {
-        let (folder, name) = p.rsplit_once('/').unwrap_or(("", p));
-        if folder != parent.0 {
-            parent = (folder, private(folder));
-        }
-        if parent.1 || private(name) {
-            continue;
-        }
         if p.ends_with('/') {
             skipped.push((full(p).display().to_string(), "inner repository"));
             continue;
@@ -237,6 +201,30 @@ mod tests {
         assert_eq!(read(&file, &mut data).unwrap(), Some("link"));
         assert!(data.is_empty());
         assert_eq!(read(&parent, &mut data).unwrap(), Some("special"));
+    }
+
+    #[test]
+    fn private_directories_pruned_in_both_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let physical = dir.path().canonicalize().unwrap();
+        let base = physical.to_str().unwrap();
+        for folder in ["KeYs", "user.PEM", ".Env.local", "keys2"] {
+            let path = dir.path().join("src").join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("a"), "test").unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), "!src/KeYs/\n").unwrap();
+        let want = ["src/keys2/a"];
+        assert_eq!(ignored::files(base, "src", &left_out()).unwrap().0, want);
+        std::fs::write(dir.path().join(".gitignore"), "a\\ b\n!src/KeYs/\n").unwrap();
+        assert!(ignored::files(base, "src", &left_out()).is_none());
+        use std::os::unix::fs::PermissionsExt;
+        let private = dir.path().join("src/KeYs");
+        let saved = private.metadata().unwrap().permissions();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0)).unwrap();
+        let result = listed(base, "src");
+        std::fs::set_permissions(&private, saved).unwrap();
+        assert_eq!(result.unwrap(), b"src/keys2/a\0");
     }
 
     #[test]
@@ -331,8 +319,11 @@ mod tests {
             if pick(20) == 0 {
                 let _ = std::fs::create_dir(folders[pick(folders.len())].join(".git"));
             }
-            let base = dir.path().to_str().unwrap();
-            let root = folders[pick(folders.len())].strip_prefix(base).unwrap();
+            let physical = dir.path().canonicalize().unwrap();
+            let base = physical.to_str().unwrap();
+            let root = folders[pick(folders.len())]
+                .strip_prefix(dir.path())
+                .unwrap();
             let root = root.to_str().filter(|r| !r.is_empty()).unwrap_or(".");
             let Some((mut got, _)) = ignored::files(base, root, &left_out()) else {
                 continue;

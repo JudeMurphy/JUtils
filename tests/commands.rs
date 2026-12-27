@@ -1514,6 +1514,29 @@ fn edit_changes_whole_lines_in_all_files_or_none() {
 }
 
 #[test]
+fn private_ignore_rules_cannot_change_public_search_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/KeYs")).unwrap();
+    fs::create_dir(root.join("src/build")).unwrap();
+    fs::write(root.join("src/safe.py"), "MATCH\n").unwrap();
+    fs::write(root.join("src/build/other"), "MATCH\n").unwrap();
+    // An escaped space normally delegates listing to Git, which omits tool-folder counts.
+    for rule in ["# control\n", "a\\ b\n"] {
+        fs::write(root.join("src/KeYs/.gitignore"), rule).unwrap();
+        let out = cli(root)
+            .args(["search-many", "--root", "src", "MATCH"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            b"src/safe.py:1:MATCH\nsrc:0:skipped (1 tool folder)\n"
+        );
+    }
+}
+
+#[test]
 fn search_many_checks_each_leaf_and_exact_parent_with_nested_globs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

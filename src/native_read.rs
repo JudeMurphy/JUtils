@@ -272,6 +272,9 @@ pub(crate) fn run(tool: &str, args: &[&str], out: &mut impl Write) -> Outcome {
             [p] => *p,
             _ => return None,
         };
+        if files::privacy::private(path) {
+            return None;
+        }
         if path != "."
             && path
                 .split('/')

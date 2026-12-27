@@ -1,5 +1,5 @@
 //! Read-only summary for an explicitly trusted checkout.
-use crate::session_git::{EXCLUSIONS, Git, IGNORE_DIRTY};
+use crate::session_git::{Git, IGNORE_DIRTY, exclusions};
 use std::io::{self, BufRead, BufReader, Read};
 
 pub fn summary(root: &str) -> io::Result<String> {
@@ -16,7 +16,7 @@ pub fn summary(root: &str) -> io::Result<String> {
         cmd.current_dir(root);
         cmd.args(args);
         if paths {
-            cmd.arg("--").arg(".").args(EXCLUSIONS);
+            cmd.arg("--").arg(".").args(exclusions());
         }
         let (status, stdout, stderr) = Git::capture(cmd, Vec::new())?;
         if !status.success() || !stderr.is_empty() {
@@ -79,7 +79,7 @@ pub fn summary(root: &str) -> io::Result<String> {
         if cached {
             cmd.arg("--cached");
         }
-        cmd.arg("--").arg(".").args(EXCLUSIONS);
+        cmd.arg("--").arg(".").args(exclusions());
         let mut child = cmd.spawn()?;
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();

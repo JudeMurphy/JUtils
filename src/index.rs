@@ -64,11 +64,10 @@ const EXCLUDED: &[&str] = &[
 ];
 
 pub fn validate_root(root: &str) -> io::Result<()> {
-    if root != "."
-        && root
-            .split('/')
-            .any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
-    {
+    if project::private(root) {
+        return Err(io::Error::other("private path"));
+    }
+    if root != "." && root.split('/').any(|p| matches!(p, "" | "." | "..")) {
         return Err(io::Error::other(
             "expected a physical relative index directory",
         ));
@@ -683,7 +682,7 @@ fn entries(dir: File, mut visit: impl FnMut(&OsStr, u8) -> io::Result<()>) -> io
             }
             let p = (&raw const (*entry).d_name).cast::<u8>();
             let name = std::slice::from_raw_parts(p, (*entry).d_namlen as usize);
-            if matches!(name, b"." | b"..") || name.eq_ignore_ascii_case(b".git") {
+            if matches!(name, b"." | b"..") || crate::files::privacy::component(name) {
                 continue;
             }
             let kind = (*entry).d_type;

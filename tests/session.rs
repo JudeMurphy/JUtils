@@ -76,6 +76,33 @@ impl Drop for Client {
 }
 
 #[test]
+fn private_components_are_skipped_before_worker_reads() {
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("src/KeYs")).unwrap();
+    fs::write(dir.path().join("src/KeYs/a"), "hidden").unwrap();
+    fs::write(dir.path().join("src/open"), "keys\n").unwrap();
+    let denied = agent()
+        .arg("--root")
+        .arg(dir.path().join("src/KeYs"))
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(2));
+    let rows = Client::new(dir.path(), &[]).read(json!([
+        ["index", "files", "src"],
+        ["grep", "keys", "src/open"],
+        ["cat", "src/KeYs/a"],
+        ["ls", "-l", "src/KeYs"],
+        ["index", "lines", "src/KeYs", "hidden"],
+        ["understand", "src/KeYs", "hidden"]
+    ]));
+    assert_eq!(rows[0]["out"], "src/open\n");
+    assert_eq!(rows[1]["out"], "keys\n");
+    for row in &rows.as_array().unwrap()[2..] {
+        assert_eq!(row["status"], 2, "{row}");
+    }
+}
+
+#[test]
 fn independent_bounded_records() {
     let dir = fixture();
     let root = dir.path();
@@ -337,6 +364,8 @@ fn fresh_git_deltas_and_batch_objects() {
     );
     fs::write(dir.path().join("test file"), "dirty\n").unwrap();
     fs::write(dir.path().join("new\nname"), "new\n").unwrap();
+    fs::create_dir_all(dir.path().join("src/KeYs")).unwrap();
+    fs::write(dir.path().join("src/KeYs/untracked"), "hidden").unwrap();
     let change = c.read(changes.clone())[0].clone();
     assert_eq!(change["added"], " M test file\u{0}?? new\nname\0");
     assert_eq!(c.read(changes.clone())[0]["added"], "");

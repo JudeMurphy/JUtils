@@ -420,6 +420,9 @@ fn start() -> io::Result<()> {
         git = Some(session_git::Git::new("/usr/bin/git".into()));
     }
     if let Some(path) = root {
+        if files::privacy::private(&path.to_string_lossy()) {
+            return Err(io::Error::other("private path"));
+        }
         env::set_current_dir(path)?;
     }
     if !files::standard_mode() {

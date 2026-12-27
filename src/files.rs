@@ -1,3 +1,5 @@
+#[path = "privacy.rs"]
+pub(crate) mod privacy;
 use crate::{collate::Collator, records};
 use memchr::memchr_iter;
 use std::env;
@@ -35,6 +37,9 @@ pub(crate) fn on_devfs(meta: &fs::Metadata) -> Option<bool> {
 }
 
 pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
+    if (crate::SESSION || crate::EMBEDDED) && privacy::private(path) {
+        return None;
+    }
     if path.starts_with(['-', '+']) || path.starts_with("/dev/") {
         return None;
     }
@@ -968,6 +973,9 @@ fn directory(
 ) -> Outcome {
     let ls = flags.is_some();
     let timed = flags == Some("-t");
+    if crate::SESSION && privacy::private(path) {
+        return None;
+    }
     let mut times = Vec::<(i64, i64)>::new();
     if crate::SESSION
         && std::path::Path::new(path).components().any(|part| {
@@ -1050,7 +1058,11 @@ fn directory(
             }
             let raw_name = (&raw const (*entry).d_name).cast::<u8>();
             let name = std::slice::from_raw_parts(raw_name, (*entry).d_namlen as usize);
-            if name == b"." || name == b".." || (!hidden && name.starts_with(b".")) {
+            if name == b"."
+                || name == b".."
+                || (!hidden && name.starts_with(b"."))
+                || (crate::SESSION && privacy::component(name))
+            {
                 continue;
             }
             if timed {

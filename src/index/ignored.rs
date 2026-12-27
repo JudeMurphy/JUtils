@@ -74,7 +74,16 @@ fn rules(folder: &Path) -> Option<Vec<Rule>> {
     if !meta.is_file() || meta.len() > 1 << 20 {
         return None;
     }
-    let text = String::from_utf8(fs::read(path).ok()?).ok()?;
+    use std::io::Read;
+    let mut text = String::new();
+    super::super::open(&path, false)
+        .ok()?
+        .take((1 << 20) + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 1 << 20 {
+        return None;
+    }
     if text.contains(['\\', '\0', '\u{feff}']) {
         return None;
     }
@@ -130,7 +139,6 @@ impl Walk<'_> {
         self.rules.push((path.len(), rules(&folder)?));
         for entry in fs::read_dir(folder).ok()? {
             let entry = entry.ok()?;
-            let kind = entry.file_type().ok()?;
             let name = entry.file_name();
             // Git judges a name that is no text by its bytes.
             let name = name.to_str()?;
@@ -140,6 +148,10 @@ impl Walk<'_> {
                 }
                 return None;
             }
+            if crate::files::privacy::component(name.as_bytes()) {
+                continue;
+            }
+            let kind = entry.file_type().ok()?;
             let length = path.len();
             path.push_str(name);
             let ignored = self.ignored(path, name, kind.is_dir());
@@ -166,6 +178,9 @@ impl Walk<'_> {
 /// folder `names` leaves out, and the folders that only `names` leaves out.
 /// Git's own settings do not count.
 pub(super) fn files(base: &str, root: &str, names: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    if super::private(root) {
+        return None;
+    }
     let base = PathBuf::from(base);
     let mut walk = Walk {
         base: &base,

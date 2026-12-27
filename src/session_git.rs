@@ -10,20 +10,36 @@ use std::{
     thread,
 };
 
-pub(crate) const EXCLUSIONS: &[&str] = &[
-    ":(exclude,icase).env*",
-    ":(exclude,icase).tabl_runtime_env*",
-    ":(exclude,icase)*.key",
-    ":(exclude,icase)*.pem",
-    ":(exclude,icase)*.p12",
-    ":(exclude,icase)*.p8",
-    ":(exclude,icase)*.pfx",
-    ":(exclude,icase)*.jks",
-    ":(exclude,icase)*.keystore",
-    ":(exclude,icase,glob)**/keys/**",
-    ":(exclude,icase)id_rsa",
-    ":(exclude,icase)id_ed25519",
-];
+fn private_patterns() -> impl Iterator<Item = String> {
+    use crate::files::privacy::{EXACT, PREFIX, SUFFIX};
+    EXACT
+        .iter()
+        .map(|s| s.to_string())
+        .chain(PREFIX.iter().map(|s| format!("{s}*")))
+        .chain(SUFFIX.iter().map(|s| format!("*{s}")))
+}
+
+pub(crate) fn exclusions() -> impl Iterator<Item = String> {
+    private_patterns().flat_map(|name| {
+        let path = format!(":(exclude,icase,glob)**/{name}");
+        [format!("{path}/**"), path]
+    })
+}
+
+// Git must prune the directory itself before reading its ignore file. Keep public rules case sensitive.
+pub(crate) fn exclude_private(cmd: &mut Command) {
+    for name in private_patterns() {
+        let mut arg = String::from("--exclude=");
+        for ch in name.chars() {
+            if ch.is_ascii_lowercase() {
+                arg.extend(['[', ch, ch.to_ascii_uppercase(), ']']);
+            } else {
+                arg.push(ch);
+            }
+        }
+        cmd.arg(arg);
+    }
+}
 /// Looking for changes inside a submodule would run its programs.
 pub(crate) const IGNORE_DIRTY: &str = "--ignore-submodules=dirty";
 pub struct Git {
@@ -127,9 +143,13 @@ impl Git {
     fn inspect(&self, args: &[&str], warnings: &mut String) -> io::Result<Vec<u8>> {
         let mut cmd = self.quiet(&self.programs(".")?)?;
         let (root, opts) = args.split_last().unwrap();
-        cmd.args(opts)
+        cmd.args(opts);
+        if opts[0] == "ls-files" {
+            exclude_private(&mut cmd);
+        }
+        cmd.arg("--")
             .arg(format!(":(literal){root}"))
-            .args(EXCLUSIONS);
+            .args(exclusions());
         let (exit, out, err) = Self::capture(cmd, Vec::new())?;
         warnings.push_str(std::str::from_utf8(&err).map_err(io::Error::other)?);
         if !exit.success() {
@@ -163,7 +183,6 @@ impl Git {
                 "--raw",
                 "-z",
                 "HEAD",
-                "--",
                 root,
             ],
             &mut warnings,
@@ -178,7 +197,6 @@ impl Git {
                 "--unmerged",
                 "--exclude-standard",
                 "-z",
-                "--",
                 root,
             ],
             &mut warnings,
@@ -199,14 +217,17 @@ impl Git {
                     "--untracked-files=all",
                     IGNORE_DIRTY,
                     "-z",
-                ]);
+                    "--",
+                ])
+                .args(exclusions());
             }
             ["diff"] | ["diff", "--cached"] => {
                 cmd = self.quiet(&self.programs(".")?)?;
                 cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
                     .arg(IGNORE_DIRTY)
                     .args(&args[1..])
-                    .arg("--");
+                    .arg("--")
+                    .args(exclusions());
             }
             [mode @ ("objects" | "sizes"), names @ ..] if !names.is_empty() => {
                 for name in names {

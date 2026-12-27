@@ -34,6 +34,11 @@ use filters::Buffer;
 pub use filters::run as filter;
 use std::{fs, io, path::Path};
 
+/// Let the shell defer explicit native commands before opening a private input.
+pub fn private_path(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').any(files::privacy::component)
+}
+
 /// Prepare a complete read before committing any output. The host checks command
 /// identity, shell options, environment and descriptors. None means run normally.
 pub fn read(
@@ -79,6 +84,13 @@ fn one(
     original: &mut Option<fs::File>,
 ) -> Option<u8> {
     let (&tool, args) = argv.split_first()?;
+    #[cfg(target_os = "macos")]
+    if matches!(tool, "ls" | "stat" | "readlink" | "realpath")
+        && (files::privacy::private(cwd.to_str()?)
+            || args.iter().any(|s| files::privacy::private(s)))
+    {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     if tool == "shasum" {
         return sha256::run(cwd, args, out)?.ok();
