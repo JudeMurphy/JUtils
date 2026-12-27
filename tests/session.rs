@@ -392,7 +392,14 @@ fn a_checkout_is_read_without_the_programs_it_names() {
             .output()
             .unwrap();
         let mut c = Client::new(&main, &["--git", "/usr/bin/git"]);
-        let rows = ["status", "changes", "diff"].map(|a| c.read(json!([["git", a]]))[0].clone());
+        let rows = [
+            json!(["git", "status"]),
+            json!(["git", "changes"]),
+            json!(["git", "diff"]),
+            json!(["git", "objects", ":a.rs"]),
+            json!(["git", "sizes", ":0:a.rs"]),
+        ]
+        .map(|a| c.read(json!([a]))[0].clone());
         let text = String::from_utf8(r.stdout).unwrap();
         (r.status.success(), text, rows)
     };

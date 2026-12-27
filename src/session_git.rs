@@ -66,16 +66,15 @@ impl Git {
 
     /// The filters and hooks that the checkout in `dir` names.
     pub(crate) fn programs(&self, dir: &str) -> io::Result<Vec<String>> {
-        // A caller's `git -c` would win over `quiet`.
-        std::env::var_os("GIT_CONFIG_PARAMETERS")
-            .is_none()
-            .then(|| git_config::program_keys(&self.path, &[dir]))
-            .flatten()
-            .ok_or_else(programs_run)
+        git_config::program_keys(&self.path, &[dir]).ok_or_else(programs_run)
     }
 
-    /// A command that starts none of those programs.
+    /// A command that starts no monitor and none of these programs.
     pub(crate) fn quiet(&self, programs: &[String]) -> io::Result<Command> {
+        // A caller's `git -c` would win over these settings.
+        if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+            return Err(programs_run());
+        }
         let mut cmd = self.command();
         git_config::override_config(&mut cmd, programs).ok_or_else(programs_run)?;
         Ok(cmd)
@@ -216,6 +215,8 @@ impl Git {
                     }
                     writeln!(&mut input, "{name}")?;
                 }
+                // A name in the index reads it, and with it the monitor. Filters stay out.
+                cmd = self.quiet(&[])?;
                 cmd.arg("cat-file")
                     .arg(if *mode == "objects" {
                         "--batch"

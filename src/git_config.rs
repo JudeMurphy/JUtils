@@ -7,14 +7,24 @@ use std::{
 /// The Git behind `/usr/bin/git`. That one only looks up the selected developer folder,
 /// which takes longer than most reads.
 pub(crate) fn apple_git() -> &'static str {
-    const GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
-    // Without the link, Xcode is the default.
-    let selected = std::fs::read_link("/var/db/xcode_select_link")
-        .map_or(true, |dir| GIT.strip_suffix("/usr/bin/git") == dir.to_str());
-    if selected && std::env::var_os("DEVELOPER_DIR").is_none() && Path::new(GIT).is_file() {
-        GIT
+    if std::env::var_os("DEVELOPER_DIR").is_some() {
+        return LOOKUP;
+    }
+    selected(&["/var/select/developer_dir", "/var/db/xcode_select_link"])
+}
+
+const LOOKUP: &str = "/usr/bin/git";
+
+/// The first of these links that exists names the folder. Without one, Xcode is the default.
+fn selected(links: &[&str]) -> &'static str {
+    const XCODE: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+    let dir = links.iter().find_map(|link| std::fs::read_link(link).ok());
+    if dir.is_none_or(|dir| dir.join("usr/bin/git") == Path::new(XCODE))
+        && Path::new(XCODE).is_file()
+    {
+        XCODE
     } else {
-        "/usr/bin/git"
+        LOOKUP
     }
 }
 
@@ -90,4 +100,23 @@ pub(crate) fn override_config(cmd: &mut Command, programs: &[String]) -> Option<
     }
     cmd.env("GIT_CONFIG_COUNT", n.to_string());
     Some(())
+}
+
+#[test]
+fn another_selected_folder_keeps_the_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = |name: &str, to: &str| {
+        let path = dir.path().join(name);
+        std::os::unix::fs::symlink(to, &path).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let xcode = link("xcode", "/Applications/Xcode.app/Contents/Developer");
+    let other = link("other", "/Library/Developer/CommandLineTools");
+    let (xcode, other) = (xcode.as_str(), other.as_str());
+    assert_eq!(selected(&[other]), LOOKUP);
+    assert_eq!(selected(&[other, xcode]), LOOKUP);
+    assert_eq!(selected(&["/no/link", other]), LOOKUP);
+    for links in [&[xcode][..], &[xcode, other], &["/no/link"]] {
+        assert_eq!(selected(links), selected(&[]), "{links:?}");
+    }
 }
