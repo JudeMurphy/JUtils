@@ -235,6 +235,68 @@ fn scan(
     (seen == files.len()).then_some(())
 }
 
+// With no shared lines, every line is either added or deleted. Leave hunk
+// selection, binary data, path abbreviation and localized output to Git.
+fn replacement_stat(
+    repo: &Repository,
+    root: &Path,
+    dirs: &Dirs<'_>,
+    changes: &[(bool, String)],
+) -> Option<Vec<u8>> {
+    let mut tracked = changes.iter().filter(|(untracked, _)| !untracked);
+    let Some((_, path)) = tracked.next() else {
+        return Some(Vec::new());
+    };
+    if tracked.next().is_some() || path.len() > 30 {
+        return None;
+    }
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let entry = dirs.get(dir)?.get(name)?.1;
+    let file = root.join(path);
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file()
+        || meta.len() > 256 << 10
+        || word(entry, 36)? > 256 << 10
+        || meta.mode() & 0o100 != word(entry, 24)? & 0o100
+    {
+        return None;
+    }
+    let (kind, old) = repo.objects()?.read(&entry[40..60].try_into().ok()?, 0)?;
+    let new = local(&file)??;
+    if kind != BLOB
+        || [&old, &new]
+            .iter()
+            .any(|b| b.len() > 256 << 10 || !b.ends_with(b"\n") || b.contains(&0))
+    {
+        return None;
+    }
+    let removed = memchr::memchr_iter(b'\n', &old).count();
+    let added = memchr::memchr_iter(b'\n', &new).count();
+    let total = removed + added;
+    if total > 8192 {
+        return None;
+    }
+    let lines: std::collections::HashSet<_> = old.split_inclusive(|b| *b == b'\n').collect();
+    if new
+        .split_inclusive(|b| *b == b'\n')
+        .any(|s| lines.contains(s))
+    {
+        return None;
+    }
+    // Git's default 80-column stat reserves six columns for spacing and
+    // separators. Give the smaller side one sign, then its share of the rest.
+    let width = (74 - path.len() - total.to_string().len()).min(total);
+    let short = 1 + added.min(removed) * (width - 1) / total;
+    let plus = if added < removed {
+        short
+    } else {
+        width - short
+    };
+    let plural = |n| if n == 1 { "" } else { "s" };
+    Some(format!(" {path} | {total} {}{}\n 1 file changed, {added} insertion{}(+), {removed} deletion{}(-)\n",
+        "+".repeat(plus), "-".repeat(width - plus), plural(added), plural(removed)).into_bytes())
+}
+
 fn local(path: &Path) -> Option<Option<Vec<u8>>> {
     let file = match File::options()
         .read(true)
@@ -385,8 +447,15 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     {
         *selected = program;
     }
-    // Diff uses only the guarded launcher. Git still computes the entire stat.
-    if stat {
+    if stat
+        && (repo.custom_hooks
+            || selected.is_none()
+            || std::env::vars_os().any(|(k, v)| {
+                matches!(k.to_str(), Some("LANGUAGE" | "COLUMNS"))
+                    || (matches!(k.to_str(), Some("LANG" | "LC_ALL" | "LC_MESSAGES"))
+                        && !matches!(v.to_str(), Some("C" | "POSIX" | "en_US.UTF-8")))
+            }))
+    {
         return None;
     }
     let ignored = Ignores::load(
@@ -442,6 +511,11 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
             Some(all)
         })?);
     }
+    let summary = if stat {
+        Some(replacement_stat(&repo, &root, &dirs, &changes)?)
+    } else {
+        None
+    };
     let after = fs::symlink_metadata(&file).ok()?;
     if before.ino() != after.ino()
         || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
@@ -449,6 +523,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         || repo.named("HEAD")? != head
     {
         return None;
+    }
+    if let Some(summary) = summary {
+        return Some(summary);
     }
     changes.sort_unstable();
     let mut out = Vec::new();
@@ -490,6 +567,7 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     fs::create_dir_all(root.join("src/lib")).unwrap();
     fs::write(root.join("src/lib/a"), "tracked\n").unwrap();
     fs::write(root.join(".gitignore"), "build/\n").unwrap();
+    fs::write(root.join("x"), "a\n".repeat(72)).unwrap();
     git(&["add", "."]);
     git(&[
         "-c",
@@ -504,6 +582,10 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     let read = |args: &[&str]| read(args, &mut None);
     let compare = || assert_eq!(read(args), Some(git(args)));
     compare();
+    let stat = &["-C", root.to_str().unwrap(), "diff", "--stat"];
+    fs::write(root.join("x"), "b\n".repeat(52)).unwrap();
+    assert_eq!(read(stat), Some(git(stat)));
+    git(&["checkout", "--", "x"]);
     // Simulate a ctime-only change without waiting for the filesystem clock.
     let file = root.join(".git/index");
     let mut bytes = fs::read(&file).unwrap();
@@ -525,8 +607,12 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     fs::create_dir(&private).unwrap();
     assert_eq!(read(args), None);
     fs::remove_dir(private).unwrap();
-    let stat = &["-C", root.to_str().unwrap(), "diff", "--stat"];
     let mut launch = None;
+    for count in [1, 2, 61, 72, 120, 1000] {
+        fs::write(root.join("src/lib/a"), "replacement\n".repeat(count)).unwrap();
+        assert_eq!(self::read(stat, &mut launch), Some(git(stat)));
+    }
+    fs::write(root.join("src/lib/a"), "tracked\nmore\n").unwrap();
     assert_eq!(self::read(stat, &mut launch), None);
     assert_eq!(launch, Some(crate::git_config::apple_git()));
     // A configured clean filter is dormant without any attributes.
@@ -539,6 +625,8 @@ fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
     git(&["config", "remote.origin.url", "local"]);
     git(&["config", "branch.topic.remote", "origin"]);
     git(&["config", "core.hooksPath", ".hooks"]);
+    fs::write(root.join("src/lib/a"), "new content\n").unwrap();
+    assert_eq!(read(stat), None);
     git(&["config", "core.ignoreCase", "true"]);
     let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config/git");
     fs::create_dir_all(&global).unwrap();

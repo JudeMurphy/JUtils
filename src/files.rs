@@ -852,6 +852,27 @@ pub(crate) fn line_range<'a>(
     &buf[from..]
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn trailing_slash_find_stays_native() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = tmp.path().join("tree.rs");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("child.rs"), "").unwrap();
+    let root = format!("{}/", tree.display());
+    let mut out = Vec::new();
+    assert_eq!(
+        find_named(&root, "*.rs", None, usize::MAX, b'\n', &mut out)
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(out, format!("{root}\n{root}child.rs\n").as_bytes());
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(tree, &link).unwrap();
+    assert!(find_named(&format!("{}/", link.display()), "*", None, 2, 0, &mut out).is_none());
+}
+
 #[cfg(target_os = "macos")]
 fn find_named(
     path: &str,
@@ -865,8 +886,12 @@ fn find_named(
         .strip_prefix('*')
         .or_else(|| pattern.strip_suffix('*'))
         .unwrap_or(pattern);
+    // BSD find prints the root as supplied, then uses one separator for children.
+    // Open the stripped path so O_NOFOLLOW still checks the last component.
+    let root_path = path.strip_suffix('/').unwrap_or(path);
     if path.starts_with(['-', '!', '('])
-        || path.ends_with('/')
+        || root_path.is_empty()
+        || root_path.ends_with('/')
         || pattern.is_empty()
         || !key
             .bytes()
@@ -882,10 +907,13 @@ fn find_named(
         path: path.as_bytes().to_vec(),
         output: Vec::new(),
     };
-    if kind.is_none_or(|k| k == libc::DT_DIR) && walk.matches(path.rsplit('/').next()?.as_bytes()) {
+    if kind.is_none_or(|k| k == libc::DT_DIR)
+        && walk.matches(root_path.rsplit('/').next()?.as_bytes())
+    {
         walk.emit()?;
     }
-    let root = std::ffi::CString::new(path).ok()?;
+    walk.path.truncate(root_path.len());
+    let root = std::ffi::CString::new(root_path).ok()?;
     walk.directory(libc::AT_FDCWD, &root, 0)?;
     Some(out.write_all(&walk.output).map(|_| 0))
 }

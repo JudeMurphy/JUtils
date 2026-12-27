@@ -442,6 +442,7 @@ struct Repository {
     objects: OnceCell<Option<Objects>>,
     abbrev: Option<usize>,
     ignore_case: bool,
+    custom_hooks: bool,
 }
 
 /// Settings that change nothing in these answers. All others leave the call to Git.
@@ -480,6 +481,7 @@ fn settings(
     tree: &mut bool,
     status: bool,
     ignore_case: &mut bool,
+    custom_hooks: &mut bool,
 ) -> Option<()> {
     let Some(data) = small(path)? else {
         return Some(());
@@ -529,6 +531,7 @@ fn settings(
             }
             "extensions.worktreeconfig" => *tree = value != "false",
             "core.ignorecase" => *ignore_case = value == "true",
+            "core.hookspath" => *custom_hooks = true,
             _ => {}
         }
     }
@@ -625,8 +628,16 @@ impl Repository {
         }
         files.push(common.join("config"));
         let mut ignore_case = false;
+        let mut custom_hooks = false;
         for file in files {
-            settings(&file, &mut abbrev, &mut extra, status, &mut ignore_case)?;
+            settings(
+                &file,
+                &mut abbrev,
+                &mut extra,
+                status,
+                &mut ignore_case,
+                &mut custom_hooks,
+            )?;
         }
         if extra {
             settings(
@@ -635,6 +646,7 @@ impl Repository {
                 &mut extra,
                 status,
                 &mut ignore_case,
+                &mut custom_hooks,
             )?;
         }
         // Git looks for these before it takes a folder as a repository.
@@ -671,6 +683,7 @@ impl Repository {
             packed,
             abbrev,
             ignore_case,
+            custom_hooks,
         })
     }
 

@@ -59,6 +59,8 @@ fn physical_find_matches_including_sibling_order_and_changes() {
         for args in [
             &["tree.rs", "-name", "*.rs", "-type", "f"][..],
             &["./tree.rs", "-type", "f", "-name", "Cargo.toml", "-print"],
+            &["tree.rs/", "-name", "*.rs"],
+            &["./tree.rs/", "-name", "tree.rs", "-print0"],
             &["tree.rs", "-name", "*.rs", "-print"],
             &[".", "-name", "*"],
             &["tree.rs", "-name", "tree.rs"],
