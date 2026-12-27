@@ -62,7 +62,7 @@ cargo build --locked --release
 <details>
 <summary><strong>Install locally or build a universal binary</strong></summary>
 
-The native build above is ready to use. To install it under an unused name in your own bin directory, run the following commands. The copy skips existing files.
+The native build above is ready to use. With `MACOSX_DEPLOYMENT_TARGET=12.0` in front it starts a little faster on Apple silicon, but does not run on macOS 11. To install it under an unused name in your own bin directory, run the following commands. The copy skips existing files.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
