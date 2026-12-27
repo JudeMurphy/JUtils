@@ -293,9 +293,11 @@ fn mark(path: &CStr) -> u8 {
 
 fn join(folder: &[u8], name: &[u8]) -> Option<CString> {
     let mut path = Vec::with_capacity(folder.len() + name.len() + 2);
-    path.extend_from_slice(folder);
-    if !folder.is_empty() && !folder.ends_with(b"/") {
-        path.push(b'/');
+    if !name.starts_with(b"/") {
+        path.extend_from_slice(folder);
+        if !folder.is_empty() && !folder.ends_with(b"/") {
+            path.push(b'/');
+        }
     }
     path.extend_from_slice(name);
     CString::new(path).ok()

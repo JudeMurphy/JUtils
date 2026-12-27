@@ -305,8 +305,10 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
 #[cfg(test)]
 #[test]
 fn ls_answers_like_the_program() {
-    let dir = std::env::temp_dir().join(format!("jutils-ls-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("jutils-ls-names-{}", std::process::id()));
     fs::create_dir_all(dir.join("d/sub")).unwrap();
+    // An absolute name must not lead to this one.
+    fs::create_dir(dir.join("bin")).unwrap();
     for name in [
         "b.x",
         "a.x",
@@ -361,6 +363,9 @@ fn ls_answers_like_the_program() {
         ("-", false),
         ("-l a.x", false),
         ("-- a.x", true),
+        ("/bin", true),
+        ("-t /bin d", true),
+        (&format!("{0}/d {0}/a.x b.x", dir.display()), true),
     ] {
         let args: Vec<_> = line.split(' ').filter(|word| !word.is_empty()).collect();
         let argv: Vec<_> = std::iter::once("ls").chain(args.iter().copied()).collect();
@@ -376,7 +381,7 @@ fn ls_answers_like_the_program() {
             if got.is_some() != answered
                 || got.is_some_and(|(code, out)| code != 0 || out != want.stdout)
             {
-                wrong.push((line, locale));
+                wrong.push((line.to_owned(), locale));
             }
         }
     }
