@@ -767,33 +767,7 @@ pub(crate) fn run(
     } else {
         ask.paths.clone()
     };
-    let current = std::env::current_dir().ok()?;
-    let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
-    let target = File::from(target).metadata().ok()?;
-    let mut search = Search {
-        judge: if ask.files {
-            None
-        } else {
-            Some(Judge::new(&ask)?)
-        },
-        choice: Choice::new(globs, ask.hidden, ask.all, &current)?,
-        names: ask.names.unwrap_or(roots.len() > 1),
-        ask: &ask,
-        target: target.is_file().then(|| (target.dev(), target.ino())),
-        // macOS opens files one after the other, so more threads cost more than they bring.
-        limit: cores().min(if crate::stages::rg_threads().is_some() {
-            5
-        } else {
-            6
-        }),
-        queue: Mutex::default(),
-        more: Condvar::new(),
-        failed: AtomicBool::new(false),
-        searched: AtomicBool::new(false),
-        size: AtomicUsize::new(0),
-        found: Mutex::default(),
-    };
-    let mut tasks = Vec::new();
+    let mut folders = Vec::new();
     let mut files = Vec::new();
     for (root, &path) in roots.iter().enumerate() {
         // ripgrep compares such paths with the rules in its own way.
@@ -811,7 +785,36 @@ pub(crate) fn run(
         if !meta.is_dir() || crate::files::on_devfs(&meta)? {
             return None;
         }
-        search.names = ask.names.unwrap_or(true);
+        folders.push((root, path));
+    }
+    // Explicit files and pipe input never consult directory ignore rules or start workers.
+    let current = std::env::current_dir().ok()?;
+    let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
+    let target = File::from(target).metadata().ok()?;
+    let mut search = Search {
+        judge: if ask.files {
+            None
+        } else {
+            Some(Judge::new(&ask)?)
+        },
+        choice: Choice::new(globs, ask.hidden, ask.all || folders.is_empty(), &current)?,
+        names: ask.names.unwrap_or(roots.len() > 1 || !folders.is_empty()),
+        ask: &ask,
+        target: target.is_file().then(|| (target.dev(), target.ino())),
+        limit: if folders.is_empty() {
+            1
+        } else {
+            cores().min(if crate::stages::rg_threads().is_some() { 5 } else { 6 })
+        },
+        queue: Mutex::default(),
+        more: Condvar::new(),
+        failed: AtomicBool::new(false),
+        searched: AtomicBool::new(false),
+        size: AtomicUsize::new(0),
+        found: Mutex::default(),
+    };
+    let mut tasks = Vec::with_capacity(folders.len());
+    for (root, path) in folders {
         let place = std::fs::canonicalize(path).ok()?;
         let level = if ask.all {
             None
@@ -875,9 +878,11 @@ pub(crate) fn run(
             search.keep(root, shown(), text, &mut given)?;
         }
     }
-    search.queue.get_mut().unwrap().tasks = tasks;
-    search.queue.get_mut().unwrap().threads = 1;
-    std::thread::scope(|scope| search.work(scope));
+    if !tasks.is_empty() {
+        search.queue.get_mut().unwrap().tasks = tasks;
+        search.queue.get_mut().unwrap().threads = 1;
+        std::thread::scope(|scope| search.work(scope));
+    }
     let nothing = ask.paths.is_empty() && !piped && !ask.files && !search.searched.into_inner();
     if nothing || search.failed.into_inner() {
         return None;

@@ -11,3 +11,6 @@ path = "../src/reads.rs"
 libc = "0.2.192"
 memchr = "2.8.4"
 aho-corasick = "1.1"
+
+[dev-dependencies]
+tempfile = { version = "3.27", default-features = false }

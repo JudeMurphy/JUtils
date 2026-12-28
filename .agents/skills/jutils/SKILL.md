@@ -74,7 +74,7 @@ Prefer direct Git for object batches. A raw worker started with `--git /absolute
 
 ## Use the CLI for one-off work
 
-Paired JBash builds can run short reads such as `jutils grep -nF key file` and eligible `jutils batch` calls directly with captured output. Keep normal approvals. Use `jbash --no-fuse` when each program needs a separate process. Unsupported commands still use the CLI.
+Paired JBash builds can run short reads such as `jutils grep -nF key file` and eligible `jutils batch` calls directly with captured output. Group short reads in one batch, including `rg -n key file`, `grep -nF key file :: head -5` and `cat log :: tail -5`. Keep normal approvals. Use `jbash --no-fuse` when each program needs a separate process. Unsupported commands still use the CLI.
 
 Check the trusted path with `command -v jutils` and its `--help`. In the checkout, builds may be in `dist/` or `target/release/`. A skill does not guarantee a binary or MCP connection. If unavailable, use the usual tools unless JUtils itself was requested.
 

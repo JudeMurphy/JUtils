@@ -592,16 +592,7 @@ fn pass(tool: &str, args: &[&str], text: &[u8], c: bool) -> Option<(u8, Vec<u8>)
         }
         // Not among the filters of a shell, where a command that writes too much for these ends early.
         ("cat", []) => Some((0, text.to_vec())),
-        ("head", _) => {
-            let count = match args {
-                [] => "10",
-                ["-n", count] => count,
-                [flag] => flag.strip_prefix("-n").or_else(|| flag.strip_prefix('-'))?,
-                _ => return None,
-            };
-            let rows = files::line_range(text, &mut 1, 1, files::number(count)?);
-            Some((0, rows.to_vec()))
-        }
+        ("head", _) => Some((0, filters::head(args, text)?.to_vec())),
         _ => filters::run(&[&[tool], args].concat(), text, c),
     }
 }

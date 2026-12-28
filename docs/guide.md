@@ -157,7 +157,7 @@ Both commands handle nonadjacent duplicates. Use them for **one path per line**.
 
 ## Compatibility
 
-On macOS a matching [JBash](https://github.com/JudeMurphy/JBash) build links the read-only `reads/` crate from this checkout. With captured output, `jbash -c 'jutils batch head -n 2 README.md ::: wc -l README.md'` can run without starting a child. The shell checks the executable on every call. Older binaries, wrappers, unsupported forms and mutations still run separately. Use `jbash --no-fuse` for process-level auditing.
+On macOS a matching [JBash](https://github.com/JudeMurphy/JBash) build links the read-only `reads/` crate from this checkout. With captured output, `jbash -c 'jutils batch head -n 2 README.md ::: wc -l README.md'` can run without starting a child. The shell checks the executable on every call. It can also handle a single `:: head` or `:: tail` after a simple `cat` or `grep` of one file. In the CLI, `rg` searches of explicit files and pipe input skip folder ignore setup. Directory searches still load applicable rules. Older binaries, wrappers, unsupported forms and mutations still run separately. Use `jbash --no-fuse` for process-level auditing.
 
 A literal grep that encounters binary data or invalid text after opening a file rewinds that descriptor for native grep. This preserves the original file and its display name across replacement or removal.
 

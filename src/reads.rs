@@ -50,23 +50,58 @@ pub fn read(
     let (&tool, args) = argv.split_first()?;
     let mut out = Buffer::default();
     let code = if tool == "jutils" && args.first() == Some(&"batch") {
-        // Filters after :: belong to the CLI.
-        if args.contains(&"::") {
-            return None;
-        }
         for stage in args[1..].split(|s| *s == ":::") {
             // The CLI runs all stages and names the failed one on stderr.
-            if one(cwd, stage, c, &mut out, &mut None)? != 0 {
+            if let Some(at) = stage.iter().position(|s| *s == "::") {
+                clipped(cwd, &stage[..at], &stage[at + 1..], c, &mut out)?;
+            } else if one(cwd, stage, c, &mut out, &mut None)? != 0 {
                 return None;
             }
         }
         0
+    } else if tool == "rg" || tool == "jutils" && args.first() == Some(&"rg") {
+        // Standalone rg has its own SIGPIPE and output descriptor handling.
+        return None;
     } else if tool == "jutils" {
         one(cwd, args, c, &mut out, original)?
     } else {
         one(cwd, argv, c, &mut out, original)?
     };
     Some((code, out.0))
+}
+
+fn clipped(
+    cwd: &Path,
+    source: &[&str],
+    filter: &[&str],
+    c: bool,
+    out: &mut Buffer,
+) -> Option<()> {
+    use std::io::Write;
+    let mut text = Buffer::default();
+    if !matches!(filter.first(), Some(&"head" | &"tail")) || filter.contains(&"::") {
+        return None;
+    }
+    let status = match source {
+        ["cat", _] => one(cwd, source, c, &mut text, &mut None)?,
+        ["grep", "-n" | "-F" | "-nF" | "-Fn" | "-E" | "-nE", pattern, _]
+            if !pattern.starts_with('-') =>
+        {
+            named::run(cwd, &source[1..], !c, &mut text)?.ok()?
+        }
+        _ => return None,
+    };
+    if status != 0 {
+        return None;
+    }
+    let rows = match filter {
+        ["head", args @ ..] => filters::head(args, &text.0)?,
+        ["tail", args @ ..] if !args.iter().any(|a| a.starts_with('+')) => {
+            files::tail_of(args, &text.0)?
+        }
+        _ => return None,
+    };
+    out.write_all(rows).ok()
 }
 
 fn input(cwd: &Path, name: &str) -> Option<std::path::PathBuf> {
@@ -122,7 +157,7 @@ fn one(
     }
     if !matches!(
         tool,
-        "grep" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl" | "rev" | "sort" | "uniq"
+        "grep" | "rg" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl" | "rev" | "sort" | "uniq"
     ) {
         return None;
     }
@@ -201,9 +236,13 @@ fn batch_with_a_miss_goes_to_the_cli_before_output() {
     };
     let hit = run("jutils batch grep -nF two a ::: head -n 1 a");
     let miss = run("jutils batch grep -nF zzz a ::: head -n 1 a");
+    let clipped = run("jutils batch cat a :: head -n 1 ::: grep -nF two a :: tail -1");
     let filtered = [
         "jutils batch basename -a a :: rev",
-        "jutils batch cat a :: head -n 1",
+        "jutils batch cat a :: head -n 0",
+        "jutils batch cat a :: tail -+2",
+        "jutils batch cat a :: head -1 ::: grep -F zzz a :: tail -1",
+        "jutils batch grep :: a :: head -1",
         "jutils batch git status :: wc -l",
         "jutils grep -nF --block two a",
         "jutils wait --tail 1 file a",
@@ -212,6 +251,7 @@ fn batch_with_a_miss_goes_to_the_cli_before_output() {
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(hit, Some((0, b"2:two\none\n".to_vec())));
     assert_eq!(miss, None);
+    assert_eq!(clipped, Some((0, b"one\n2:two\n".to_vec())));
     for (line, result) in filtered {
         assert_eq!(result, None, "{line}");
     }

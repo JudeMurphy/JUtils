@@ -21,6 +21,17 @@ impl Write for Buffer {
     }
 }
 
+/// Only for a batch. A shell pipe can terminate its writer early.
+pub(crate) fn head<'a>(args: &[&str], text: &'a [u8]) -> Option<&'a [u8]> {
+    let count = match args {
+        [] => "10",
+        ["-n", count] => count,
+        [flag] => flag.strip_prefix("-n").or_else(|| flag.strip_prefix('-'))?,
+        _ => return None,
+    };
+    Some(files::line_range(text, &mut 1, 1, files::number(count)?))
+}
+
 /// A stage with no file arguments reads only the previous stage's bounded bytes.
 /// Returning None hands the entire pipeline back to the shell before output.
 pub fn run(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {

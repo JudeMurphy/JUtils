@@ -216,6 +216,29 @@ fn stages_match_the_shell_pipeline() {
     });
 }
 
+#[test]
+fn explicit_files_and_pipes_need_no_folder_ignore_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".gitconfig"), "[core]\nexcludesFile = ignored\n").unwrap();
+    fs::write(root.join("ignored"), "sample\n").unwrap();
+    fs::write(root.join("sample"), "one\ntwo\n").unwrap();
+    for locale in ["C", "en_US.UTF-8"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", root)
+            .env("LC_ALL", locale)
+            .args("batch rg -n two sample :: head -1 ::: cat sample :: rg one".split_whitespace())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"2:two\none\n");
+        assert!(out.stderr.is_empty());
+    }
+}
+
 /// Counted, not timed: with a limit of one process nothing can be started.
 #[test]
 fn a_chain_of_common_filters_starts_no_program() {
