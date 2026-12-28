@@ -4,12 +4,23 @@ use std::io::{self, Write};
 
 const LIMIT: usize = 8 << 20;
 
-#[derive(Default)]
-pub(crate) struct Buffer(pub(crate) Vec<u8>);
+pub(crate) struct Buffer(pub(crate) Vec<u8>, usize);
+
+impl Buffer {
+    pub(crate) fn limited(bytes: usize) -> Self {
+        Self(Vec::new(), bytes.min(LIMIT))
+    }
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::limited(LIMIT)
+    }
+}
 
 impl Write for Buffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > LIMIT - self.0.len() {
+        if bytes.len() > self.1 - self.0.len() {
             return Err(io::Error::other("delegate large output"));
         }
         // A partial first block would otherwise double just short of each full block boundary.

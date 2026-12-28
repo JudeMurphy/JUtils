@@ -236,6 +236,12 @@ This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
 
+### Grep previews in JBash
+
+The embedded reader now checks the shell's output limit after each block of matches. For `grep -n entry log | head -5 | cut -c1-20` on a cached 8 MiB file with every line matching, ten shells running four previews each finished in **17.51 ms**, down from 35.14 ms. At 30 shells, median peak memory per shell fell from **44.42 to 6.62 MiB**. Sparse searches showed no consistent speedup.
+
+[Reproduce the 22 shuffled pairs](https://github.com/JudeMurphy/JBash#previewing-frequent-grep-matches) on the paired shell and reader. The baseline used JUtils `fad4e47` and JBash `9f15e60`. This result covers the shell pipeline on an Apple M3 Ultra running macOS 27.0.1. The standalone CLI and MCP have separate output limits.
+
 ### Trimming long log lines
 
 Thirty clients each ran `tail -5 log :: cut -c1-200` four times in one batch on a cached 4 MiB file with four long lines. The median time for the group fell from **265.19 to 34.77 ms** compared with `17c1c11`. Median peak memory per client fell from 14.48 to 13.61 MiB. At 1 and 10 clients, the group took 4.32 and 9.74 ms, down from 7.08 and 82.88 ms. On the 4 KiB control there was no consistent gain.

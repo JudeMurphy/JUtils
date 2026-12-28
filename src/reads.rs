@@ -47,8 +47,19 @@ pub fn read(
     c: bool,
     original: &mut Option<fs::File>,
 ) -> Option<(u8, Vec<u8>)> {
+    read_limited(cwd, argv, c, original, usize::MAX)
+}
+
+/// Delegate without emitting a prefix if the host would reject this much output.
+pub fn read_limited(
+    cwd: &Path,
+    argv: &[&str],
+    c: bool,
+    original: &mut Option<fs::File>,
+    max_bytes: usize,
+) -> Option<(u8, Vec<u8>)> {
     let (&tool, args) = argv.split_first()?;
-    let mut out = Buffer::default();
+    let mut out = Buffer::limited(max_bytes);
     let code = if tool == "jutils" && args.first() == Some(&"batch") {
         for stage in args[1..].split(|s| *s == ":::") {
             // The CLI runs all stages and names the failed one on stderr.
@@ -222,6 +233,22 @@ pub fn count_lines(cwd: &Path, name: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(9);
     files::count(files::regular(path.to_str()?)?, "-l", None, &mut out).ok()?;
     Some(out)
+}
+
+#[test]
+fn oversized_numbered_grep_delegates_before_reading_the_entire_file() {
+    use std::io::{Read, Seek};
+    let tmp = tempfile::tempdir().unwrap();
+    let row = format!("hit{:60}\n", "");
+    let size = 8 << 20;
+    fs::write(tmp.path().join("log"), row.repeat(size / row.len())).unwrap();
+    let mut original = None;
+    let args = ["grep", "-n", "hit", "log"];
+    assert!(read(tmp.path(), &args, true, &mut original).is_none());
+    let mut log = original.unwrap();
+    assert!(log.stream_position().unwrap() < size as u64);
+    log.rewind().unwrap();
+    assert_eq!(io::read_to_string(log.take(3)).unwrap(), "hit");
 }
 
 #[cfg(test)]

@@ -1367,6 +1367,12 @@ impl Search {
                 check_bom = false;
             }
             self.scan(buf, &finder, mode, &mut selected)?;
+            // The shell discards tentative output on fallback. Check its tighter bound
+            // once per block so very short matches can still use Vec's fast writes.
+            if crate::EMBEDDED {
+                out.write_all(&selected)?;
+                selected.clear();
+            }
             Ok(!self.settled()
                 && selected.len() <= MAX_TEXT as usize
                 && self.matches <= i32::MAX as u64
