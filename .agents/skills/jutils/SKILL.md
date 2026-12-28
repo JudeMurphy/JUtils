@@ -7,7 +7,7 @@ description: Use JUtils on macOS to trace one or more symbols, identify candidat
 
 ## Choose the least work that preserves the result
 
-Reuse the approved MCP connection for related reads. Group everything already known in one request when the reads are independent and share permissions. For example, send `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}`. Compatible reads of a small file share one snapshot. After an edit, request fresh results. If an answer exceeds a limit, narrow only the affected request.
+Reuse the approved MCP connection for related reads. Group everything already known in one request when the reads are independent and share permissions. For example, send `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}`. The worker automatically batches up to four compatible queued single reads and reuses in-process readers across searches. Independent previews of a small file can share one snapshot. For definitions, callers, relevant tests and nearby code, use one `jutils_understand` query and inspect `snippets`. Check `index.reused` and `index.rescanned` for verified hits and actual text scans. After an edit, request fresh results. If an answer exceeds a limit, narrow only the affected request.
 
 | Need | Use |
 | --- | --- |

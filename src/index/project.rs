@@ -5,7 +5,7 @@
 mod ignored;
 use super::*;
 use serde_json::json;
-use std::{process::Command, thread};
+use std::process::Command;
 
 const MAX_FILE: u64 = 2 << 20;
 // /usr/bin/git only looks up one of these, which takes longer than the listing.
@@ -343,7 +343,7 @@ mod tests {
         assert!(own * 4 > cases, "{own} of {cases}");
     }
 }
-fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
+pub(super) fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
     let mut file = match open(p, false) {
         Ok(f) => f,
         Err(e) => {
@@ -371,9 +371,15 @@ fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
             Err(e) => return Err(e),
         }
     }
-    data.truncate(end);
+    if end != data.len() || !same(&meta, &file.metadata()?) {
+        return Err(io::Error::other(CHANGED));
+    }
+    Ok(None)
+}
+
+pub(super) fn excluded(data: &[u8]) -> Option<&'static str> {
     if memchr(0, data).is_some() {
-        return Ok(Some("binary"));
+        return Some("binary");
     }
     // Only a leading comment can declare a generated file.
     for raw in data[..data.len().min(512)].split(|&b| b == b'\n') {
@@ -399,13 +405,13 @@ fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
         .iter()
         .any(|prefix| text.starts_with(prefix))
         {
-            return Ok(Some("generated"));
+            return Some("generated");
         }
     }
-    Ok(None)
+    None
 }
 // One hand-over per file wakes a thread for every small read.
-const GROUP: usize = 16;
+pub(super) const GROUP: usize = 16;
 
 fn many_readers(files: usize) -> usize {
     if files >= 1024 { 6 } else { 3 }
@@ -418,69 +424,56 @@ fn large_literal_search_shares_work_without_growing_the_queue() {
     assert!(many_readers(4378) * GROUP <= 96);
 }
 
-// Bound the open descriptors and raw input independently of repository size.
-// Smaller groups spread slow reads across the workers without increasing queued input.
-fn scan<T: Send>(
-    paths: &[PathBuf],
-    readers: usize,
-    visit: impl Fn(&Path, &[u8]) -> io::Result<T> + Sync,
-    mut emit: impl FnMut(&Path, Result<T, &'static str>) -> io::Result<()>,
-) -> io::Result<()> {
-    let count = if paths.len() < 64 {
-        1
-    } else {
-        thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(readers)
-    };
-    thread::scope(|scope| {
-        let mut receivers = Vec::new();
-        for i in 0..count {
-            let (tx, rx) = std::sync::mpsc::sync_channel(4);
-            receivers.push(rx);
-            let visit = &visit;
-            thread::Builder::new().spawn_scoped(scope, move || {
-                let mut buf = Vec::new();
-                for group in paths.chunks(GROUP).skip(i).step_by(count) {
-                    let rows: Vec<_> = group
-                        .iter()
-                        .map(|p| {
-                            read(p, &mut buf).and_then(|reason| match reason {
-                                Some(s) => Ok(Err(s)),
-                                None => visit(p, &buf).map(Ok),
-                            })
-                        })
-                        .collect();
-                    if tx.send(rows).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        }
-        for (i, group) in paths.chunks(GROUP).enumerate() {
-            let rows = receivers[i % count].recv().map_err(io::Error::other)?;
-            for (p, row) in group.iter().zip(rows) {
-                emit(p, row?)?;
-            }
-        }
-        Ok(())
-    })
+#[derive(Default)]
+pub(super) struct State {
+    pool: warm::Pool,
+    literals: warm::Memo<Vec<u8>>,
+    machine: Option<(Vec<String>, aho_corasick::AhoCorasick)>,
+    sources: warm::Memo<Hits>,
 }
-pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Result<u8> {
-    let machine = aho_corasick::AhoCorasick::builder()
-        .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
-        .build(keys)
-        .map_err(io::Error::other)?;
+
+#[derive(Default)]
+struct Hits {
+    lines: Vec<(usize, Vec<usize>)>,
+    keywords: bool,
+}
+
+pub(super) fn many(
+    index: &Index,
+    root: &str,
+    keys: &[&str],
+    out: &mut impl Write,
+) -> io::Result<u8> {
     let mut hit = false;
     let mut skipped = std::collections::BTreeMap::new();
     let listing = paths(root, false)?;
     for (_, reason) in &listing.skipped {
         *skipped.entry(*reason).or_insert(0usize) += 1;
     }
-    scan(
+    let mut state = index
+        .2
+        .lock()
+        .map_err(|_| io::Error::other("index unavailable"))?;
+    if state
+        .machine
+        .as_ref()
+        .is_none_or(|(terms, _)| terms != keys)
+    {
+        let machine = aho_corasick::AhoCorasick::builder()
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .build(keys)
+            .map_err(io::Error::other)?;
+        state.machine = Some((keys.iter().map(|k| k.to_string()).collect(), machine));
+    }
+    let machine = state.machine.as_ref().unwrap().1.clone();
+    let State { pool, literals, .. } = &mut *state;
+    literals.scan(
+        pool,
+        root,
+        keys,
         &listing.paths,
         many_readers(listing.paths.len()),
-        |path, data| {
+        move |path, data| {
             let mut bytes = Vec::new();
             if machine.is_match(data) {
                 let doc = Document {
@@ -491,13 +484,14 @@ pub(super) fn many(root: &str, keys: &[&str], out: &mut impl Write) -> io::Resul
                 doc.name(true)?;
                 doc.matching_lines(|s| machine.find(s).map(|x| x.start()), &mut bytes)?;
             }
-            Ok(bytes)
+            let cost = bytes.capacity();
+            Ok((bytes, cost))
         },
         |path, result| {
             match result {
-                Ok(bytes) => {
+                Ok((bytes, _)) => {
                     hit |= !bytes.is_empty();
-                    out.write_all(&bytes)?;
+                    out.write_all(bytes)?;
                 }
                 Err(reason) => {
                     *skipped.entry(reason).or_insert(0usize) += 1;
@@ -560,20 +554,29 @@ impl Index {
         let filters: Vec<_> = queries
             .iter()
             .copied()
-            .filter(|s| !s.is_empty())
-            .map(|s| (s, Finder::new(s)))
+            .enumerate()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(i, s)| (i, s.to_owned(), Finder::new(s).into_owned()))
             .collect();
         let mut changed = std::collections::HashSet::new();
         for (path, _, _) in changes {
             changed.insert(path.as_str());
         }
-        scan(
+        let mut state = self
+            .2
+            .lock()
+            .map_err(|_| io::Error::other("index unavailable"))?;
+        let State { pool, sources, .. } = &mut *state;
+        let (reused, rescanned) = sources.scan(
+            pool,
+            root,
+            queries,
             &paths,
             4,
-            |path, data| {
-                let name = path.to_str().unwrap();
-                let mut hits = Vec::new();
-                for (q, finder) in &filters {
+            move |_, data| {
+                let mut hits = Hits::default();
+                let mut cost = 0;
+                for (i, _, finder) in &filters {
                     let mut offset = 0;
                     let mut line = 1;
                     let mut numbers = Vec::new();
@@ -589,18 +592,16 @@ impl Index {
                         }
                     }
                     if !numbers.is_empty() {
-                        hits.push((*q, numbers))
+                        cost += numbers.capacity() * size_of::<usize>() + 32;
+                        hits.lines.push((*i, numbers));
                     }
                 }
-                let selected = paths.len() <= 128
-                    || changed.contains(name)
-                    || !hits.is_empty()
-                    || filters.iter().any(|(q, _)| {
-                        q.contains(' ')
-                            && q.split_whitespace()
-                                .all(|term| memchr::memmem::find(data, term.as_bytes()).is_some())
-                    });
-                Ok((hits, selected.then(|| data.to_vec())))
+                hits.keywords = filters.iter().any(|(_, q, _)| {
+                    q.contains(' ')
+                        && q.split_whitespace()
+                            .all(|term| memchr::memmem::find(data, term.as_bytes()).is_some())
+                });
+                Ok((hits, cost))
             },
             |path, result| {
                 let name = path.to_str().unwrap();
@@ -612,14 +613,16 @@ impl Index {
                         return Ok(());
                     }
                 };
-                let hits_empty = hits.is_empty();
-                for (q, lines) in hits {
+                let hits_empty = hits.lines.is_empty();
+                for (i, lines) in &hits.lines {
                     lexical
-                        .entry(q.to_owned())
+                        .entry(queries[*i].to_owned())
                         .or_default()
                         .insert(name.to_owned(), json!(lines));
                 }
-                let Some(data) = data else { return Ok(()) };
+                if paths.len() > 128 && !changed.contains(name) && hits_empty && !hits.keywords {
+                    return Ok(());
+                }
                 if !symbols::supported(name) || data.len() > parse_bytes {
                     if !hits_empty || changed.contains(name) {
                         literal_only.push(name.to_string())
@@ -630,7 +633,7 @@ impl Index {
                 let symbols = if let Some(old) = previous.remove(path).filter(|d| d.data == data) {
                     old.symbols.unwrap()
                 } else {
-                    let Ok(s) = symbols::parse(name, &data) else {
+                    let Ok(s) = symbols::parse(name, data) else {
                         skipped.push(name.to_owned());
                         return Ok(());
                     };
@@ -641,7 +644,7 @@ impl Index {
                     budget = rem;
                     cache.files.push(Document {
                         path: path.to_path_buf(),
-                        data,
+                        data: data.to_vec(),
                         symbols: Some(symbols),
                         ..Default::default()
                     });
@@ -660,7 +663,7 @@ impl Index {
                 symbols: d.symbols.as_deref().unwrap(),
             })
             .collect::<Vec<_>>();
-        let stats = json!({"sources":inputs.len(),"scanned":paths.len(),"parsed":parsed,"binary_skipped":binary,"root":root,"skipped":skipped,"literal_only":literal_only,"excluded_dirs":EXCLUDED});
+        let stats = json!({"sources":inputs.len(),"scanned":paths.len(),"parsed":parsed,"reused":reused,"rescanned":rescanned,"binary_skipped":binary,"root":root,"skipped":skipped,"literal_only":literal_only,"excluded_dirs":EXCLUDED});
         run(&mut Sources {
             inputs,
             stats,

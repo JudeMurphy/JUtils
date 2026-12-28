@@ -612,7 +612,27 @@ fn context_tracks_edits_and_rejects_escapes() {
     assert_eq!(ctx["callers"][0]["caller"], "pays");
     assert_eq!(ctx["dependencies"][0]["name"], "send");
     assert_eq!(ctx["tests"], json!(["tests/api.rs"]));
-    assert_eq!(c.read(q.clone())[0]["context"]["index"]["parsed"], 0);
+    let snippets = ctx["snippets"].as_array().expect("surrounding source");
+    assert!(
+        snippets
+            .iter()
+            .any(|s| s["test"] == true && s["text"].as_str().unwrap().contains("#[test]"))
+    );
+    for (role, text) in [
+        ("definition", "fn send()"),
+        ("caller", "process_payment();"),
+    ] {
+        assert!(
+            snippets
+                .iter()
+                .any(|s| s["role"] == role && s["text"].as_str().unwrap().contains(text)),
+            "{ctx}"
+        );
+    }
+    let warm = c.read(q.clone());
+    assert_eq!(warm[0]["context"]["index"]["parsed"], 0);
+    assert_eq!(warm[0]["context"]["index"]["reused"], 2);
+    assert_eq!(warm[0]["context"]["index"]["rescanned"], 0);
     let stamp = fs::metadata(&path).unwrap().modified().unwrap();
     fs::write(
         &path,
@@ -622,6 +642,13 @@ fn context_tracks_edits_and_rejects_escapes() {
     fs::File::open(&path).unwrap().set_modified(stamp).unwrap();
     let next = c.read(q);
     assert_eq!(next[0]["context"]["index"]["parsed"], 1);
+    assert_eq!(next[0]["context"]["index"]["rescanned"], 1);
+    assert_eq!(next[0]["context"]["index"]["reused"], 1);
+    assert!(
+        !next[0]["context"]["snippets"]
+            .to_string()
+            .contains("fn send()")
+    );
     assert_eq!(next[0]["context"]["dependencies"][0]["name"], "post");
     fs::write(
         dir.join("replacement"),
@@ -1230,4 +1257,87 @@ fn answers_name_the_file_that_was_asked_for() {
             "{words:?} {row}"
         );
     }
+}
+
+#[test]
+fn queued_reads_keep_each_clients_id_status_and_freshness() {
+    let root = fixture();
+    for protocol in [false, true] {
+        let flags = if protocol { &["--mcp"][..] } else { &[][..] };
+        let mut c = Client::new(root.path(), flags);
+        if protocol {
+            c.send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+            c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        }
+        let frame = |id: i32, cmd: Value| {
+            if protocol {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"jutils_read","arguments":{"reads":[cmd]}}})
+            } else {
+                json!({"id":id,"reads":[cmd]})
+            }
+        };
+        let list = [
+            json!(["head", "test file"]),
+            json!(["cat", "../outside"]),
+            json!(["wc", "-l", "test file"]),
+            json!(["cat", "test file"]),
+        ];
+        fs::write(root.path().join("test file"), "first\n").unwrap();
+        c.write(
+            &list
+                .into_iter()
+                .enumerate()
+                .map(|(i, cmd)| frame(i as i32, cmd).to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        for (i, code) in [0, 2, 0, 0].into_iter().enumerate() {
+            let r = c.receive();
+            assert_eq!(r["id"], i);
+            let rows = if protocol {
+                assert_eq!(r["result"]["isError"], code == 2);
+                serde_json::from_str::<Value>(r["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap()
+            } else {
+                r["results"].clone()
+            };
+            assert_eq!(rows[0]["status"], code);
+        }
+        fs::write(root.path().join("test file"), "after\n").unwrap();
+        assert!(
+            c.send(frame(5, json!(["cat", "test file"])))
+                .to_string()
+                .contains("after")
+        );
+    }
+}
+
+#[test]
+fn warm_search_applies_changed_terms_membership_and_ignore_rules() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(dir.join("a.rs"), "fn launch() {}\n").unwrap();
+    fs::write(dir.join("b.rs"), "fn coffee() {}\n").unwrap();
+    let mut c = Client::new(dir, &[]);
+    for (q, file) in [("launch", "a.rs"), ("coffee", "b.rs"), ("launch", "a.rs")] {
+        let rows = c.read(json!([["understand", ".", q]]));
+        assert_eq!(rows[0]["context"]["definitions"][0]["path"], file, "{rows}");
+        if q == "coffee" {
+            assert_eq!(rows[0]["context"]["index"]["reused"], 1);
+        }
+    }
+    fs::write(dir.join(".gitignore"), "a.rs\n").unwrap();
+    fs::write(dir.join("c.rs"), "fn launch() {}\n").unwrap();
+    let rows = c.read(json!([["understand", ".", "launch"]]));
+    let ctx = &rows[0]["context"];
+    assert_eq!(ctx["index"]["rescanned"], 1);
+    assert_eq!(ctx["index"]["reused"], 1);
+    assert_eq!(ctx["definitions"][0]["path"], "c.rs");
+    assert!(!ctx.to_string().contains("a.rs"));
+    fs::remove_file(dir.join("c.rs")).unwrap();
+    symlink("a.rs", dir.join("c.rs")).unwrap();
+    assert_eq!(
+        c.read(json!([["understand", ".", "launch"]]))[0]["context"]["definitions"],
+        json!([])
+    );
 }

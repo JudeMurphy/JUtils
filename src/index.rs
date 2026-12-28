@@ -1,6 +1,7 @@
 //! Session-local, physical repository reads. The cache is private to one worker.
 use crate::symbols;
 pub(crate) mod project;
+mod warm;
 use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
 use std::{
     ffi::OsStr,
@@ -26,7 +27,7 @@ const CHANGED: &str = "index input changed while reading, retry the query";
 const LIMIT: &str = "index limit exceeded, select a narrower directory or path filter";
 
 #[derive(Default)]
-pub struct Index(Mutex<Tree>, Mutex<Tree>);
+pub struct Index(Mutex<Tree>, Mutex<Tree>, Mutex<project::State>);
 
 #[derive(Default)]
 struct Tree {
@@ -161,7 +162,7 @@ impl Index {
         out: &mut impl Write,
     ) -> io::Result<u8> {
         Self::check_terms(keys)?;
-        project::many(root, keys, out)
+        project::many(self, root, keys, out)
     }
 
     pub(crate) fn many(

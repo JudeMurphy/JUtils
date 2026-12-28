@@ -173,7 +173,7 @@ impl Session {
         }
     }
 
-    // An explicit read set can share work. Never merge across request boundaries.
+    // Validate each explicit read set before sharing work.
     fn reads(&self, input: &Value, scratch: &mut Buffer) -> Result<Vec<Value>, &'static str> {
         let list = input
             .as_array()
@@ -332,8 +332,65 @@ impl Session {
     }
 }
 
+// Only borrow complete frames already in the input buffer. A partial frame, control
+// message, explicit batch or operation with its own state ends the group.
+fn single_read(req: &Value, protocol: bool) -> Option<Vec<&str>> {
+    if !valid_id(req.get("id")?) {
+        return None;
+    }
+    let reads = if protocol {
+        let params = &req["params"];
+        if req["jsonrpc"] != "2.0"
+            || req["method"] != "tools/call"
+            || params["name"] != "jutils_read"
+            || params["arguments"].as_object()?.len() != 1
+        {
+            return None;
+        }
+        &params["arguments"]["reads"]
+    } else {
+        if req.as_object()?.len() != 2 {
+            return None;
+        }
+        &req["reads"]
+    };
+    let [cmd] = reads.as_array()?.as_slice() else {
+        return None;
+    };
+    let args = cmd
+        .as_array()?
+        .iter()
+        .map(|s| s.as_str().filter(|w| !w.contains('\0')))
+        .collect::<Option<Vec<_>>>()?;
+    excerpts::path(&args)?;
+    Some(args)
+}
+
+fn ready_reads(first: &Value, pending: &[u8], protocol: bool) -> (Vec<Value>, usize) {
+    if !pending.contains(&b'\n') || single_read(first, protocol).is_none() {
+        return (Vec::new(), 0);
+    }
+    let mut extra = Vec::new();
+    let mut consumed = 0;
+    // Four binary results still fit the 2 MiB budget after hex encoding.
+    for line in pending.split_inclusive(|b| *b == b'\n').take(3) {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(req) = serde_json::from_slice(line) else {
+            break;
+        };
+        if single_read(&req, protocol).is_none() {
+            break;
+        }
+        extra.push(req);
+        consumed += line.len();
+    }
+    (extra, consumed)
+}
+
 fn serve(session: &Session, protocol: bool) -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    let mut input = io::BufReader::new(io::stdin().lock());
     // Escaping control bytes can expand a 2 MiB read set sixfold.
     let mut output = io::BufWriter::with_capacity(FRAME, io::stdout().lock());
     let mut line = Vec::with_capacity(4096);
@@ -356,6 +413,32 @@ fn serve(session: &Session, protocol: bool) -> io::Result<()> {
         } else {
             serde_json::from_slice::<Value>(&line).ok()
         };
+        if let Some(first) = &request
+            && (!protocol || server.ready)
+        {
+            let (extra, consumed) = ready_reads(first, input.buffer(), protocol);
+            if !extra.is_empty() {
+                let requests = std::iter::once(first).chain(&extra);
+                let commands: Vec<_> = requests
+                    .clone()
+                    .map(|r| single_read(r, protocol).unwrap())
+                    .collect();
+                if let Ok(rows) = session.execute_reads(&commands, &mut scratch) {
+                    input.consume(consumed);
+                    for (req, row) in requests.zip(rows) {
+                        let reply = if protocol {
+                            json!({"jsonrpc":"2.0","id":req["id"],"result":mcp::rows_result(vec![row])})
+                        } else {
+                            json!({"id":req["id"],"results":[row]})
+                        };
+                        serde_json::to_writer(&mut output, &reply)?;
+                        output.write_all(b"\n")?;
+                    }
+                    output.flush()?;
+                    continue;
+                }
+            }
+        }
         let response = match request {
             None if protocol => mcp::error(&Value::Null, -32700, "malformed or oversized request"),
             None => failure("invalid JSON or frame larger than 64 KiB"),
@@ -440,5 +523,43 @@ pub fn worker() -> ExitCode {
             eprintln!("jutils-agent: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[test]
+fn automatic_batches_stop_at_barriers_and_partial_frames() {
+    for protocol in [false, true] {
+        let frame = |id: u32, cmd: Value| {
+            if protocol {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"jutils_read","arguments":{"reads":[cmd]}}})
+            } else {
+                json!({"id":id,"reads":[cmd]})
+            }
+        };
+        let first = frame(1, json!(["head", "file"]));
+        let next = frame(2, json!(["wc", "-l", "file"]));
+        let valid = format!("{next}\n");
+        for barrier in [
+            frame(3, json!(["git", "changes"])),
+            frame(3, json!(["cat", "f\u{0}"])),
+            json!({"id":4,"method":"ping"}),
+            frame(3, json!(["understand", ".", "name"])),
+        ] {
+            let pending = format!("{valid}{barrier}\n{valid}");
+            assert_eq!(
+                ready_reads(&first, pending.as_bytes(), protocol),
+                (vec![next.clone()], valid.len())
+            );
+        }
+        assert_eq!(
+            ready_reads(&first, next.to_string().as_bytes(), protocol).1,
+            0
+        );
+        assert_eq!(
+            ready_reads(&first, valid.repeat(10).as_bytes(), protocol)
+                .0
+                .len(),
+            3
+        );
     }
 }

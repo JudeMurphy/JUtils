@@ -1,4 +1,4 @@
-//! Fuse nearby file reads only within the caller's explicit read set.
+//! Reuse one verified file snapshot for an explicit set or adjacent queued reads.
 use crate::{Buffer, failure, files, records, result};
 use memchr::memchr_iter;
 use serde_json::Value;

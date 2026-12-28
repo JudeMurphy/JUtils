@@ -4,7 +4,7 @@ Run commands from the repository root unless a section says otherwise.
 
 ## Agent sessions
 
-For repeated reads, keep one [`jutils-agent`](worker.md) running in the approved project. It groups identical reads within a call and reads a small file once for compatible previews, counts and searches. Each new request checks the filesystem again. [Configure Codex or Claude Code](worker.md#codex-and-claude-code) for the optional read-only MCP tools, or send JSON lines directly.
+For repeated reads, keep one [`jutils-agent`](worker.md) running in the approved project. Up to four compatible single reads already waiting on the connection batch automatically. Repeated project searches keep the readers warm and check current file bytes before reusing results. An edit followed by a new request gets a fresh check. [Configure Codex or Claude Code](worker.md#codex-and-claude-code) for the optional read-only MCP tools, or send JSON lines directly.
 
 ```sh
 ./dist/jutils-agent <<'READS'
@@ -32,6 +32,8 @@ A string query returns one context object. An array of 1–128 queries shares on
 On the M4, the server used **19.84 MiB median peak memory** for a [14 MiB MCP reply](worker.md#large-replies), **37.8% less** than `ff3fc48` with identical bytes. This measures a large binary read over stdio.
 
 ### Code context
+
+`jutils_understand` and `jutils understand` return surrounding code in `snippets` beside the definitions, callers and candidate tests. Use the file path and line numbers to request more. The session's `index.reused`, `index.rescanned` and `index.parsed` counters distinguish verified reuse, text scans and syntax parses.
 
 Start with a function name or keywords. One call returns definitions, snippets of directly called functions, references, callers, imports and candidate tests. The worker reopens source files on each request and reuses parses only after checking the contents. Rust, Python, JavaScript, JSX, TypeScript and TSX are supported.
 

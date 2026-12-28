@@ -370,6 +370,30 @@ fn terms(text: &str) -> io::Result<Vec<String>> {
     Ok(parts)
 }
 
+// Use the exact bytes that supplied the syntax tree, even if the path has since changed.
+fn snippet(path: &str, data: &[u8], site: Site, role: &str, test: bool) -> Value {
+    let at = site.start as usize;
+    let left = at.saturating_sub(480);
+    let right = data.len().min(at + 544);
+    let mut start = memchr::memrchr_iter(b'\n', &data[left..at])
+        .nth(2)
+        .map_or(left, |i| left + i + 1);
+    let mut end = memchr::memchr_iter(b'\n', &data[at..right])
+        .nth(2)
+        .map_or(right, |i| at + i);
+    while data[start] & 0xc0 == 0x80 {
+        start += 1;
+    }
+    while end < data.len() && data[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    let first = site.line as usize - memchr::memchr_iter(b'\n', &data[start..at]).count();
+    let clipped =
+        (start > 0 && data[start - 1] != b'\n') || (end < data.len() && data[end] != b'\n');
+    json!({"path":path,"role":role,"test":test,"line":site.line,"start":first,
+        "clipped":clipped,"text":std::str::from_utf8(&data[start..end]).unwrap()})
+}
+
 pub fn query(
     sources: &[Source<'_>],
     text: &str,
@@ -392,6 +416,22 @@ pub fn query(
     let mut impacted = Rows::new(full, 5);
     let mut tests = Rows::new(full, 5);
     let mut errors = Rows::new(full, 3);
+    let mut snippets = Rows::new(false, 12);
+    let mut samples = [0; 3];
+    let mut sample = |path: &str, data: &[u8], site: Site, role: &str, test: bool| {
+        let slot = if role == "definition" {
+            0
+        } else if test {
+            2
+        } else {
+            1
+        };
+        if samples[slot] < 4 {
+            samples[slot] += 1;
+            snippets.add(|| snippet(path, data, site, role, test))?;
+        }
+        Ok::<_, io::Error>(())
+    };
     let mut clipped = false;
 
     let exact = !text.is_empty()
@@ -457,6 +497,7 @@ pub fn query(
             paths.insert(path);
             names.insert(name);
             definitions.add(|| def.describe(path, data, full, &mut clipped))?;
+            sample(path, data, def.name, "definition", symbols.tests)?;
         }
         if !selected.is_empty() {
             for r in &symbols.references {
@@ -502,6 +543,11 @@ pub fn query(
                     .definitions
                     .get(r.owner as usize)
                     .map(|d| d.name.text(data));
+                if depth == 0 && r.call {
+                    sample(path, data, r.name, "caller", symbols.tests)?;
+                } else if symbols.tests {
+                    sample(path, data, r.name, "test", true)?;
+                }
                 if depth == 0 {
                     references.add(
                         || json!({"path":path,"line":r.name.line,"byte":r.name.start,"name":name}),
@@ -580,7 +626,7 @@ pub fn query(
         tests.add(|| json!(path))?;
     }
 
-    let mut result = json!({"advisory":true, "truncated":clipped});
+    let mut result = json!({"advisory":true, "truncated":clipped, "snippets":snippets.items});
     for (label, rows) in [
         ("definitions", definitions),
         ("references", references),
