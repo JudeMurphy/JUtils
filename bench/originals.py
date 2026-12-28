@@ -7,14 +7,19 @@ Bytes, exit code and whether something is on stderr must be the same. Three ways
 the command itself, `jutils batch` (a refusal is counted, not wrong) and the command inside JBash.
 The same seed gives the same calls. `--case N` repeats one call and shows both answers.
 Writing commands run in two equal private folders, and the folders must be equal afterwards.
+A "private" result matches BSD grep exactly when the synthetic .env is excluded on discovery.
 """
 import argparse, collections, hashlib, itertools, json, os, random, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
-A = argparse.ArgumentParser(); A.add_argument("--jutils", required=True); A.add_argument("--jbash"); A.add_argument("--rg", default=shutil.which("rg"))
+# Children run inside a private fixture. Resolve explicit paths in the caller's directory.
+def binary(name):
+    return os.path.abspath(name) if os.path.dirname(name) else name
+
+A = argparse.ArgumentParser(); A.add_argument("--jutils", type=binary, required=True); A.add_argument("--jbash", type=binary); A.add_argument("--rg", default=shutil.which("rg"))
 A.add_argument("--seconds", type=float, default=45); A.add_argument("--seed", type=int, default=1); A.add_argument("--only", default=""); A.add_argument("--case", type=int); A.add_argument("--show", type=int, default=3)
 A.add_argument("--own", action="store_true", help="also count how many calls JUtils answers without starting another program")
-A.add_argument("--worker", help="jutils-agent: send groups of 1 to 20 reads to one process instead of the other ways")
+A.add_argument("--worker", type=binary, help="jutils-agent: send groups of 1 to 20 reads to one process instead of the other ways")
 O = A.parse_args(); ONLY = set(filter(None, O.only.split(",")))
 W = os.path.realpath(tempfile.mkdtemp(prefix="originals-")); D = W + "/data"; os.mkdir(D)
 WHERE = {c: next(p for p in ("/bin/" + c, "/usr/bin/" + c) if os.path.exists(p)) for c in "grep cut head tail cat sed ls find wc sort uniq tr awk nl pwd basename dirname realpath readlink stat diff shasum date comm rev cp mkdir rm ps".split()}
@@ -187,8 +192,12 @@ def case(i):
             if isinstance(got[0], int) and got[0] < 0: got = (128 - got[0],) + got[1:]  # a shell says 134 for signal 6
             if isinstance(want[0], int) and want[0] < 0: want = (128 - want[0],) + want[1:]
             bad = "code" if got[0] != want[0] else "bytes" if order(got[1]) != order(want[1]) else "stderr" if name != "batch" and bool(got[2]) != bool(want[2]) else "folder" if got[4] != want[4] else "offset" if got[3] != want[3] and got[3] is not None else "text" if name != "batch" and got[2].replace(b"jutils", b"") != want[2].replace(os.path.dirname(WHERE[c]).encode() + b"/", b"") else "same"
+            if bad in ("bytes", "code") and c == "grep" and "-r" in args and feed is None:
+                # Native recursion skips private names. Compare the whole result with BSD on that scope.
+                if got == go([WHERE[c], "--exclude=.env"] + args):
+                    bad = "private"
             res.append((name, bad, got))
-        if all(b in ("same", "refused", "text", "offset") for _, b, _ in res): break
+        if all(b in ("same", "refused", "private", "text", "offset") for _, b, _ in res): break
     return i, c, args, feed, way, to_file, {k: v for k, v in env.items() if k in ("LC_ALL", "LANG", "TZ")}, want, res
 class Worker:
     """One process for all groups. Reads of a group share what was read, so the group belongs to the case."""
@@ -223,7 +232,7 @@ try:
             found = jobs.popleft().result(); found = found if WORKER else [found]; took += len(found)
             for x, (name, bad, got) in ((x, y) for x in found for y in x[8]):
                 n[x[1], name, bad] += 1
-                if bad in ("same", "refused"): continue
+                if bad in ("same", "refused", "private"): continue
                 wrong += bad not in ("text", "offset"); shown[x[1], name, bad] += 1
                 if shown[x[1], name, bad] <= (O.show if bad not in ("text", "offset") else 1): print("%s %s differs\n  %s\n  original %s\n  JUtils   %s" % (name, bad, call(x), short(x[7]), short(got)))
     for f in FILES:

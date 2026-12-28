@@ -760,6 +760,10 @@ pub(crate) fn run(
     }
     let globs = std::mem::take(&mut ask.globs);
     let piped = ask.paths.is_empty() && (!quiet || input.is_some()) && !ask.files;
+    // rg -l may leave data for the next reader. Never drain inherited stdin first.
+    if piped && ask.list && input.is_none() {
+        return None;
+    }
     let roots = if piped {
         Vec::new()
     } else if ask.paths.is_empty() {

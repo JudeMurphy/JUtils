@@ -1,0 +1,84 @@
+"""macOS. Compare buffered cut in paired JBash or JUtils binaries and native shell pipelines."""
+import argparse
+import json
+import os
+import random
+import statistics
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    parser.add_argument("--jutils", action="store_true", help="run JUtils batch instead of JBash")
+    parser.add_argument("--native", action="store_true", help="also run macOS Bash and Dash")
+    parser.add_argument("--seed", type=int, default=2812)
+    parser.add_argument("--rounds", type=int, default=11)
+    parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
+    parser.add_argument("--locale", choices=["C", "en_US.UTF-8"], default="C")
+    args = parser.parse_args()
+    if args.rounds < 1 or any(not 1 <= n <= 30 for n in args.clients):
+        parser.error("use positive rounds and 1 to 30 clients")
+    rng = random.Random(args.seed)
+    binaries = {"before": str(args.before.resolve()), "after": str(args.after.resolve())}
+    if args.native:
+        binaries.update(bash="/bin/bash", dash="/bin/dash")
+    original = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max(args.clients)) as pool:
+        env = dict(PATH="/usr/bin:/bin", HOME=tmp, TMPDIR=tmp, LC_ALL=args.locale,
+                   COMMAND_MODE="unix2003")
+        for size in (4096, 4 << 20):
+            row = b"text " + b"." * ((size // 4) - 6) + b"\n"
+            Path(tmp, str(size)).write_bytes(row * 4)
+
+        def measure(name, size, repeats, expected, ready):
+            path = str(size)
+            one = ["tail", "-5", path, "::", "cut", "-c1-200"]
+            if args.jutils and name in ("before", "after"):
+                cmd = [binaries[name], "batch", *(((one + [":::"]) * repeats)[:-1])]
+            else:
+                cmd = [binaries[name], "-c", "; ".join([f"tail -5 {path} | cut -c1-200"] * repeats)]
+            with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                files = [(os.POSIX_SPAWN_DUP2, fd.fileno(), i)
+                         for i, fd in enumerate([stdin, out, err])]
+                ready.wait(timeout=30)
+                start = time.perf_counter_ns()
+                pid = os.posix_spawn(cmd[0], cmd, env, file_actions=files)
+                _, status, usage = os.wait4(pid, 0)
+                end = time.perf_counter_ns()
+                out.seek(0)
+                if status or err.tell() or out.read() != expected:
+                    raise RuntimeError(f"{name} failed validation on {size} bytes, status {status}")
+                return start, end, usage
+
+        os.chdir(tmp)
+        try:
+            for size in (4096, 4 << 20):
+                for clients in args.clients:
+                    for repeats in (1, 4):
+                        expected = (b"text " + b"." * 195 + b"\n") * (4 * repeats)
+                        for trial in range(args.rounds):
+                            for name in rng.sample(list(binaries), len(binaries)):
+                                ready = Barrier(clients)
+                                jobs = [pool.submit(measure, name, size, repeats, expected, ready)
+                                        for _ in range(clients)]
+                                start, end, usage = zip(*(job.result() for job in jobs))
+                                print(json.dumps(dict(
+                                    case=f"{size}x{repeats}", width=clients, trial=trial, which=name,
+                                    wall=(max(end) - min(start)) / 1e6,
+                                    cpu=statistics.mean(r.ru_utime + r.ru_stime for r in usage) * 1000,
+                                    rss=statistics.median(r.ru_maxrss for r in usage) / (1 << 20),
+                                    faults=statistics.mean(r.ru_minflt for r in usage),
+                                    blocks=sum(r.ru_inblock + r.ru_oublock for r in usage),
+                                )), flush=True)
+        finally:
+            os.chdir(original)
+
+
+if __name__ == "__main__":
+    main()

@@ -377,6 +377,38 @@ fn large_files_answer_like_ripgrep() {
     }
 }
 
+#[test]
+fn rg_list_leaves_shared_stdin_at_the_first_matching_chunk() {
+    use std::io::{Seek, SeekFrom};
+
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in");
+    let mut data = vec![b'a'; 262_145];
+    data[..12].copy_from_slice(b"prefix\n(Y)\n\n");
+    fs::write(&path, &data).unwrap();
+    for start in [0, 7] {
+        let run = |program: &str, prefix: &[&str]| {
+            let mut file = fs::File::open(&path).unwrap();
+            file.seek(SeekFrom::Start(start)).unwrap();
+            let result = Command::new(program)
+                .args(prefix)
+                .args(["-Nl", "-i", r"\(y\)"])
+                .env_clear()
+                .env("PATH", Path::new(&rg).parent().unwrap())
+                .env("HOME", dir.path())
+                .env("LC_ALL", "C")
+                .stdin(file.try_clone().unwrap())
+                .output()
+                .unwrap();
+            (result, file.stream_position().unwrap())
+        };
+        let want = run(&rg, &[]);
+        assert!(want.0.status.success() && want.1 < data.len() as u64);
+        assert_eq!(run(env!("CARGO_BIN_EXE_jutils"), &["rg"]), want);
+    }
+}
+
 /// A reader of a live log must see lines before the log ends.
 #[test]
 fn a_paused_pipe_goes_to_ripgrep_with_every_byte() {

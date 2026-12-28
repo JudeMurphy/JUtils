@@ -199,7 +199,7 @@ pub(crate) fn run_retaining_grep(
             let file = regular(path)?;
             if let Some(meta) = wide(&file) {
                 cut_input(options, io::empty(), &mut io::sink())?.ok()?;
-                let work = |rows: &[u8], out: &mut _| cut_input(options, rows, out).unwrap();
+                let work = |rows: &[u8], out: &mut _| cut_bytes(options, rows, out).unwrap();
                 return filter(&file, &meta, None, work, out);
             }
             cut_input(options, file, out)
@@ -785,16 +785,28 @@ fn scan_chunks(
     Ok(valid)
 }
 
-pub(crate) fn cut_input(options: &[&str], input: impl Read, out: &mut impl Write) -> Outcome {
+fn columns(options: &[&str]) -> Option<(usize, usize, bool)> {
     match options {
-        ["-b" | "-c", range] => return slice(range, input, out),
-        [arg] if arg.starts_with("-b") || arg.starts_with("-c") => {
-            return slice(&arg[2..], input, out);
-        }
-        _ => {}
+        ["-b" | "-c", range] => places(range),
+        [arg] if arg.starts_with("-b") || arg.starts_with("-c") => places(&arg[2..]),
+        _ => None,
+    }
+}
+
+pub(crate) fn cut_input(options: &[&str], input: impl Read, out: &mut impl Write) -> Outcome {
+    if let Some(range) = columns(options) {
+        return Some(chunks(input, |buf| slice(range, buf, out)).map(|_| 0));
     }
     let (sep, field) = field_spec(options)?;
     Some(cut(input, sep, field, out))
+}
+
+// A buffered stage already has whole records, including any unterminated last line.
+pub(crate) fn cut_bytes(options: &[&str], input: &[u8], out: &mut impl Write) -> Outcome {
+    if let Some(range) = columns(options) {
+        return Some(slice(range, input, out).map(|_| 0));
+    }
+    cut_input(options, input, out)
 }
 
 fn field_spec(options: &[&str]) -> Option<(u8, usize)> {
@@ -831,10 +843,11 @@ pub(crate) fn cut_text(options: &[&str], text: &str, out: &mut impl Write) -> Ou
         [arg] if arg.starts_with("-c") => &arg[2..],
         _ => return cut_input(options, text.as_bytes(), out),
     };
+    let range = places(range)?;
     if text.is_ascii() {
-        return slice(range, text.as_bytes(), out);
+        return Some(slice(range, text.as_bytes(), out).map(|_| 0));
     }
-    let (first, last, open) = places(range)?;
+    let (first, last, open) = range;
     for row in text.split_inclusive('\n') {
         let line = row.strip_suffix('\n').unwrap_or(row);
         let ends = std::iter::once(line.len());
@@ -855,27 +868,25 @@ pub(crate) fn cut_text(options: &[&str], text: &str, out: &mut impl Write) -> Ou
     Some(Ok(0))
 }
 
-fn slice(range: &str, input: impl Read, out: &mut impl Write) -> Outcome {
-    let (first, last, open) = places(range)?;
-    Some(
-        chunks(input, |buf| {
-            for row in split(buf) {
-                let line = body(row);
-                let end = if open {
-                    line.len()
-                } else {
-                    last.min(line.len())
-                };
-                out.write_all(&line[(first - 1).min(end)..end])?;
-                // BSD cut stops at EOF without printing a newline if the range is incomplete.
-                if row.len() > line.len() || line.len() >= last {
-                    out.write_all(b"\n")?;
-                }
-            }
-            Ok(())
-        })
-        .map(|_| 0),
-    )
+fn slice(
+    (first, last, open): (usize, usize, bool),
+    buf: &[u8],
+    out: &mut impl Write,
+) -> io::Result<()> {
+    for row in split(buf) {
+        let line = body(row);
+        let end = if open {
+            line.len()
+        } else {
+            last.min(line.len())
+        };
+        out.write_all(&line[(first - 1).min(end)..end])?;
+        // BSD cut stops at EOF without printing a newline if the range is incomplete.
+        if row.len() > line.len() || line.len() >= last {
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
 }
 
 fn column(line: &[u8], sep: u8, field: usize) -> Option<&[u8]> {
@@ -2023,6 +2034,27 @@ pub(crate) fn uniq(data: &[u8], count: bool, out: &mut impl Write) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_borrows_the_prefix_of_a_long_buffered_line() {
+        struct Check<'a>(&'a [u8], Vec<u8>);
+        impl Write for Check<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.1.is_empty() {
+                    assert!(std::ptr::eq(bytes, self.0), "copied the buffered record");
+                }
+                self.1.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let row = "x".repeat(128 * 1024 + 1);
+        let mut out = Check(&row.as_bytes()[..200], Vec::new());
+        assert_eq!(cut_text(&["-c1-200"], &row, &mut out).unwrap().unwrap(), 0);
+        assert_eq!(out.1, format!("{}\n", &row[..200]).as_bytes());
+    }
 
     #[test]
     fn cut_with_separate_delimiter_and_attached_field_stays_in_process() {

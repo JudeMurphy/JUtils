@@ -470,12 +470,19 @@ pub fn blocks(
 
 // A validator may stop before EOF to delegate the untouched output to the host.
 pub fn scan_blocks(
+    input: impl Read,
+    consume: impl FnMut(&mut [u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    scan_buffer(input, &mut [0; BLOCK], consume)
+}
+
+fn scan_buffer(
     mut input: impl Read,
+    buf: &mut [u8],
     mut consume: impl FnMut(&mut [u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
-    let mut buf = [0; BLOCK];
     loop {
-        match input.read(&mut buf) {
+        match input.read(buf) {
             Ok(0) => return Ok(true),
             Ok(n) => {
                 if !consume(&mut buf[..n])? {
@@ -692,28 +699,42 @@ fn print_range(input: impl Read, start: usize, end: usize, out: &mut impl Write)
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct ReadProbe {
+    data: io::Cursor<Vec<u8>>,
+    reads: usize,
+    bytes: usize,
+    fail: bool,
+}
+
+#[cfg(test)]
+impl Read for ReadProbe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        let n = self.data.read(buf)?;
+        self.bytes += n;
+        if n == 0 && self.fail {
+            return Err(io::Error::other("late read error"));
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+impl Seek for ReadProbe {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn sed_range_reads_one_block_then_checks_eof() {
-    struct Source {
-        data: io::Cursor<Vec<u8>>,
-        reads: usize,
-        fail: bool,
-    }
-    impl Read for Source {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.reads += 1;
-            let n = self.data.read(buf)?;
-            if n == 0 && self.fail {
-                return Err(io::Error::other("late read error"));
-            }
-            Ok(n)
-        }
-    }
     for fail in [false, true] {
-        let mut input = Source {
+        let mut input = ReadProbe {
             data: io::Cursor::new(b"line\n".repeat(16_000)),
-            reads: 0,
             fail,
+            ..ReadProbe::default()
         };
         let mut out = Vec::new();
         assert_eq!(print_range(&mut input, 10, 40, &mut out).is_err(), fail);
@@ -737,8 +758,30 @@ fn lines(
     }
 }
 
+// Skip whole blocks in bulk. If both ends are known, walk from the closer one.
+fn tail_offset(block: &[u8], left: &mut usize) -> Option<usize> {
+    let mut breaks = memchr_iter(b'\n', block);
+    if *left > 128 {
+        let count = breaks.clone().count();
+        if count < *left {
+            *left -= count;
+            return None;
+        }
+        if count - *left < *left {
+            return breaks.nth(count - *left).map(|i| i + 1);
+        }
+    }
+    for i in breaks.rev() {
+        *left -= 1;
+        if *left == 0 {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
 fn window(
-    f: &mut File,
+    f: &mut (impl Read + Seek),
     tail: bool,
     start: usize,
     mut end: usize,
@@ -748,7 +791,14 @@ fn window(
     if tail {
         let len = f.seek(SeekFrom::End(0))?;
         let mut pos = len;
+        let mut wide = None;
         while pos > 0 {
+            // Grow only when the suffix spans more than one block.
+            let width = wide.as_ref().map_or(buf.len(), Vec::len);
+            if pos < len && width < BLOCK && pos > width as u64 {
+                wide = Some(vec![0; (width * 4).min(BLOCK).min(pos as usize)]);
+            }
+            let buf = wide.as_deref_mut().unwrap_or(buf);
             let n = pos.min(buf.len() as u64) as usize;
             pos -= n as u64;
             f.seek(SeekFrom::Start(pos))?;
@@ -756,26 +806,15 @@ fn window(
             if pos + n as u64 == len && buf[n - 1] == b'\n' {
                 end += 1;
             }
-            // Count whole blocks in bulk, then locate the exact boundary in one block.
-            let breaks = memchr_iter(b'\n', &buf[..n]);
-            if end > 128 {
-                let count = breaks.clone().count();
-                if count < end {
-                    end -= count;
-                    continue;
-                }
-            }
-            for i in breaks.rev() {
-                end -= 1;
-                if end == 0 {
-                    out.write_all(&buf[i + 1..n])?;
-                    io::copy(f, out)?;
-                    return Ok(0);
-                }
+            let at = tail_offset(&buf[..n], &mut end);
+            if at.is_some() || pos == 0 {
+                out.write_all(&buf[at.unwrap_or(0)..n])?;
+                break;
             }
         }
-        f.seek(SeekFrom::Start(pos))?;
-        io::copy(f, out)?;
+        scan_buffer(f, wide.as_deref_mut().unwrap_or(buf), |chunk| {
+            out.write_all(chunk).map(|()| true)
+        })?;
     } else {
         let mut line = 1;
         loop {
@@ -790,6 +829,48 @@ fn window(
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+#[test]
+fn tail_reuses_the_first_block_and_bounds_reads_for_long_records() {
+    for size in [4 * BLOCK + 1, 4096] {
+        let mut input = ReadProbe {
+            data: io::Cursor::new(vec![b'x'; size]),
+            ..ReadProbe::default()
+        };
+        let mut out = Vec::new();
+        window(&mut input, true, 1, 5, &mut out, &mut [0; 8192]).unwrap();
+        assert_eq!(&out, input.data.get_ref());
+        if size <= 8192 {
+            assert_eq!(input.bytes, size);
+        } else {
+            assert!(input.reads <= 12, "{} reads", input.reads);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_tail_counts_from_either_end_and_reports_a_late_error() {
+    let mut input = ReadProbe {
+        data: io::Cursor::new(b"a\nbb\n".repeat(256)),
+        ..ReadProbe::default()
+    };
+    for n in [128, 129, 255, 256, 511, 512, 513] {
+        let mut out = Vec::new();
+        window(&mut input, true, 1, n, &mut out, &mut [0; 2048]).unwrap();
+        let data = input.data.get_ref();
+        let len = data
+            .split_inclusive(|&b| b == b'\n')
+            .rev()
+            .take(n)
+            .map(<[u8]>::len)
+            .sum::<usize>();
+        assert_eq!(out, &data[data.len() - len..], "{n}");
+    }
+    input.fail = true;
+    assert!(window(&mut input, true, 1, 512, &mut io::sink(), &mut [0; 512]).is_err());
 }
 
 /// What `tail` leaves of the text before a pipe.

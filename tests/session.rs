@@ -306,7 +306,10 @@ fn the_skill_names_the_tools_that_the_server_offers() {
             let name = tool["name"].as_str().unwrap();
             let description = tool["description"].as_str().unwrap();
             match name {
-                "jutils_read" => assert!(description.contains("queued")),
+                "jutils_read" => {
+                    assert!(description.contains("queued"));
+                    assert!(description.contains(":: filters are CLI-only"));
+                }
                 "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),
                 _ => (),
             }

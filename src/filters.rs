@@ -12,6 +12,11 @@ impl Write for Buffer {
         if bytes.len() > LIMIT - self.0.len() {
             return Err(io::Error::other("delegate large output"));
         }
+        // A partial first block would otherwise double just short of each full block boundary.
+        if bytes.len() >= 8192 && !self.0.is_empty() && bytes.len() > self.0.capacity() {
+            let target = (self.0.len() + bytes.len()).next_power_of_two();
+            self.0.reserve_exact(target - self.0.len());
+        }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -19,6 +24,19 @@ impl Write for Buffer {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn a_partial_tail_block_does_not_double_the_output_allocation() {
+    let block = vec![b'x'; 128 * 1024];
+    let mut out = Buffer::default();
+    out.write_all(&block[8192..]).unwrap();
+    for _ in 1..8 {
+        out.write_all(&block).unwrap();
+    }
+    out.write_all(&block[..8192]).unwrap();
+    assert_eq!(out.0.len(), 1 << 20);
+    assert!(out.0.capacity() <= 1 << 20, "{}", out.0.capacity());
 }
 
 /// Only for a batch. A shell pipe can terminate its writer early.
@@ -50,7 +68,7 @@ pub fn run(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
         }
         ["rev"] => streams::reverse(input, c, &mut out)?,
         ["cut", opts @ ..] if c || opts.first().is_some_and(|s| s.starts_with("-b")) => {
-            records::cut_input(opts, input, &mut out)?
+            records::cut_bytes(opts, input, &mut out)?
         }
         ["cut", opts @ ..] if !input.contains(&0) => {
             records::cut_text(opts, std::str::from_utf8(input).ok()?, &mut out)?

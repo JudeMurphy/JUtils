@@ -177,6 +177,44 @@ const BROKEN_PIPE: &[&[&str]] = &[
     &["batch", "cat", "in", ":::", "cat", "in"],
 ];
 
+#[cfg(target_os = "macos")]
+#[test]
+fn originals_runs_a_relative_binary_and_reports_only_exact_private_exclusions() {
+    let case = Case::new();
+    let release = case.dir.path().join("target/release");
+    fs::create_dir_all(&release).unwrap();
+    symlink(&case.bin, release.join("jutils")).unwrap();
+    let out = Command::new("python3")
+        .current_dir(case.dir.path())
+        .arg("-I")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/bench/originals.py"))
+        .args([
+            "--jutils",
+            "target/release/jutils",
+            "--only",
+            "grep",
+            "--seed",
+            "281247",
+            "--case",
+            "118",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = String::from_utf8_lossy(&out.stdout);
+    for kind in ["direct", "batch"] {
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with(&format!("{kind} private ")))
+        );
+    }
+}
+
 struct Case {
     dir: TempDir,
     file: PathBuf,

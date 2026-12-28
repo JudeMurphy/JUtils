@@ -81,9 +81,13 @@ Stay within 128 reads and 64 KiB per request line, 256 KiB per output stream per
 
 Prefer direct Git for object batches. A raw worker started with `--git /absolute/path/to/git` accepts `["git","status"]`, `["git","diff"]` and `["git","diff","--cached"]`. Group objects in one read such as `["git","sizes","HEAD:README.md","HEAD:Cargo.toml"]`. Use `objects` instead of `sizes` for the object bytes. Send `["git","changes"]` alone. It reports status transitions since the previous successful changes request. Re-read the file or diff to detect further edits to an already dirty file. Authorize the entire checkout, environment and helpers first. `--root` sets the working directory and cannot confine Git. See the [worker protocol](https://github.com/JudeMurphy/JUtils/blob/main/docs/worker.md).
 
+For a short log tail send `["tail", "-n", "5", "build.log"]` to `jutils_read` when the rows fit. For wide rows use the CLI to trim columns before returning the text. The `::` filters are CLI-only.
+
 ## Use the CLI for one-off work
 
-Paired JBash builds can run short reads such as `jutils grep -nF key file` and eligible `jutils batch` calls directly with captured output. Group short reads in one batch, including `rg -n key file`, `grep -nF key file :: head -5` and `cat log :: tail -5`. Keep normal approvals. Use `jbash --no-fuse` when each program needs a separate process. Unsupported commands still use the CLI.
+Use `LC_ALL=C ~/.local/bin/jutils batch tail -5 build.log :: cut -c1-200` for byte columns. Keep the UTF-8 locale for character columns. An inherited `rg -l` stream goes to ripgrep so a later reader can continue at the correct position.
+
+With the matching native or universal JUtils package, JBash can run short reads such as `jutils grep -nF key file` and eligible `jutils batch` calls directly with captured output. Group short reads in one batch, including `rg -n key file`, `grep -nF key file :: head -5` and `cat log :: tail -5`. Keep normal approvals. Use `jbash --no-fuse` when each program needs a separate process. Unsupported commands still use the CLI.
 
 Check the trusted path with `command -v jutils` and its `--help`. In the checkout, builds may be in `dist/` or `target/release/`. A skill does not guarantee a binary or MCP connection. If unavailable, use the usual tools unless JUtils itself was requested.
 
