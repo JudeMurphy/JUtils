@@ -84,11 +84,12 @@ Use the normal tool for unsupported syntax. Respect permission and private-path 
 
 [Connect the server](docs/worker.md#codex-and-claude-code) once per project and permission scope. It sends guidance when the client connects. The [agent skill](.agents/skills/jutils/SKILL.md) covers both MCP and the CLI.
 
-| Task | MCP tool | Example arguments |
-|---|---|---|
-| Read the start of a file and count its lines | `jutils_read` | `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}` |
-| Find related symbols, callers and likely tests | `jutils_understand` | `{"root":"src","query":["main","request"]}` |
-| Search project files for several strings in one pass | `jutils_search_many` | `{"root":"src","terms":["fn main","fn request"]}` |
+- Read the start of a file and count its lines with `jutils_read`
+  `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}`
+- Find related symbols, callers and likely tests with `jutils_understand`
+  `{"root":"src","query":["main","request"]}`
+- Search project files for several strings with `jutils_search_many`
+  `{"root":"src","terms":["fn main","fn request"]}`
 
 Send independent reads together. Compatible reads of a small file can share a snapshot within that call. Check each result and request fresh reads after an edit.
 
