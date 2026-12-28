@@ -4,6 +4,8 @@ Fast macOS file tools in Rust: the `jutils` command, the read-only MCP server an
 
 ## Tools
 
+For first use, updates or missing fast paths on macOS, follow the [agent setup guide](docs/agent-setup.md). Run the read-only `check-agent-tools.py` if installed. Older installers can ignore `--check`. Confirm the approved project before configuring MCP.
+
 - Run shell commands with JBash (`jbash -c '...'`), file reads, searches and edits with JUtils (`jutils batch`, `jutils grep`, `jutils edit`), and several light commands at once with JTerm (`jterm-jobs run`). The skills are in `.agents/skills/jutils` here and in the JBash and JTerm repositories. Use `/bin/bash` for what JBash does not know, such as `select`.
 - Run tests with `jutils run cargo test --release --locked --offline`, so the exit code and the failures are kept.
 

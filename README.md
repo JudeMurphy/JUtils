@@ -15,6 +15,8 @@ JUtils numbers only the lines you ask for. With macOS and GNU, `cat -n` numbers 
 
 ## For AI agents
 
+**[Set up all three tools on a new Mac](docs/agent-setup.md)**. The guide covers installation, JCore, Codex and Claude Code skills, project-scoped MCP and a check for warm searches.
+
 Agents read files all day, and every read normally starts a new program. JUtils does many reads in one: **seven reads take 2.2 ms instead of 48 ms** with separate macOS tools ([measured on an M4 MacBook Air](docs/benchmarks.md#agent-workflows)).
 
 ```sh
@@ -270,6 +272,9 @@ Blood checked multibyte text faster, but the gain in real commands stayed below 
 Run `python3 bench/release50.py` from a full clone on macOS with Python 3.10+, Cargo and the pinned Rust toolchain. It generates inputs and reports median paired changes over two sets of 30 pairs. For the optional comparison, add `--blood blood-0.0.25-macos-arm64.tar.gz source.tar.gz` using the release archive and the [tagged source](https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.25). The script checks both hashes and runs Blood in a temporary folder without installing it. It omits the private project searches.
 
 ## Install
+
+For agent work, use the [combined installer and verification guide](docs/agent-setup.md). For a standalone CLI, follow the steps below.
+
 Install rustup and the Xcode Command Line Tools first.
 
 ```sh

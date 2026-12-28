@@ -1,9 +1,13 @@
 ---
 name: jutils
-description: Use JUtils on macOS for project reads, incremental searches, change inspection and symbol context with callers, tests and code snippets. Reuse the approved read-only MCP connection or worker when available.
+description: Use JUtils on macOS for project reads, incremental searches, change inspection and symbol context with callers, tests and code snippets. Reuse the approved read-only MCP connection or worker when available. Also use for JUtils setup and performance checks.
 ---
 
 # JUtils
+
+## Set up or verify a Mac
+
+For installation, migration or missing fast paths, follow the [shared setup guide](https://github.com/JudeMurphy/JUtils/blob/main/docs/agent-setup.md) or read `~/.local/share/jude-tools/JUtils/docs/agent-setup.md` locally. For an existing install, run `python3 -I "$HOME/.local/share/jude-tools/JUtils/scripts/check-agent-tools.py"` if present. Older installers ignore `--check` and can write files. Verify a fresh MCP connection in the approved project. Keep normal requests on the existing connection.
 
 ## Choose the least work that preserves the result
 

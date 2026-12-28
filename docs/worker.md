@@ -6,7 +6,7 @@ The process inherits its caller’s user and sandbox. `--root` selects a working
 
 ## Codex and Claude Code
 
-Build the [universal binaries](guide.md#build-and-use) and set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits any configuration. In MCP mode the worker accepts no Git, shell or filesystem mutation requests.
+Use the [combined agent setup](agent-setup.md) or build the [universal binaries](guide.md#build-and-use). Set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits client configuration. By default MCP exposes four read-only tools. Optional trusted Git support adds two fixed queries. There is no shell or file editing tool.
 
 For [Codex project configuration](https://developers.openai.com/codex/mcp/), add this entry to the trusted project's `.codex/config.toml` if you choose to enable it.
 

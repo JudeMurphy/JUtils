@@ -4,6 +4,8 @@ Run commands from the repository root unless a section says otherwise.
 
 ## Agent sessions
 
+On a new Mac, follow the [agent setup guide](agent-setup.md) to install the matching tools and verify JCore, skills and MCP.
+
 For repeated reads, keep one [`jutils-agent`](worker.md) running in the approved project. Up to four compatible single reads already waiting on the connection batch automatically. Repeated project searches keep the readers warm and check current file bytes before reusing results. An edit followed by a new request gets a fresh check. [Configure Codex or Claude Code](worker.md#codex-and-claude-code) for the optional read-only MCP tools, or send JSON lines directly.
 
 ```sh
