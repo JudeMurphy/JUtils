@@ -298,6 +298,19 @@ fn the_skill_names_the_tools_that_the_server_offers() {
         for name in ["jutils_read", "jutils_understand", "jutils_search_many"] {
             assert!(instructions.contains(name) && offered.contains(&name));
         }
+        for field in ["snippets", "index.reused", "index.rescanned"] {
+            assert!(instructions.contains(field), "startup guidance missing {field}");
+            assert!(skill.contains(field), "skill missing {field}");
+        }
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let description = tool["description"].as_str().unwrap();
+            match name {
+                "jutils_read" => assert!(description.contains("queued")),
+                "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),
+                _ => (),
+            }
+        }
         assert!(!instructions.contains("jutils_changes") && !instructions.contains("jutils_impact"));
     }
 }

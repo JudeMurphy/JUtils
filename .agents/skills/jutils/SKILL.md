@@ -1,6 +1,6 @@
 ---
 name: jutils
-description: Use JUtils on macOS to trace one or more symbols, identify candidate tests, inspect changes or batch project reads. Choose the approved read-only MCP tools, worker or CLI when a project uses JUtils.
+description: Use JUtils on macOS for project reads, incremental searches, change inspection and symbol context with callers, tests and code snippets. Reuse the approved read-only MCP connection or worker when available.
 ---
 
 # JUtils
@@ -28,12 +28,14 @@ Read a known file directly. For unfamiliar Rust, Python, JavaScript, JSX, TypeSc
 
 | What you know | Arguments for `jutils_understand` | How to read the JSON text |
 | --- | --- | --- |
-| One symbol or keyword phrase | `{"root":"src","query":"parse_config"}` | One context object. Check `callees` before requesting another lookup. |
+| One symbol or keyword phrase | `{"root":"src","query":"parse_config"}` | Check `definitions`, `callees`, `callers`, `tests` and `snippets` in one context object before requesting another lookup. |
 | Several independent names | `{"root":"src","query":["parse_config","load_config"]}` | One ordered row per query, including duplicates. Check `isError` and each row’s `status`, `context` or `error`. |
 
 Group up to 128 queries in one call to verify the source files once. For older servers advertising only a string query, mixed reads or different roots, use `jutils_read` with `{"reads":[["understand","src","parse_config"],["understand","src","load_config"]]}`. Issue a new call after edits.
 
-Inspect `index.excluded_dirs`, `index.binary_skipped`, `parse_errors`, `truncated`, `omitted` and clipped excerpts. Use `"full":true` or CLI `--full` for full bodies within 256 KiB per query.
+Each snippet gives `path`, `role`, `test`, `line` (hit), `start` (first line), `text` and `clipped`. Check `index.skipped`, `index.literal_only`, `index.excluded_dirs`, `index.binary_skipped`, `parse_errors`, `truncated` and `omitted`. If needed, use `jutils_read` for a narrow range around the hit. The `full` flag expands definition bodies within 256 KiB per query. Snippets stay bounded.
+
+After an edit, wait for success and repeat the query on the same connection. The index verifies current bytes before reuse. `index.parsed` counts fresh syntax parses. A different root, new terms or evicted files can require more scans. One-shot CLI processes do not share the cache.
 
 After edits, use `jutils impact --git /usr/bin/git --root src` only with separate Git authorization in a trusted checkout. A Git-enabled worker accepts `["git","impact","src"]`. Review the diff and test suggestions. Name matches can collide and miss dynamic calls. Run required verification even when suggestions are empty. Use JBash for approved dependent steps and JTerm’s `jterm-jobs` for background events and log slices. An in-process JCore library must be trusted and explicitly selected by the host.
 
@@ -54,7 +56,7 @@ The MCP server only reads. It has these tools. If one is missing in the session,
 | `jutils_search_many` | Several literals in one project | always |
 | `jutils_failures` | The failed tests of a log | always |
 | `jutils_changes` | Status, commits and diffs | only if started with `--trusted-git` |
-| `jutils_impact` | What a change affects | only if started with `--trusted-git` |
+| `jutils_impact` | What a change affects, with snippets when available | only if started with `--trusted-git` |
 
 `run`, `wait`, `edit`, `replace`, `grep --block` and filters after `::` are commands only.
 
@@ -65,7 +67,7 @@ The MCP server only reads. It has these tools. If one is missing in the session,
 
 ## Use a persistent worker only when the runner supports it
 
-Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset or `unix2003`. Send one JSON line, flush, read the matching `id` and inspect `results`. Keep stderr separate. Close stdin and wait when done.
+Launch the trusted `jutils-agent --root DIR` once with private pipes per approved project and permission boundary. Use `--jobs 1` to limit internal parallelism when many workers are active. The worker uses C byte semantics and requires `COMMAND_MODE` unset or `unix2003`. Send one JSON object per line. Queue independent reads without waiting between them when the host can drain replies concurrently. Flush promptly, match each `id` and inspect all `results`. Keep stderr separate. Close stdin and wait when done.
 
 ```json
 {"id":1,"reads":[["grep","-Fc","fn ","src/main.rs"],["head","-n","5","src/main.rs"]]}
