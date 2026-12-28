@@ -283,7 +283,8 @@ fn the_skill_names_the_tools_that_the_server_offers() {
     for flags in [&["--mcp"][..], &["--mcp", "--trusted-git"]] {
         let mut c = Client::new(tmp.path(), flags);
         let init = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}});
-        c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":init}));
+        let hello = c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":init}));
+        let instructions = hello["result"]["instructions"].as_str().unwrap();
         c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         let list = c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
@@ -294,6 +295,10 @@ fn the_skill_names_the_tools_that_the_server_offers() {
             .map(|l| l.split('`').nth(1).unwrap())
             .collect();
         assert_eq!(offered, named, "{flags:?}");
+        for name in ["jutils_read", "jutils_understand", "jutils_search_many"] {
+            assert!(instructions.contains(name) && offered.contains(&name));
+        }
+        assert!(!instructions.contains("jutils_changes") && !instructions.contains("jutils_impact"));
     }
 }
 

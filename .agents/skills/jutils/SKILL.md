@@ -7,10 +7,13 @@ description: Use JUtils on macOS to trace one or more symbols, identify candidat
 
 ## Choose the least work that preserves the result
 
+Reuse the approved MCP connection for related reads. Group everything already known in one request when the reads are independent and share permissions. For example, send `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}`. Compatible reads of a small file share one snapshot. After an edit, request fresh results. If an answer exceeds a limit, narrow only the affected request.
+
 | Need | Use |
 | --- | --- |
 | Locate definitions, callers or candidate tests | Use `jutils_understand` for one or several symbols in the same source tree. For a single CLI query use `jutils understand --root src parse_config`. |
-| Many literals, one result per matching line | Send `["index","many","src","warning","error"]` as one read or run `jutils search-many --root src -- warning error`. Up to 512 terms. |
+| Several project literals | Use `jutils_search_many` with `{"root":"src","terms":["warning","error"]}` or `jutils search-many --root src -- warning error`. Up to 512 terms. |
+| Literal search including hidden and ignored files | When approved, send `["index","many","src","warning","error"]` as one read. Private paths and symlinks remain excluded. |
 | Independent reads, separate outputs or repeated inspection after edits | Use the approved `jutils_read` tool if exposed. A host with persistent pipes can reuse `jutils-agent` instead. |
 | Several short reads in one call | `jutils batch` with `:::` between commands. Every stage runs. Output is concatenated without separators. |
 | Numbered excerpts or literal search followed by a count | `jutils pipe` with `::` between supported stages. |

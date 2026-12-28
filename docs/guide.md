@@ -24,7 +24,8 @@ Every read has its own status. Combine only independent reads that share the sam
 | Trace one function | `jutils_understand` | `{"root":"src","query":"context_row"}` |
 | Trace two functions in one scan | `jutils_understand` | `{"root":"src","query":["context_row","with_sources"]}` |
 | Preview a file and count lines | `jutils_read` | `{"reads":[["head","-n","5","src/main.rs"],["wc","-l","src/main.rs"]]}` |
-| Search up to 512 literals | `jutils_read` | `{"reads":[["index","many","src","fn request","fn worker"]]}` |
+| Search project files for up to 512 literals | `jutils_search_many` | `{"root":"src","terms":["fn request","fn worker"]}` |
+| Include hidden and ignored files in an approved search | `jutils_read` | `{"reads":[["index","many","src","fn request","fn worker"]]}` |
 
 A string query returns one context object. An array of 1–128 queries shares one check of the source files and returns ordered rows. Inspect each row even when `isError` is true. Send a fresh request after edits. Use [mixed reads](worker.md#code-context) for different directories or older servers. Git and shell commands require separate authorization outside MCP.
 
