@@ -91,9 +91,11 @@ Use the normal tool for unsupported syntax. Respect permission and private-path 
 - Search project files for several strings with `jutils_search_many`
   `{"root":"src","terms":["fn main","fn request"]}`
 
-The server automatically batches up to four compatible queued reads without waiting for more. Each request gets its own reply. For a larger group, send a `reads` array.
+Keep the connection open to reuse the project readers. The server groups up to four compatible queued reads without waiting for more. Each request gets its own reply. If you already know all the reads, send one `reads` array.
 
-Repeated searches keep the readers warm. The server checks which files still belong to the project and verifies their bytes before reusing results. After an edit, `jutils_understand` reports how many files it reused, rescanned and parsed. Its `snippets` include surrounding code for definitions, callers and tests. [How freshness checks and limits work](docs/worker.md).
+The `jutils_understand` example above returns one result per symbol, in order. Check each `status`, then look in `context.snippets` for definitions, callers and likely tests. Each snippet gives the path, matching line and up to two lines of code on either side. Check `clipped` before relying on a long line.
+
+After an edit, repeat the query on the same connection. JUtils lists eligible files again and verifies their bytes before reusing results. In each result’s `context.index`, `reused` counts verified matches and misses, `rescanned` counts fresh text scans and `parsed` counts new syntax parses. [How freshness checks and limits work](docs/worker.md).
 
 The server cannot edit files or open a shell. In a trusted checkout, `--mcp --trusted-git` also enables `jutils_changes` and `jutils_impact`.
 
