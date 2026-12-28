@@ -21,7 +21,13 @@ Agents read files all day, and every read normally starts a new program. JUtils 
 LC_ALL=C jutils batch grep -nF 'fn main' src/main.rs ::: sed -n 1,40p Cargo.toml ::: wc -l src/main.rs
 ```
 
-Some commands exist only here. Each one replaces several calls:
+With a matching [JBash](https://github.com/JudeMurphy/JBash) build, a batch can stay inside the shell even when a single-file `grep` or `cat` feeds `:: head` or `:: tail`. Try this from the JUtils checkout.
+
+```sh
+LC_ALL=C jutils batch grep -nF "fn main" src/main.rs :: head -n 2 ::: cat README.md :: tail -n 3
+```
+
+These commands combine several steps.
 
 ```sh
 # Many reads in one call: files, Git, ripgrep, with filters after ::
@@ -71,10 +77,22 @@ Use JUtils for read-only file work, always with LC_ALL=C in front.
 - Test or build: jutils run <command>, without LC_ALL=C and without a pipe to tail
 - Log of an earlier run: jutils failures run.log
 - Waiting for a job: jutils wait --timeout 600000 --tail 20 text run.log 'EXIT'
-Use the normal tool when JUtils refuses a command.
+Use the normal tool for unsupported syntax. Respect permission and private-path refusals.
 ```
 
-The [read-only MCP server](docs/worker.md#codex-and-claude-code) adds `jutils_read` for grouped reads and `jutils_understand` to find a symbol, its callers and likely tests. It also offers `jutils_search_many` and, for a trusted checkout launched with `--mcp --trusted-git`, `jutils_impact`. It cannot edit files or open a shell. There is also a [skill](.agents/skills/jutils/SKILL.md) for Codex and Claude Code.
+### Read-only MCP for Codex and Claude Code
+
+[Connect the server](docs/worker.md#codex-and-claude-code) once per project and permission scope. It sends guidance when the client connects. The [agent skill](.agents/skills/jutils/SKILL.md) covers both MCP and the CLI.
+
+| Task | MCP tool | Example arguments |
+|---|---|---|
+| Read the start of a file and count its lines | `jutils_read` | `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}` |
+| Find related symbols, callers and likely tests | `jutils_understand` | `{"root":"src","query":["main","request"]}` |
+| Search project files for several strings in one pass | `jutils_search_many` | `{"root":"src","terms":["fn main","fn request"]}` |
+
+Send independent reads together. Compatible reads of a small file can share a snapshot within that call. Check each result and request fresh reads after an edit.
+
+The server cannot edit files or open a shell. In a trusted checkout, `--mcp --trusted-git` also enables `jutils_changes` and `jutils_impact`.
 
 ## Why it beats the others
 
