@@ -273,7 +273,13 @@ Run `python3 bench/release50.py` from a full clone on macOS with Python 3.10+, C
 
 ## Install
 
-For agent work, use the [combined installer and verification guide](docs/agent-setup.md). For a standalone CLI, follow the steps below.
+Follow the [combined setup guide](docs/agent-setup.md) for agent work. Then verify that the MCP worker returns definitions, callers and code snippets. The check repeats a lookup in a two-file project and requires zero new scans or parses.
+
+```sh
+python3 -I "$HOME/.local/share/jude-tools/JUtils/scripts/check-agent-tools.py"
+```
+
+### Install the standalone CLI
 
 Install rustup and the Xcode Command Line Tools first.
 
