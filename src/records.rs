@@ -37,6 +37,12 @@ pub(crate) fn run_retaining_grep(
                 _ if env::var_os("RIPGREP_CONFIG_PATH").is_some() => return None,
                 _ => flags,
             };
+            #[cfg(target_os = "macos")]
+            if crate::SESSION
+                && let [flag, "-m", n] = flags
+            {
+                return rg_preview(&[flag, needle], path, number(n)?, out);
+            }
             let mut search = Search {
                 first: discard,
                 ..Search::default()
@@ -45,13 +51,6 @@ pub(crate) fn run_retaining_grep(
                 search.spaced_prefix(needle)?
             } else {
                 *needle
-            };
-            let flags = match flags {
-                ["-F" | "-Fn" | "-nF", "-m", n] if crate::SESSION => {
-                    search.max_matches = Some(number(n)? as u64);
-                    &flags[..1]
-                }
-                _ => flags,
             };
             let mode = match flags {
                 [] => Mode::Print,
@@ -755,10 +754,24 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
 pub(crate) fn scan_chunks(
     input: impl Read,
     check: bool,
+    emit: impl FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    scan_selected(input, check, |_| true, emit)
+}
+
+// A preview can finish selecting rows before validation reaches EOF.
+fn scan_selected(
+    input: impl Read,
+    check: bool,
+    mut selecting: impl FnMut(usize) -> bool,
     mut emit: impl FnMut(&[u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let mut pending = Vec::new();
     let valid = checked_blocks(input, check, |buf| {
+        if !selecting(buf.len()) {
+            pending.clear();
+            return Ok(true);
+        }
         let mut rest = buf;
         if !pending.is_empty() {
             let n = memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
@@ -939,6 +952,89 @@ pub(crate) fn grep_flag<'a>(options: &[&'a str]) -> Option<&'a str> {
         ] => *flag,
         _ => return None,
     })
+}
+
+/// A single-file preview. Callers discard their private buffer on any decline.
+#[cfg(target_os = "macos")]
+pub(crate) fn rg_preview(args: &[&str], path: &str, limit: usize, out: &mut impl Write) -> Outcome {
+    use crate::lines::{Bounds, Syntax};
+    use crate::tree::{Matcher, Request};
+
+    let [flag @ ("-n" | "-nF" | "-Fn" | "-F"), needle] = args else {
+        return None;
+    };
+    if !needle.is_ascii() || needle.len() > 128 || needle.contains('\r') {
+        return None;
+    }
+    pattern(needle)?;
+    let mode = if *flag == "-F" {
+        Mode::Print
+    } else {
+        Mode::Number
+    };
+    let syntax = if *flag == "-n" {
+        Syntax::Ripgrep
+    } else {
+        Syntax::Fixed
+    };
+    let matcher = Request::matcher(&[needle], syntax, false, Bounds::Open, false)?;
+    let (file, meta) = crate::files::regular_info(path)?;
+    if !crate::SESSION && meta.len() > crate::tree::RG_FILE_LIMIT as u64 {
+        return None;
+    }
+    let mut input = (&file).take(meta.len());
+    let mut first = true;
+    let mut index = 0;
+    let remaining = std::cell::Cell::new(limit);
+    let mut advance_io = crate::files::file_read_ahead(&file, meta.len());
+    let selecting = |bytes| {
+        advance_io(bytes);
+        remaining.get() != 0
+    };
+    let valid = scan_selected(&mut input, true, selecting, |mut rows| {
+        let mut left = remaining.get();
+        if first {
+            first = false;
+            if rows.starts_with(b"\xef\xbb\xbf")
+                || rows.starts_with(b"\xff\xfe")
+                || rows.starts_with(b"\xfe\xff")
+            {
+                return Ok(false);
+            }
+        }
+        // Keep checking for binary data through EOF, even after the last hit.
+        if left == 0 {
+            return Ok(true);
+        }
+        if matches!(matcher, Matcher::Lines(_))
+            && !rows.is_ascii()
+            && (matcher.only_ascii() || std::str::from_utf8(rows).is_err())
+        {
+            return Ok(false);
+        }
+        while left != 0
+            && let Some(hit) = matcher.find(rows)
+        {
+            let end = memchr(b'\n', &rows[hit..]).map_or(rows.len(), |n| hit + n + 1);
+            index += memchr_iter(b'\n', &rows[..hit]).count() as u64 + 1;
+            let start = memrchr(b'\n', &rows[..hit]).map_or(0, |n| n + 1);
+            mode.emit(|| &rows[start..end], index, out)?;
+            left -= 1;
+            rows = &rows[end..];
+        }
+        remaining.set(left);
+        if left != 0 {
+            index += records_in_chunk(rows);
+        }
+        Ok(true)
+    });
+    match valid {
+        Err(e) => Some(Err(e)),
+        Ok(true) if input.limit() == 0 && crate::diff::unchanged(&file, &meta) => {
+            Some(Ok(u8::from(limit == remaining.get())))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn literal(s: &str) -> bool {
@@ -1198,7 +1294,6 @@ struct Search {
     invert: bool,
     validate_utf8: bool,
     first: bool,
-    max_matches: Option<u64>,
     matches: u64,
     index: u64,
 }
@@ -1442,10 +1537,7 @@ impl Search {
             }
             return Ok(());
         }
-        // A worker preview stops matching here. collect still validates later blocks.
-        while (!crate::SESSION || self.max_matches != Some(self.matches))
-            && let Some(hit) = self.find(finder, buf)
-        {
+        while let Some(hit) = self.find(finder, buf) {
             let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);
             if matches!(mode, Mode::Number | Mode::Index) {
                 self.index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;

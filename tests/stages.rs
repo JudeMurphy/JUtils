@@ -627,6 +627,40 @@ fn a_tree_search_keeps_its_place_in_a_file() {
 }
 
 #[test]
+fn rg_preview_keeps_ripgrep_status_on_large_and_unusual_paths() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("rg");
+    // Reproduce an early pipe close deterministically, independent of pipe capacity.
+    fs::write(&bin, "#!/bin/sh\nprintf '1:foo\\n2:foo\\n3:foo\\n'\nexit 1\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut log = fs::File::create(root.join("log")).unwrap();
+    let block = b"foo\n".repeat(1 << 18);
+    for _ in 0..65 {
+        log.write_all(&block).unwrap();
+    }
+    let check = |path: &str| {
+        let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root)
+            .env("LC_ALL", "C")
+            .args(["batch", "rg", "-n", "foo|bar", path, "::", "head", "-3"])
+            .output()
+            .unwrap();
+        assert_eq!(r.stdout, b"1:foo\n2:foo\n3:foo\n");
+        assert_eq!(r.status.code(), Some(1), "{path}: {r:?}");
+        assert!(String::from_utf8_lossy(&r.stderr).contains("rg before :: returned 1"));
+    };
+    check("log");
+    log.set_len(4096).unwrap();
+    check("././log");
+    check(".//log");
+}
+
+#[test]
 fn a_failing_source_is_named_and_later_stages_run() {
     let dir = repository();
     let line = "cat gone :: head -n 1 ::: git log -1 --format=%s :: cut -c1-6 ::: wc -l f1.txt";

@@ -26,7 +26,7 @@ use std::{
 };
 
 /// Larger files and answers go to ripgrep, which streams them.
-const FILE_LIMIT: usize = 64 << 20;
+const FILE_LIMIT: usize = crate::tree::RG_FILE_LIMIT;
 const TOTAL_LIMIT: usize = 64 << 20;
 /// ripgrep reads folders in pieces of this size and stops before the piece with a NUL.
 const PIECE: usize = 64 << 10;
@@ -315,7 +315,7 @@ impl<'a> Judge<'a> {
         select: impl FnOnce(&dyn Fn(&[u8]) -> Option<usize>) -> T,
     ) -> Option<T> {
         let sure = match &self.matcher {
-            Some(Matcher::Text(..)) => true,
+            Some(Matcher::Text(..) | Matcher::Choices(_)) => true,
             Some(Matcher::Lines(lines)) => {
                 if !invert && !lines.possible(rows, self.fold) {
                     return Some(T::default());
@@ -951,8 +951,7 @@ pub(crate) fn run_with_head(
     let mut folders = Vec::new();
     let mut files = Vec::new();
     for (root, &path) in roots.iter().enumerate() {
-        // ripgrep compares such paths with the rules in its own way.
-        if path.starts_with("././") || path == "./." || path.contains("//") {
+        if !crate::tree::rg_path(path) {
             return None;
         }
         let mut meta = std::fs::symlink_metadata(path).ok()?;

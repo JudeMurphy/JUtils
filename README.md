@@ -29,6 +29,10 @@ With a matching [JBash](https://github.com/JudeMurphy/JBash) build, a batch can 
 LC_ALL=C jutils batch grep -nF "fn main" src/main.rs :: head -n 2 ::: cat README.md :: tail -n 3
 ```
 
+To preview a search, run `LC_ALL=C jutils batch rg -n 'error|warning' log :: head -5`. In `jutils_read`, send `["rg","-n","-m","5","error|warning","log"]`. Both approaches check through EOF. They stop keeping lines after the fifth hit.
+
+With **30 readers** looking for the last five lines of a cold 4 MiB file, median time fell from 12.19 to **10.65 ms**. Ripgrep 16 took 19.51 ms and macOS grep took 70.08 ms. When the first five lines matched, grep finished in 8.95 ms, ripgrep in 8.89 ms and JUtils in 8.99 ms. Those results are too close to rank. The other tools can stop reading early. [Reproduce the 21 rounds](bench/README.md#first-and-last-matches).
+
 For wide log lines, try `LC_ALL=C jutils batch tail -5 log :: cut -c1-20`. In a test with 30 clients, each batch repeated that preview four times on four 2 MiB lines. Median peak RSS per client fell from **41.55 to 3.45 MiB**, a 12× reduction. Median time for the group fell from **46.06 to 39.24 ms**, with 31 wins in 31 pairs. A 4 KiB file showed no clear timing gain. [Reproduce the measurement](docs/guide.md#wide-log-benchmark).
 
 These commands combine several steps.

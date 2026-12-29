@@ -351,13 +351,7 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     // Store each selected byte once, even for overlapping ranges. A split
     // record keeps its line number and repeat count until its LF arrives.
     #[cfg(target_os = "macos")]
-    let mut advance_io = {
-        use std::os::fd::AsRawFd;
-        range_read_ahead(meta.len(), disk_bytes_read, |hint| {
-            // SAFETY: file and hint outlive fcntl. No hint replaces a read.
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const hint) >= 0 }
-        })
-    };
+    let mut advance_io = file_read_ahead(&file, meta.len());
     let valid = records::checked_blocks((&file).take(meta.len()), true, |rows| {
         #[cfg(target_os = "macos")]
         advance_io(rows.len());
@@ -427,6 +421,15 @@ fn disk_bytes_read() -> Option<u64> {
         );
         (status == 0).then(|| info.assume_init().ri_diskio_bytesread)
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn file_read_ahead(file: &File, size: u64) -> impl FnMut(usize) + '_ {
+    use std::os::fd::AsRawFd;
+    range_read_ahead(size, disk_bytes_read, move |hint| {
+        // SAFETY: file and hint outlive fcntl. No hint replaces a read.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const hint) >= 0 }
+    })
 }
 
 #[cfg(target_os = "macos")]

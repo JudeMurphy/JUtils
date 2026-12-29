@@ -26,6 +26,9 @@ def main():
     search.add_argument("--rg-count", choices=["hits", "inverse", "log", "sparse"],
                         help="count selected lines in JUtils rg")
     search.add_argument("--sed-ranges", action="store_true", help="nine lines from three parts of a log")
+    parser.add_argument("--cold", action="store_true", help="evict and verify only the 4 MiB --rg-head fixture")
+    parser.add_argument("--late", action="store_true", help="put the five --rg-head hits at EOF")
+    parser.add_argument("--alternatives", action="store_true", help="use needle|other for --rg-head")
     parser.add_argument("--native", action="store_true", help="include native commands for the chosen task")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
@@ -34,6 +37,11 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or any(not 1 <= n <= 30 for n in args.clients):
         parser.error("use positive rounds and 1 to 30 clients")
+    if (args.cold or args.late or args.alternatives) and not args.rg_head:
+        parser.error("--cold, --late and --alternatives need --rg-head")
+    if args.cold:
+        import mmap
+        from cold_ranges import check_pages
     rng = random.Random(args.seed)
     binaries = {"before": str(args.before.resolve()), "after": str(args.after.resolve())}
     searching = args.rg_head or args.rg_count
@@ -57,7 +65,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max(args.clients)) as pool:
         env = dict(PATH="/usr/bin:/bin", HOME=tmp, TMPDIR=tmp, LC_ALL=args.locale,
                    COMMAND_MODE="unix2003")
-        if args.rg_count and args.native:
+        if searching and args.native:
             # The old CLI can delegate under contention. Time that fallback too.
             env["PATH"] = str(Path(binaries["rg"]).parent) + ":" + env["PATH"]
         match = b"needle " + b"x" * 56 + b"\n"
@@ -65,6 +73,8 @@ def main():
         sizes = (4096, 48 << 20 if log else 4 << 20)
         if args.sed_ranges:
             sizes = (4096, 16 << 20, 48 << 20)
+        elif args.cold:
+            sizes = (4 << 20,)
         for size in sizes:
             if args.sed_ranges:
                 row = b"".join(range_row(i) for i in range(1, min(256, size // 64) + 1))
@@ -76,7 +86,12 @@ def main():
                 row = b"x\n" if args.rg_count == "hits" else b"y\n"
             else:
                 row = match if args.rg_head else b"text " + b"." * ((size // 4) - 6) + b"\n"
-            Path(tmp, str(size)).write_bytes(row * (size // len(row)))
+            if args.late:
+                data = row.replace(b"needle", b"normal") * (size // len(row) - 5) + row * 5
+            else:
+                data = row * (size // len(row))
+            Path(tmp, str(size)).write_bytes(data)
+            del data
 
         def measure(name, size, repeats, expected, ready):
             path = str(size)
@@ -97,10 +112,13 @@ def main():
                     cmd.append("grep" if name == "jgrep" else "rg")
                 cmd.extend([flags, "needle" if log else "x", path])
             elif args.rg_head:
+                flags, pattern = "-nF", "needle"
+                if args.alternatives:
+                    flags, pattern = ("-En" if name == "grep" else "-n"), "needle|other"
                 if name in ("before", "after"):
-                    cmd = [binaries[name], "batch", "rg", "-nF", "needle", path, "::", "head", "-5"]
+                    cmd = [binaries[name], "batch", "rg", flags, pattern, path, "::", "head", "-5"]
                 else:
-                    cmd = [binaries[name], "-nF", "-m", "5", "needle", path]
+                    cmd = [binaries[name], flags, "-m", "5", pattern, path]
             elif args.jutils and name in ("before", "after"):
                 cmd = [binaries[name], "batch", *(((one + [":::"]) * repeats)[:-1])]
             else:
@@ -133,17 +151,22 @@ def main():
                             per_hit = {"log": 64, "sparse": 4096}.get(args.rg_count, 2)
                             expected = f"{size // per_hit}\n".encode()
                         elif args.rg_head:
-                            expected = b"".join(f"{i}:".encode() + match for i in range(1, 6))
+                            first = size // len(match) - 4 if args.late else 1
+                            expected = b"".join(f"{i}:".encode() + match for i in range(first, first + 5))
                         else:
                             expected = (b"text " + b"." * 195 + b"\n") * (4 * repeats)
                         for trial in range(args.rounds):
                             for name in rng.sample(list(binaries), len(binaries)):
+                                if args.cold:
+                                    with open(str(size), "r+b") as f, mmap.mmap(f.fileno(), 0) as pages:
+                                        check_pages(pages, "cold")
                                 ready = Barrier(clients)
                                 jobs = [pool.submit(measure, name, size, repeats, expected, ready)
                                         for _ in range(clients)]
                                 start, end, usage = zip(*(job.result() for job in jobs))
                                 print(json.dumps(dict(
                                     case=f"{size}x{repeats}", width=clients, trial=trial, which=name,
+                                    cold=args.cold, late=args.late, alternatives=args.alternatives,
                                     wall=(max(end) - min(start)) / 1e6,
                                     cpu=statistics.mean(r.ru_utime + r.ru_stime for r in usage) * 1000,
                                     rss=statistics.median(r.ru_maxrss for r in usage) / (1 << 20),

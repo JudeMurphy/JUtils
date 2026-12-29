@@ -29,24 +29,30 @@ def spawn(command, env, count):
     return (time.perf_counter_ns() - start) / 1e6
 
 
-def measure(data, commands, rounds, rng, env, launch, states=("cold", "warm")):
+def check_pages(data, state):
     # Mapped read/write only for this disposable, page-aligned file. No system cache flush.
+    if sys.platform != "darwin" or len(data) % mmap.PAGESIZE:
+        raise ValueError("requires a page-aligned file on macOS")
     libc = c.CDLL(None, use_errno=True)
     addr = c.c_void_p(c.addressof(c.c_char.from_buffer(data)))
     size = c.c_size_t(len(data))
     pages = (c.c_ubyte * (len(data) // mmap.PAGESIZE))()
+    # Darwin MS_SYNC | MS_INVALIDATE on this mapping only.
+    if state == "cold" and libc.msync(addr, size, 0x10 | 0x02) < 0:
+        raise OSError(c.get_errno(), "msync")
+    if libc.mincore(addr, size, pages) < 0:
+        raise OSError(c.get_errno(), "mincore")
+    resident = sum(x & 1 for x in pages)
+    if resident != (len(pages) if state == "warm" else 0):
+        raise RuntimeError(f"{state} precondition failed: {resident}/{len(pages)} pages")
+
+
+def measure(data, commands, rounds, rng, env, launch, states=("cold", "warm")):
     for clients in (1, 10, 30):
         samples = {(state, name): [] for state in states for name in commands}
         for _ in range(rounds):
             for state, name in rng.sample(list(samples), len(samples)):
-                # Darwin MS_SYNC | MS_INVALIDATE on this mapping only.
-                if state == "cold" and libc.msync(addr, size, 0x10 | 0x02) < 0:
-                    raise OSError(c.get_errno(), "msync")
-                if libc.mincore(addr, size, pages) < 0:
-                    raise OSError(c.get_errno(), "mincore")
-                resident = sum(x & 1 for x in pages)
-                if resident != (len(pages) if state == "warm" else 0):
-                    raise RuntimeError(f"{state} precondition failed: {resident}/{len(pages)} pages")
+                check_pages(data, state)
                 samples[state, name].append(launch(commands[name], env, clients))
         for state in states:
             wins = sum(a < b for a, b in zip(samples[state, "after"], samples[state, "before"]))

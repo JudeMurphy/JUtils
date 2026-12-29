@@ -3,9 +3,18 @@ use crate::lines::{Bounds, Lines, Syntax};
 use memchr::memmem::Finder;
 use std::ffi::{CStr, CString};
 
+/// Larger single-file CLI searches stay with ripgrep, including its pipe status.
+pub(crate) const RG_FILE_LIMIT: usize = 64 << 20;
+
+// ripgrep compares these path spellings with ignore rules in its own way.
+pub(crate) fn rg_path(path: &str) -> bool {
+    !path.starts_with("././") && path != "./." && !path.contains("//")
+}
+
 pub(crate) enum Matcher<'a> {
     /// Fixed text, `true` only at the start of a line.
     Text(Finder<'a>, bool),
+    Choices(aho_corasick::AhoCorasick),
     Lines(Lines),
 }
 
@@ -18,6 +27,7 @@ impl Matcher<'_> {
             Self::Text(needle, true) => needle
                 .find_iter(rows)
                 .find(|&i| i == 0 || rows[i - 1] == b'\n'),
+            Self::Choices(terms) => terms.find(rows).map(|hit| hit.start()),
             Self::Lines(lines) => lines.find(rows),
         }
     }
@@ -36,6 +46,7 @@ impl Matcher<'_> {
     pub(crate) fn absent(&self, bytes: &[u8]) -> bool {
         match self {
             Self::Text(needle, _) => needle.find(bytes).is_none(),
+            Self::Choices(terms) => !terms.is_match(bytes),
             Self::Lines(lines) => lines.texts().is_some_and(|all| !all.is_match(bytes)),
         }
     }
@@ -44,6 +55,7 @@ impl Matcher<'_> {
     pub(crate) fn longest(&self) -> Option<usize> {
         match self {
             Self::Text(needle, _) => Some(needle.needle().len()),
+            Self::Choices(terms) => Some(terms.max_pattern_len()),
             Self::Lines(lines) => lines.texts().map(|all| all.max_pattern_len()),
         }
     }
@@ -243,6 +255,14 @@ impl<'a> Request<'a> {
                 && !text.contains(['\n', '\0'])
             {
                 return Some(Matcher::Text(Finder::new(text), prefix));
+            }
+            // For literal alternatives the prefilter already decides the whole match.
+            if syntax == Syntax::Ripgrep
+                && pattern.contains('|')
+                && pattern.split('|').all(|s| !s.is_empty() && crate::records::literal(s))
+            {
+                let terms = aho_corasick::AhoCorasick::new(pattern.split('|')).ok()?;
+                return Some(Matcher::Choices(terms));
             }
         }
         // The callers give only valid text to a search in a UTF-8 locale.

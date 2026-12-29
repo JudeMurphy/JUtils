@@ -102,6 +102,35 @@ fn clipped(
         return out.write_all(&preview(cwd, source, filter, c)?).ok();
     }
     let mut text = Buffer::default();
+    #[cfg(target_os = "macos")]
+    if let ["rg", query @ .., name] = source
+        && let ["head", args @ ..] = filter
+        && tree::rg_path(name)
+        && std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
+    {
+        let mut parts = args.split(|s| *s == "::");
+        let count = filters::head_count(parts.next()?)?;
+        let cut = match parts.next() {
+            None => None,
+            Some(stage @ ["cut", range]) if parts.next().is_none() => {
+                files::number(range.strip_prefix("-c1-")?)?;
+                Some(stage)
+            }
+            _ => return None,
+        };
+        let path = input(cwd, name)?;
+        let dest = if cut.is_some() { &mut text } else { &mut *out };
+        if records::rg_preview(query, path.to_str()?, count, dest)?.ok()? != 0 {
+            return None;
+        }
+        if let Some(stage) = cut {
+            let (0, clipped) = filters::run(stage, &text.0, c)? else {
+                return None;
+            };
+            out.write_all(&clipped).ok()?;
+        }
+        return Some(());
+    }
     if !matches!(filter.first(), Some(&"head" | &"tail")) || filter.contains(&"::") {
         return None;
     }
@@ -275,6 +304,10 @@ fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
     assert_eq!(preview(line, true, 6), Some((0, "é\nfi\n".into())));
     assert_eq!(preview(line, false, 7), Some((0, "éc\nfi\n".into())));
     assert_eq!(preview(line, false, 6), None);
+    let hits = "jutils batch rg -n clair|final log :: head -2 :: cut -c1-4";
+    assert_eq!(preview(hits, true, 10), Some((0, "2:é\n3:fi\n".into())));
+    assert_eq!(preview(hits, false, 11), Some((0, "2:éc\n3:fi\n".into())));
+    assert_eq!(preview(hits, false, 10), None);
     let wide = format!("{}\na\n\nbc", "x".repeat(8191));
     fs::write(dir.path().join("wide"), wide).unwrap();
     for tool in ["head", "tail"] {
@@ -289,6 +322,12 @@ fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
         "tail -2 log :: cut -c1-0",
         "tail -2 log :: cut -c1-2 ::",
         "tail -2 log :: cut -c1-2 ::: cat missing",
+        "rg -n miss log :: head -2 ::: head -1 log",
+        "rg -n skip log :: head -0",
+        "rg -n skip ././log :: head -1",
+        "rg -n skip .//log :: head -1",
+        "rg -n skip log :: head -1 :: cut -c1-0",
+        "rg -n skip log :: head -1 :: cut -c1-2 ::",
     ] {
         assert_eq!(
             preview(&format!("jutils batch {stage}"), true, 64),

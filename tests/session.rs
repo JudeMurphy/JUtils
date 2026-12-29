@@ -201,6 +201,20 @@ fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
     assert_eq!(rows[2], json!({"status":0,"out":"x\n"}));
     assert_eq!(rows[3], json!({"status":1,"out":""}));
 
+    data.resize((128 << 10) - 3, b'\n');
+    data.extend_from_slice(b"needle\nlate");
+    fs::write(root.join("log"), &data).unwrap();
+    let limited = json!(["rg", "-n", "-m", "2", "skip|x", "log"]);
+    let rows = client.read(json!([
+        limited,
+        ["rg", "-n", "-m", "3", "needle|late", "log"],
+        ["rg", "-n", "-m", "1", "miss|other", "log"]
+    ]));
+    assert_eq!(rows[0], json!({"status":0,"out":"1:skip\n2:x\n"}));
+    let n = data.iter().filter(|&&b| b == b'\n').count();
+    assert_eq!(rows[1], json!({"status":0,"out":format!("{n}:needle\n{}:late\n", n + 1)}));
+    assert_eq!(rows[2], json!({"status":1,"out":""}));
+
     data.resize(140_000, b'a');
     data.push(0);
     fs::write(root.join("log"), data).unwrap();
@@ -208,6 +222,10 @@ fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
     symlink("test file", root.join("alias")).unwrap();
     let refused = client.read(json!([
         preview,
+        limited,
+        ["rg", "-n", "-m", "1", "x|y", ".env"],
+        ["rg", "-n", "-m", "1", "next|x", "alias"],
+        ["rg", "-n", "-m", "0", "next|x", "test file"],
         ["rg", "-nF", "-m", "1", "x", ".env"],
         ["rg", "-nF", "-m", "1", "next", "alias"],
         ["rg", "-nF", "-m", "0", "next", "test file"],
@@ -373,6 +391,8 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));
                     assert!(description.contains("'-nF','-m','5'"));
+                    assert!(description.contains("'-n','-m','5','error|warning'"));
+                    assert!(skill.contains(r#"["rg","-n","-m","5","error|warning","file"]"#));
                     assert!(description.contains("1,3p;20,22p"));
                 }
                 "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),

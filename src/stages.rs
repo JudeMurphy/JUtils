@@ -563,7 +563,17 @@ fn read(
     }
     let mut out = Buffer::default();
     let code = match tool {
-        "rg" => folders::run_with_head(args, true, None, head, &mut out),
+        "rg" => {
+            if let Some(n) = head
+                && let Some((&path, query)) = args.split_last()
+                && tree::rg_path(path)
+                && let Some(status) = records::rg_preview(query, path, n, &mut out)
+            {
+                return Some((status.ok()?, out.0));
+            }
+            out.0.clear();
+            folders::run_with_head(args, true, None, head, &mut out)
+        }
         "grep" => named::run(Path::new(""), args, !c, &mut out)
             .or_else(|| files::run(tool, args, c, &mut out)),
         "sed" => sed::or_ranges(files::run(tool, args, c, &mut out), args, c, &mut out),

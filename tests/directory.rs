@@ -281,6 +281,7 @@ fn dense_rg_counts_and_previews_keep_resident_memory_bounded() {
 fn large_literal_count_handles_split_matches_without_buffering_the_file() {
     check_small_reply(
         &["rg", "-cF", "needle"],
+        &[],
         b"2097153\n",
         b"\xef\xbb\xbf",
         &b"needle\n".repeat(16384),
@@ -292,6 +293,7 @@ fn large_literal_count_handles_split_matches_without_buffering_the_file() {
 fn multi_range_sed_keeps_only_the_requested_lines() {
     check_small_reply(
         &["sed", "-n", "1p;1p;3p"],
+        &[],
         b"first\nfirst\nneedle",
         b"first\n",
         &[b'x'; 128 << 10],
@@ -299,7 +301,21 @@ fn multi_range_sed_keeps_only_the_requested_lines() {
 }
 
 #[cfg(target_os = "macos")]
-fn check_small_reply(args: &[&str], expected: &[u8], prefix: &[u8], block: &[u8]) {
+#[test]
+fn large_rg_preview_keeps_only_the_requested_lines() {
+    for block in [b"needle\n".repeat(16384), vec![b'x'; 128 << 10]] {
+        check_small_reply(
+            &["batch", "rg", "-n", "needle|other"],
+            &["::", "head", "-2"],
+            b"2:needle\n3:other\n",
+            b"skip\nneedle\nother\n",
+            &block,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_small_reply(args: &[&str], suffix: &[&str], expected: &[u8], prefix: &[u8], block: &[u8]) {
     use std::io::Write;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -318,6 +334,7 @@ fn check_small_reply(args: &[&str], expected: &[u8], prefix: &[u8], block: &[u8]
         .arg(env::var_os("JUTILS").unwrap_or_else(|| env!("CARGO_BIN_EXE_jutils").into()))
         .args(args)
         .arg("log")
+        .args(suffix)
         .current_dir(tmp.path())
         .env_clear()
         .env("LC_ALL", "C")

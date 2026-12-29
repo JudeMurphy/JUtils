@@ -45,6 +45,21 @@ Each client starts a fresh process and reads one cached file of numbered 64-byte
 
 JUtils beat the previous build in all 66 pairs on the two larger files. At 16 MiB median peak RSS per process fell from 19.047 to 2.953 MiB. At 48 MiB the previous binary delegated to macOS sed and used 1.781 MiB. The new reader used 2.953 MiB. For 30 clients at 48 MiB, median group mean CPU per child fell from 359.255 to 7.184 ms. On 4 KiB files the old and new timings were close. macOS sed won at 1 and 10 clients. Memory grows with the selected input. These numbers cover small selections.
 
+## First and last matches
+
+Use the native CLI and agent from `84981a3` as `BEFORE` and `OLD_AGENT`. Run from the JUtils checkout with the release binaries in `target/release` and ripgrep on PATH.
+
+```sh
+python3 bench/columns.py "$BEFORE" target/release/jutils --rg-head --alternatives --native --locale en_US.UTF-8 --rounds 21 --seed 291954 --cold --late
+python3 -I bench/mcp_preview.py "$OLD_AGENT" target/release/jutils-agent --bounded --rounds 51 --seed 291955
+```
+
+The CLI test checks the first five numbered hits of `needle|other` against the expected bytes, status and empty stderr. Each group starts 1, 10 or 30 fresh processes in random tool order. Both JUtils builds use `batch rg -n … :: head -5`. Ripgrep uses `-n -m 5`, and macOS grep uses `-En -m 5`. Each 64-byte line is either a hit or a miss. Remove `--late` to match every line. Remove `--cold` to use cached 4 KiB and 4 MiB inputs. The cold run evicts only the 4 MiB temporary file and checks that it has zero resident pages before each group.
+
+On an Apple M3 Ultra with macOS 27.0.1 and ripgrep 16, 30 clients took a median 12.190 → 10.651 ms for cold late hits and 10.404 → 8.988 ms for cold early hits. Median peak RSS per client fell from 7.98 to 3.47 MiB in both cases. With cached late hits, JUtils took 11.136 ms and ripgrep took 11.527 ms. With one cold reader and early hits, macOS grep won at 1.904 ms versus 2.669 ms for ripgrep and 3.093 ms for JUtils. JUtils validates the file through EOF even for an early hit.
+
+For MCP, the benchmark checks fixed-string requests with the same five-hit limit on both builds. The additional `alternatives` row uses the new `-n` pattern form on the same input. One warm connection on 4 MiB took 347 → 268 µs for the literal and 277 µs for the pattern. At 30 clients, the literal took 3.33 → 3.23 ms and the pattern took 3.17 ms. The new literal request won only 25 of 51 pairs at 30 clients. Smaller inputs also had mixed results.
+
 ## Five matches over MCP
 
 Use two release builds of `jutils-agent` and Python 3.10 or later. The baseline here is 28f3948. The task is to return the first five numbered lines containing a fixed string. The previous worker had to return every match to the caller for selection. The new worker can accept `["rg","-nF","-m","5","needle","log"]`. Both still validate the file through EOF.
