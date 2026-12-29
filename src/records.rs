@@ -745,7 +745,7 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
     scan_chunks(input, false, |buf| emit(buf).map(|_| true)).map(|_| ())
 }
 
-fn scan_chunks(
+pub(crate) fn scan_chunks(
     input: impl Read,
     check: bool,
     mut emit: impl FnMut(&[u8]) -> io::Result<bool>,

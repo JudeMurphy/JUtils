@@ -278,6 +278,41 @@ fn dense_rg_counts_and_previews_keep_resident_memory_bounded() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn large_literal_count_handles_split_matches_without_buffering_the_file() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut log = fs::File::create(tmp.path().join("log")).unwrap();
+    let block = b"needle\n".repeat(16384);
+    log.write_all(b"\xef\xbb\xbf").unwrap();
+    for _ in 0..128 {
+        log.write_all(&block).unwrap();
+    }
+    log.write_all(b"needle").unwrap();
+    drop(log);
+    let result = Command::new("/usr/bin/time")
+        .args([
+            "-l",
+            env!("CARGO_BIN_EXE_jutils"),
+            "rg",
+            "-cF",
+            "needle",
+            "log",
+        ])
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", tmp.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"2097153\n");
+    let rss = resident_bytes(result.stderr);
+    assert!(rss <= 12 << 20, "resident bytes {rss}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn recursive_closed_pipe_matches_with_or_without_contention() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 

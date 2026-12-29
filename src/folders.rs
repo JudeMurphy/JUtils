@@ -716,6 +716,37 @@ impl<'a> Search<'a> {
         (before + size <= TOTAL_LIMIT).then_some(())
     }
 
+    fn count_file(&self, file: &File, meta: &std::fs::Metadata) -> Option<Option<Vec<u8>>> {
+        let judge = self.judge.as_ref()?;
+        let mut input = file.take(meta.len());
+        let mut first = true;
+        let mut count = 0;
+        // Only the first chunk can start with a byte order mark. A later NUL
+        // must still send the entire search to ripgrep before we print anything.
+        let valid = crate::records::scan_chunks(&mut input, false, |mut rows| {
+            if first {
+                first = false;
+                if rows.starts_with(b"\xff\xfe") || rows.starts_with(b"\xfe\xff") {
+                    return Ok(false);
+                }
+                rows = rows.strip_prefix(b"\xef\xbb\xbf").unwrap_or(rows);
+            }
+            if memchr(0, rows).is_some() {
+                return Ok(false);
+            }
+            let Some(n) = judge.count(rows, self.ask.invert) else {
+                return Ok(false);
+            };
+            count += n;
+            Ok(true)
+        })
+        .ok()?;
+        if !valid || input.limit() != 0 || !crate::diff::unchanged(file, meta) {
+            return None;
+        }
+        Some(count_output(count))
+    }
+
     /// The answer for one file, or nothing when no line was chosen.
     fn text(
         &self,
@@ -759,7 +790,7 @@ impl<'a> Search<'a> {
         let ask = self.ask;
         if ask.count {
             let n = judge.count(rows, ask.invert)?;
-            return Some((n > 0).then(|| format!("{n}\n").into_bytes()));
+            return Some(count_output(n));
         }
         let chosen = judge.lines(rows, ask.invert, self.match_limit)?;
         if chosen.is_empty() {
@@ -798,6 +829,10 @@ impl<'a> Search<'a> {
     fn after(&self) -> usize {
         self.ask.after.unwrap_or(self.ask.around)
     }
+}
+
+fn count_output(n: u64) -> Option<Vec<u8>> {
+    (n > 0).then(|| format!("{n}\n").into_bytes())
 }
 
 fn read(file: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
@@ -1023,12 +1058,19 @@ pub(crate) fn run_with_head(
         let shown = || path.as_bytes().to_vec();
         let mut text = Some(Vec::new());
         if !ask.files {
-            let (mut file, _) = crate::files::regular_info(path)?;
+            let (mut file, meta) = crate::files::regular_info(path)?;
             if search.is_target(&file)? {
                 return None;
             }
-            let size = read(&mut file, &mut buffer)?;
-            text = search.text(&buffer[..size], &shown, true)?;
+            text = if ask.count
+                && (crate::regions::MIN..=FILE_LIMIT as u64).contains(&meta.len())
+                && matches!(search.judge.as_ref()?.matcher, Some(Matcher::Text(..)))
+            {
+                search.count_file(&file, &meta)?
+            } else {
+                let size = read(&mut file, &mut buffer)?;
+                search.text(&buffer[..size], &shown, true)?
+            };
         }
         if let Some(text) = text {
             search.keep(root, shown(), text, &mut given)?;

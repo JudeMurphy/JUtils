@@ -21,11 +21,35 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Large log counts
+
+Use native release builds from eabe87d and the revision under test. Set `BEFORE` and `AFTER` as below. Use ripgrep 16 and GNU grep 3.12 (`ggrep`) on PATH.
+
+```sh
+python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-count log --native --rounds 15 --clients 1 10 30 --seed 291705 --locale en_US.UTF-8
+python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-count sparse --native --rounds 15 --clients 1 10 30 --seed 291706 --locale en_US.UTF-8
+```
+
+Every row is 64 bytes ending in LF. In `log` all rows begin with `needle`. In `sparse` only the first of every 64 does. Each program receives `-cF needle FILE`. Each process must exit 0, write no errors and report 786,432 or 12,288 matching lines for 48 MiB, 64 or 1 for 4 KiB. Timing and validation use the same runner described below.
+
+Median milliseconds for the 48 MiB group on a shared Apple M3 Ultra with macOS 27.0.1 and warm files. Compare entries within a row.
+
+| Mode | Clients | eabe87d rg | Block reader | JUtils grep | GNU grep | ripgrep | macOS grep |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Log | 1 | 17.72 | 16.37 | 5.91 | 22.50 | 22.50 | 94.58 |
+| Log | 10 | 34.40 | 22.34 | 13.99 | 28.21 | 31.10 | 102.11 |
+| Log | 30 | 54.65 | 38.16 | 33.57 | 44.21 | 51.67 | 146.97 |
+| Sparse | 1 | 10.61 | 8.64 | 5.10 | 9.53 | 9.51 | 329.25 |
+| Sparse | 10 | 23.42 | 14.31 | 12.05 | 15.08 | 17.40 | 332.14 |
+| Sparse | 30 | 46.45 | 25.02 | 28.81 | 28.77 | 38.73 | 476.14 |
+
+Median peak resident MiB per process at 30 clients on the sparse file was 51.34 before, 3.25 after, 10.44 for JUtils grep, 2.73 for GNU grep, 4.39 for ripgrep and 1.84 for macOS grep. Mean CPU per child fell from a median 17.84 ms to 8.19 ms. The parallel JUtils grep often wins on wall time when cores are free.
+
 ## Count matching lines
 
 Median milliseconds for the group, 21 shuffled rounds on warm 4 MiB files. The two modes ran separately on a shared Apple M3 Ultra, macOS 27.0.1, `en_US.UTF-8`. Compare entries within each row. Load changed during the run.
 
-| Mode | Clients | 43f3e69 rg | New rg | JUtils grep | GNU grep | ripgrep | macOS grep |
+| Mode | Clients | 43f3e69 rg | eabe87d rg | JUtils grep | GNU grep | ripgrep | macOS grep |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Hits | 1 | 16.99 | 3.17 | 4.46 | 22.62 | 34.02 | 93.53 |
 | Hits | 10 | 28.16 | 7.89 | 10.21 | 30.64 | 48.10 | 110.56 |
@@ -36,7 +60,7 @@ Median milliseconds for the group, 21 shuffled rounds on warm 4 MiB files. The t
 
 For one client counting hits, median peak resident memory in MiB was 41.30 before, 7.30 after, 5.19 for JUtils grep, 2.73 for GNU grep, 4.39 for ripgrep and 1.86 for macOS grep. For the 4 KiB control, one client took 1.99 ms before and 1.88 ms after, compared with 1.83 ms for JUtils grep and 1.85 ms for macOS grep.
 
-Use native macOS release builds (`cargo build --release --locked --offline`) from 43f3e69 and the revision under test. Set `BEFORE` and `AFTER` to the two JUtils paths. Put ripgrep 16 and GNU grep 3.12 (`ggrep`) on PATH to match the published comparisons. If `ggrep` is missing the runner omits the `gnu` entry.
+Use native macOS release builds (`cargo build --release --locked --offline`) from 43f3e69 and eabe87d. Set `BEFORE` and `AFTER` to the two JUtils paths. Put ripgrep 16 and GNU grep 3.12 (`ggrep`) on PATH to match the published comparisons. If `ggrep` is missing the runner omits the `gnu` entry.
 
 ```sh
 python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-count hits --native --rounds 21 --clients 1 10 30 --seed 291595 --locale en_US.UTF-8

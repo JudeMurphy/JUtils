@@ -238,9 +238,17 @@ This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
 
+### Count matches in large logs
+
+On a cached 48 MiB log, `jutils rg -cF needle log` used **3.25 MiB** of peak memory per process, down from **51.34 MiB**. The reader works on complete lines in blocks. A long line crossing blocks needs extra space.
+
+With one match every 64 lines, 30 clients finished in **25.02 ms**, down from 46.45 ms. GNU grep took 28.77 ms, ripgrep 38.73 ms and macOS grep 476.14 ms. For a single client JUtils’ parallel grep was faster, 5.10 ms against 8.64 ms for JUtils rg, with 10.44 MiB of peak memory. Small files showed no consistent gain.
+
+[Reproduce the dense and sparse log runs](bench/README.md#large-log-counts) on macOS. These medians cover 15 shuffled rounds per group on an Apple M3 Ultra.
+
 ### Count matching lines
 
-`jutils rg -cF x log` counted 2,097,152 matching lines in **3.17 ms**, down from 16.99 ms. Peak memory fell from **41.30 to 7.30 MiB**. JUtils now skips the list of match positions and can check eight bytes at a time for frequent single-byte literals. It still buffers the input.
+In the earlier eabe87d build, `jutils rg -cF x log` counted 2,097,152 matching lines in **3.17 ms**, down from 16.99 ms. Peak memory fell from **41.30 to 7.30 MiB**. That build removed the list of match positions and could check eight bytes at a time for frequent single-byte literals.
 
 This was a dense 4 MiB stress test. GNU grep took 22.62 ms, ripgrep 34.02 ms and macOS grep 93.53 ms. All three used less peak memory. On 4 KiB, macOS grep was slightly faster than JUtils rg for a single client. See [positive and inverted counts at 1, 10 and 30 clients](bench/README.md#count-matching-lines) for 21 shuffled rounds on an Apple M3 Ultra with macOS 27.0.1.
 

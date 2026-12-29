@@ -253,7 +253,7 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 
 Use `jutils rg -cF ERROR build.log` to count lines containing a literal, or `jutils rg -vcF ERROR build.log` to count the other lines. Multiple hits on a line count once. The last line can lack a newline. When no lines qualify, ripgrep omits the count and exits 1 for a single file.
 
-For supported searches the CLI checks the file and keeps a running count without storing the positions of matches. The input buffer still depends on the file size. The same counting logic applies in a CLI batch. The MCP server has a separate set of supported reads.
+For supported searches the CLI checks the file and keeps a running count without storing the positions of matches. On named regular files from 2 to 64 MiB, supported ASCII literal counts read 128 KiB blocks. Only a line crossing a boundary needs extra space. A NUL byte or UTF-16 marker leaves the count to ripgrep. Directory searches, pipe input and other patterns keep their previous buffering. The same counting logic applies in a CLI batch. The MCP server has a separate set of supported reads.
 
 ### Limit a search preview
 

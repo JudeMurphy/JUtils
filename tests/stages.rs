@@ -363,6 +363,17 @@ fn a_chain_refuses_what_it_can_only_answer_itself() {
     assert_eq!(fs::read(p.join("f2.txt")).unwrap(), before);
 }
 
+#[test]
+fn a_late_binary_marker_cancels_the_entire_literal_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = b"needle\nother\n".repeat(175_000);
+    data.extend_from_slice(b"\0needle\n");
+    fs::write(dir.path().join("log"), data).unwrap();
+    for search in ["rg -cF needle log", "rg -vcF needle log"] {
+        compare(dir.path(), &[search], "C");
+    }
+}
+
 /// A text that is too large, binary or not in the locale goes to the program.
 #[test]
 fn a_chain_hands_unusual_text_to_the_programs() {

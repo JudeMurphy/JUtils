@@ -19,7 +19,8 @@ def main():
     parser.add_argument("--jutils", action="store_true", help="run JUtils batch instead of JBash")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
-    search.add_argument("--rg-count", choices=["hits", "inverse"], help="count selected lines in JUtils rg")
+    search.add_argument("--rg-count", choices=["hits", "inverse", "log", "sparse"],
+                        help="count selected lines in JUtils rg")
     parser.add_argument("--native", action="store_true", help="also run Bash/Dash or grep/rg for searches")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
@@ -50,21 +51,28 @@ def main():
             # The old CLI can delegate under contention. Time that fallback too.
             env["PATH"] = str(Path(binaries["rg"]).parent) + ":" + env["PATH"]
         match = b"needle " + b"x" * 56 + b"\n"
-        for size in (4096, 4 << 20):
-            row = match if args.rg_head else b"text " + b"." * ((size // 4) - 6) + b"\n"
-            if args.rg_count:
+        log = args.rg_count in ("log", "sparse")
+        sizes = (4096, 48 << 20 if log else 4 << 20)
+        for size in sizes:
+            if log:
+                row = match
+                if args.rg_count == "sparse":
+                    row += match.replace(b"needle", b"normal") * 63
+            elif args.rg_count:
                 row = b"x\n" if args.rg_count == "hits" else b"y\n"
+            else:
+                row = match if args.rg_head else b"text " + b"." * ((size // 4) - 6) + b"\n"
             Path(tmp, str(size)).write_bytes(row * (size // len(row)))
 
         def measure(name, size, repeats, expected, ready):
             path = str(size)
             one = ["tail", "-5", path, "::", "cut", "-c1-200"]
             if args.rg_count:
-                flags = "-cF" if args.rg_count == "hits" else "-vcF"
+                flags = "-vcF" if args.rg_count == "inverse" else "-cF"
                 cmd = [binaries[name]]
                 if name in ("before", "after", "jgrep"):
                     cmd.append("grep" if name == "jgrep" else "rg")
-                cmd.extend([flags, "x", path])
+                cmd.extend([flags, "needle" if log else "x", path])
             elif args.rg_head:
                 if name in ("before", "after"):
                     cmd = [binaries[name], "batch", "rg", "-nF", "needle", path, "::", "head", "-5"]
@@ -92,11 +100,12 @@ def main():
 
         os.chdir(tmp)
         try:
-            for size in (4096, 4 << 20):
+            for size in sizes:
                 for clients in args.clients:
                     for repeats in ((1,) if searching else (1, 4)):
                         if args.rg_count:
-                            expected = f"{size // 2}\n".encode()
+                            per_hit = {"log": 64, "sparse": 4096}.get(args.rg_count, 2)
+                            expected = f"{size // per_hit}\n".encode()
                         elif args.rg_head:
                             expected = b"".join(f"{i}:".encode() + match for i in range(1, 6))
                         else:

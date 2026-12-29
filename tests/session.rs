@@ -311,6 +311,7 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains(":: filters are CLI-only"));
                     assert!(description.contains("rg -nF TEXT FILE :: head -5"));
                     assert!(description.contains("rg -cF TEXT FILE"));
+                    assert!(description.contains("large literal counts"));
                 }
                 "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),
                 _ => (),
