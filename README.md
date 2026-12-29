@@ -71,6 +71,8 @@ EOF
 
 A batch runs every read. A miss or a missing file is named on stderr, and the first non-zero status comes back at the end.
 
+For a log of 32,768 passing Rust tests, `jutils failures` took **3.96 ms**, down from 20.59 ms. With colored test results it took **4.81 ms**, down from 20.62 ms. A log of eight tests showed no clear speedup. [See the paired runs and summary-only comparisons](docs/guide.md#test-log-benchmark).
+
 Paste this into your `AGENTS.md` or `CLAUDE.md`:
 
 ```text

@@ -1,42 +1,52 @@
 //! Extract runner diagnostics from a local text log in one pass.
 use crate::{files, index::project::private};
-use std::{
-    collections::BTreeSet,
-    io::{self, BufRead, BufReader},
-};
+use std::{collections::BTreeSet, io};
 
-fn clean(bytes: &[u8]) -> String {
-    let mut result = Vec::new();
-    let mut chars = bytes.iter().copied().peekable();
-    while let Some(c) = chars.next() {
-        if c == 27 && chars.peek() == Some(&b'[') {
-            chars.next();
-            for b in chars.by_ref() {
-                if (64..=126).contains(&b) {
+fn clean(bytes: &mut [u8]) -> std::borrow::Cow<'_, str> {
+    if bytes.iter().all(|&b| b >= 32) {
+        return String::from_utf8_lossy(bytes);
+    }
+    // Compact in the reader's buffer. Only invalid UTF-8 needs an owned line.
+    let mut kept = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c == 27 && bytes.get(i) == Some(&b'[') {
+            i += 1;
+            while i < bytes.len() {
+                i += 1;
+                if (64..=126).contains(&bytes[i - 1]) {
                     break;
                 }
             }
         } else if c >= 32 || c == 9 {
-            result.push(c)
+            bytes[kept] = c;
+            kept += 1;
         }
     }
-    String::from_utf8_lossy(&result).trim_end().to_owned()
+    String::from_utf8_lossy(&bytes[..kept])
+}
+fn starts_number(s: &str) -> bool {
+    matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'+'))
 }
 fn counted(s: &str, suffix: &str) -> bool {
-    s.split_once(' ')
-        .is_some_and(|(n, rest)| n.parse::<usize>().is_ok() && rest.starts_with(suffix))
+    starts_number(s)
+        && s.split_once(' ')
+            .is_some_and(|(n, rest)| n.parse::<usize>().is_ok() && rest.starts_with(suffix))
 }
 fn python_case(s: &str) -> bool {
     (s.starts_with("FAILED ") || s.starts_with("ERROR ")) && (s.contains("::") || s.contains(".py"))
 }
 fn playwright_case(s: &str) -> bool {
-    s.split_once(") ").is_some_and(|(n, case)| {
-        n.parse::<u32>().is_ok()
-            && (case.starts_with('[')
-                || case.contains(" › ")
-                || case.contains(".spec.")
-                || case.contains(".test."))
-    })
+    starts_number(s)
+        && s.split_once(") ").is_some_and(|(n, case)| {
+            n.parse::<u32>().is_ok()
+                && (case.starts_with('[')
+                    || case.contains(" › ")
+                    || case.contains(".spec.")
+                    || case.contains(".test."))
+        })
 }
 /// What a shell says about a dead program, without its signal number.
 const DEATHS: [&str; 11] = [
@@ -56,12 +66,14 @@ const DEATHS: [&str; 11] = [
 fn died(line: &str) -> bool {
     // The text after the word, which must end there.
     let death = |s: &str| {
-        let low = s.to_ascii_lowercase();
         DEATHS
             .iter()
-            .filter_map(|w| low.strip_prefix(w))
+            .filter_map(|w| {
+                let (word, rest) = s.split_at_checked(w.len())?;
+                word.eq_ignore_ascii_case(w).then_some(rest)
+            })
             .find(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-            .map(str::to_owned)
+            .map(str::to_ascii_lowercase)
     };
     if let Some(rest) = line.strip_prefix("zsh: ") {
         return death(rest).is_some();
@@ -145,6 +157,17 @@ impl Report {
             .is_some_and(|(format, outer)| format == "jest" && indent <= outer)
         {
             self.output = None;
+        }
+        // A single cargo test name cannot contain an embedded runner diagnostic.
+        // Keep "test result: ..." on the summary path.
+        if let Some(name) = s
+            .strip_prefix("test ")
+            .and_then(|t| t.strip_suffix(" ... ok"))
+            && name != "result:"
+            && !name.contains(' ')
+        {
+            self.block = None;
+            return;
         }
         if matches!(s, "● Console" | "● Console output" | "● Console Output")
             || s.starts_with("console.")
@@ -413,16 +436,27 @@ pub(crate) fn extract(path: &str) -> io::Result<String> {
 }
 fn parse(file: std::fs::File) -> io::Result<String> {
     let mut report = Report::default();
-    let mut buf = Vec::new();
-    let mut reader = BufReader::new(file);
-    loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
+    // Progress updates can go for megabytes without a newline. Keep only a
+    // partial record across blocks, including any partial UTF-8 or CSI sequence.
+    let mut pending = Vec::new();
+    let mut line = |bytes: &mut [u8]| report.line(clean(bytes).trim_end());
+    files::blocks(file, |mut bytes| {
+        while let Some(i) = memchr::memchr2(b'\r', b'\n', bytes) {
+            let (record, rest) = bytes.split_at_mut(i);
+            if pending.is_empty() {
+                line(record);
+            } else {
+                pending.extend_from_slice(record);
+                line(&mut pending);
+                pending.clear();
+            }
+            bytes = &mut rest[1..];
         }
-        for part in buf.split(|&b| b == b'\r') {
-            report.line(&clean(part))
-        }
+        pending.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    if !pending.is_empty() {
+        line(&mut pending);
     }
     report.release();
     if report.formats.is_empty() {

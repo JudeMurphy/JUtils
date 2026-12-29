@@ -58,7 +58,7 @@ The MCP server only reads. It has these tools. If one is missing in the session,
 | `jutils_read` | Several reads in one call | always |
 | `jutils_understand` | A symbol, its callers and candidate tests | always |
 | `jutils_search_many` | Several literals in one project | always |
-| `jutils_failures` | The failed tests of a log | always |
+| `jutils_failures` | Read failed tests and summaries from an approved log, including colored output and carriage-return progress. Check the runner exit status separately. | always |
 | `jutils_changes` | Status, commits and diffs | only if started with `--trusted-git` |
 | `jutils_impact` | What a change affects, with snippets when available | only if started with `--trusted-git` |
 

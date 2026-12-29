@@ -405,6 +405,26 @@ On macOS use `jutils wait [--timeout MS] file PATH`, `text PATH LITERAL` for a g
 
 Use `jutils failures LOG` or MCP `jutils_failures` with a physical relative path for Jest, Playwright, pytest, cargo and Gradle text logs. This returns failure headings, nearby diagnostics and summaries. Exit 2 indicates an unreadable or unrecognized log. Error lines printed by a test are left out once the final summary of that runner follows. Use the runner status as the result. Logs can contain sensitive data, so only use approved test logs.
 
+### Test log benchmark
+
+`jutils failures`, long reports from `jutils run` and MCP `jutils_failures` share the parser. It processes carriage-return updates as they arrive and carries an unfinished record across reads. It still needs space for the longest record and the report. Color escapes can cross a read boundary.
+
+Compare the native release at `931d639` with this build. Put both binaries in the same directory and run from the checkout.
+
+```sh
+python3 bench/runner_logs.py /path/before /path/after --rounds 11 --seed 291782
+```
+
+These are group medians in milliseconds on an M3 Ultra with macOS 27.0.1, UTF-8 and warm files. Each group starts fresh commands. The harness verifies the reports before timing, starts the clock just before exec and checks each exit status. It shuffles command order in each round.
+
+| Cargo log | 1 client, before → after | 10 clients | 30 clients |
+|---|---:|---:|---:|
+| 8 tests, 340 bytes | 1.91 → 1.81 | 3.52 → 3.32 | 14.19 → 13.82 |
+| 32,768 tests, 1,299,670 bytes | 20.59 → 3.96 | 22.44 → 5.45 | 41.92 → 17.84 |
+| Same tests with ANSI color | 20.62 → 4.81 | 24.64 → 8.00 | 44.80 → 22.15 |
+
+The new parser won 66 of 66 pairs on the two large logs. The small case was inconclusive. On the plain large log, matching only `^test result:` took 3.25, 4.78 and 15.11 ms with ripgrep, or 8.20, 10.47 and 23.69 ms with macOS grep. The filters give the same text on this successful fixture. They skip failure diagnostics and interrupted runs. Use `--log PATH` to compare complete reports on an approved local log.
+
 ## Verification
 
 Run from the checkout after building `dist/jutils` with the release script.

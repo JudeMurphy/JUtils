@@ -92,3 +92,27 @@ fn every_runner_log_names_its_failure_and_only_that() {
     let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/logs"));
     assert_eq!(files.unwrap().count(), cases.len(), "every log has a case");
 }
+
+#[test]
+fn colored_pass_ends_the_block_without_hiding_runner_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runner.log");
+    let mut log =
+        b"test sample ... FAILED\rtest clean::case ... \x1b[32mok\x1b[0m\r\n   ignored".to_vec();
+    // Split a color escape and a UTF-8 character at successive 128 KiB reads.
+    log.resize(128 * 1024 - 3, b' ');
+    log.extend_from_slice(
+        b"\r\x1b[31merror:\x1b[0m bad \xff\x00\t \n\tcaret\x1b[\nKiLlEd (CORE DUMPED)\n",
+    );
+    log.resize(256 * 1024 - 9, b'x');
+    log.extend_from_slice(
+        "\rerror: 中\r+2 passed\n+3) suite.spec.ts\ntest result: ... ok".as_bytes(),
+    );
+    std::fs::write(&path, log).unwrap();
+    assert_eq!(
+        jcore::failures::command(path.to_str().unwrap()).unwrap(),
+        "test sample ... FAILED\nerror: bad �\n\tcaret\nKiLlEd (CORE DUMPED)\nerror: 中\n\
+         +3) suite.spec.ts\nincomplete results: check runner exit status\n\
+         +2 passed\ntest result: ... ok\n",
+    );
+}
