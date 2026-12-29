@@ -350,7 +350,22 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     let mut spans = Vec::new();
     // Store each selected byte once, even for overlapping ranges. A split
     // record keeps its line number and repeat count until its LF arrives.
+    #[cfg(target_os = "macos")]
+    let mut advance_io = {
+        use std::os::fd::AsRawFd;
+        let start = std::time::Instant::now();
+        range_read_ahead(
+            meta.len(),
+            move || start.elapsed(),
+            |hint| {
+                // SAFETY: file and hint outlive fcntl. No hint replaces a read.
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const hint) >= 0 }
+            },
+        )
+    };
     let valid = records::checked_blocks((&file).take(meta.len()), true, |rows| {
+        #[cfg(target_os = "macos")]
+        advance_io(rows.len());
         let Some((copies, next)) = advance(line) else {
             return Ok(true);
         };
@@ -400,6 +415,34 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
         }
     }
     Some(Ok(0))
+}
+
+// Concurrent readers can stall on the same cold pages. The first 128 KiB
+// normally takes under 140 us from memory. Avoid advisory I/O on fast scans.
+#[cfg(target_os = "macos")]
+fn range_read_ahead(
+    size: u64,
+    elapsed: impl Fn() -> std::time::Duration,
+    mut advise: impl FnMut(libc::radvisory) -> bool,
+) -> impl FnMut(usize) {
+    let (mut offset, mut end) = (0, 0);
+    move |read| {
+        offset += read as u64;
+        if size < 1 << 20 || offset < end || offset >= size {
+            return;
+        }
+        if end == 0 && elapsed().as_micros() < 140 {
+            end = size;
+            return;
+        }
+        // Bound speculation. An invalid record may stop validation early.
+        let count = (size - offset).min(16 << 20);
+        let ok = advise(libc::radvisory {
+            ra_offset: offset as libc::off_t,
+            ra_count: count as i32,
+        });
+        end = if ok { offset + count } else { size };
+    }
 }
 
 pub(crate) fn sed_range(s: &str) -> Option<(usize, usize)> {
@@ -722,6 +765,41 @@ fn print_range(input: impl Read, start: usize, end: usize, out: &mut impl Write)
             Err(e) => return Err(e),
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shared_cold_ranges_request_one_bounded_read_ahead() {
+    // Replay slow and fast reads without depending on a real cache miss.
+    let scan = |mib: u64, micros, supported| {
+        let size = mib << 20;
+        let mut calls = Vec::new();
+        let mut advance = range_read_ahead(
+            size,
+            || std::time::Duration::from_micros(micros),
+            |hint| {
+                calls.push((hint.ra_offset, hint.ra_count));
+                supported
+            },
+        );
+        for _ in 0..size / BLOCK as u64 {
+            advance(BLOCK);
+        }
+        drop(advance);
+        calls
+    };
+    let first = BLOCK as i64;
+    assert_eq!(scan(4, 300, true), [(first, (4 << 20) - BLOCK as i32)]);
+    assert!(scan(48, 1, true).is_empty());
+    assert_eq!(scan(48, 300, false), [(first, 16 << 20)]);
+    assert_eq!(
+        scan(48, 300, true),
+        [
+            (first, 16 << 20),
+            (first + (16 << 20), 16 << 20),
+            (first + (32 << 20), (16 << 20) - BLOCK as i32),
+        ]
+    );
 }
 
 #[cfg(test)]

@@ -486,6 +486,33 @@ The [test](../tests/mac_suite.rs) opens a temporary copy of JTerm with isolated 
   <strong>JUtils</strong>
 </p>
 
+### Cold and warm range reads
+
+For multiple numeric ranges in a regular file of at least 1 MiB, the CLI and worker time the first block. If the first 128 KiB takes at least 140 microseconds, JUtils asks macOS to read ahead up to 16 MiB at a time. Refusing a hint disables further requests. The normal reads still validate the input through EOF before returning any selected lines.
+
+[Run the benchmark](../bench/cold_ranges.py) with native releases in the same directory. The first binary is `76dbe9f`. Supply a local mawk executable to include it.
+
+```sh
+python3 bench/cold_ranges.py /path/before /path/after --mawk /path/mawk --mib 4 --rounds 21 --seed 291801
+python3 bench/cold_ranges.py /path/before /path/after --mawk /path/mawk --mib 4 --rounds 21 --seed 291802 --launch barrier
+python3 bench/cold_ranges.py /path/before /path/after --mawk /path/mawk --mib 48 --rounds 11 --seed 291803
+```
+
+The fixture contains 64-byte rows. All commands must print the same nine rows before timing. The benchmark shuffles tools and cache states, starts fresh commands and checks every exit. It invalidates only the temporary input mapping for cold trials. It uses `mincore` to verify zero or full page residency before each group. Executable and device caches may still be warm.
+
+Median group time in milliseconds on an M3 Ultra, macOS 27.0.1, UTF-8, using `posix_spawn`. The last two columns compare the same cold input.
+
+| File | Clients | Cold before → after | Warm before → after | macOS sed | mawk |
+|---|---:|---:|---:|---:|---:|
+| 4 MiB | 1 | 3.06 → 3.03 | 2.13 → 2.17 | 8.06 | 6.65 |
+| 4 MiB | 10 | 6.03 → 3.56 | 3.44 → 3.49 | 19.27 | 8.14 |
+| 4 MiB | 30 | 10.11 → 7.17 | 7.01 → 7.06 | 121.08 | 12.77 |
+| 48 MiB | 1 | 10.84 → 10.91 | 5.71 → 5.90 | 74.71 | 55.87 |
+| 48 MiB | 10 | 64.03 → 13.24 | 8.09 → 8.32 | 206.06 | 59.97 |
+| 48 MiB | 30 | 153.29 → 27.88 | 22.41 → 21.78 | 1427.88 | 101.10 |
+
+The new version won all 64 cold pairs at 10 and 30 clients. Some warm medians rose slightly. The separate barrier run releases forked children together just before exec. With 10 clients and cold pages it went from 7.99 to 4.80 ms (20 of 21 wins). With 30 it went from 25.29 to 24.03 ms (13 of 21 wins), too close to call.
+
 ### Wide log benchmark
 
 Use the [shared JBash harness](https://github.com/JudeMurphy/JBash/blob/main/bench/head.py) on macOS. BEFORE and AFTER are JUtils executable paths. The baseline is 4072eef. The Mac was an M3 Ultra running macOS 27. Files were cached. Each process ran one or four tail and cut stages in a batch under LC_ALL=C. Output bytes, stderr and status were checked in every round.

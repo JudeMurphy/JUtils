@@ -252,6 +252,8 @@ For nine lines spread across a cached 48 MiB file, one client took **8.23 ms** i
 
 [Reproduce the range comparison](bench/README.md#several-sections-of-a-log) on macOS. Medians cover 11 shuffled rounds per group on an Apple M3 Ultra.
 
+With **cold input pages** on a shared 48 MiB file, adaptive read-ahead cut the 30-client median from **153.29 to 27.88 ms** and the 10-client median from **64.03 to 13.24 ms**. A single reader and already cached inputs showed no consistent gain. [Compare both starting conditions](docs/guide.md#cold-and-warm-range-reads).
+
 ### Count matches in large logs
 
 On a cached 48 MiB log, `jutils rg -cF needle log` used **3.25 MiB** of peak memory per process, down from **51.34 MiB**. The reader works on complete lines in blocks. A long line crossing blocks needs extra space.
