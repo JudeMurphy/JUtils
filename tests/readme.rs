@@ -3,7 +3,7 @@
 fn phone_tables_compare_every_rival() {
     let mut rows = 0;
     let mut ours = 0.0;
-    for line in include_str!("../README.md")
+    for line in include_str!("../bench/results.md")
         .lines()
         .filter(|s| s.starts_with("| "))
     {
@@ -34,4 +34,18 @@ fn phone_tables_compare_every_rival() {
         rows += 1;
     }
     assert_eq!(rows, 8 * 4 + 2 * 5);
+}
+
+#[test]
+fn readme_numbered_lines_speedup_uses_the_recorded_medians() {
+    let data: serde_json::Value =
+        serde_json::from_str(include_str!("../bench/utility-results.json")).unwrap();
+    let times = &data["tasks"]["number"]["median_us"];
+    let ours = times["JUtils"].as_f64().unwrap();
+    let ms = ours / 1000.0;
+    let ratio = times["macOS"].as_f64().unwrap() / ours;
+    assert!(
+        include_str!("../README.md")
+            .contains(&format!("| {ms:.1} ms | **{ratio:.0}×** vs macOS |"))
+    );
 }
