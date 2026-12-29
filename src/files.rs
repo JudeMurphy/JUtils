@@ -353,15 +353,10 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     #[cfg(target_os = "macos")]
     let mut advance_io = {
         use std::os::fd::AsRawFd;
-        let start = std::time::Instant::now();
-        range_read_ahead(
-            meta.len(),
-            move || start.elapsed(),
-            |hint| {
-                // SAFETY: file and hint outlive fcntl. No hint replaces a read.
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const hint) >= 0 }
-            },
-        )
+        range_read_ahead(meta.len(), disk_bytes_read, |hint| {
+            // SAFETY: file and hint outlive fcntl. No hint replaces a read.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const hint) >= 0 }
+        })
     };
     let valid = records::checked_blocks((&file).take(meta.len()), true, |rows| {
         #[cfg(target_os = "macos")]
@@ -417,31 +412,50 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     Some(Ok(0))
 }
 
-// Concurrent readers can stall on the same cold pages. The first 128 KiB
-// normally takes under 140 us from memory. Avoid advisory I/O on fast scans.
+// A cached read can take just as long as a cold one under contention.
+// Use the process's own disk traffic only as a hint. Concurrent I/O may
+// affect the counter, so never use it to decide which bytes to read.
+#[cfg(target_os = "macos")]
+fn disk_bytes_read() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: the flavor matches the buffer. Success initializes the v2 fields.
+    unsafe {
+        let status = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast(),
+        );
+        (status == 0).then(|| info.assume_init().ri_diskio_bytesread)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn range_read_ahead(
     size: u64,
-    elapsed: impl Fn() -> std::time::Duration,
+    mut disk: impl FnMut() -> Option<u64>,
     mut advise: impl FnMut(libc::radvisory) -> bool,
 ) -> impl FnMut(usize) {
+    let before = if size >= 1 << 20 { disk() } else { None };
     let (mut offset, mut end) = (0, 0);
     move |read| {
+        let Some(start) = before else { return };
         offset += read as u64;
-        if size < 1 << 20 || offset < end || offset >= size {
+        if end == size || offset >= size || offset + (8 << 20) < end {
             return;
         }
-        if end == 0 && elapsed().as_micros() < 140 {
+        if end == 0 && disk().is_none_or(|now| now <= start) {
             end = size;
             return;
         }
-        // Bound speculation. An invalid record may stop validation early.
-        let count = (size - offset).min(16 << 20);
+        // Refill halfway through so faster readers needn't wait at the boundary.
+        // An invalid record can stop the scan, so stay within 16 MiB of it.
+        let from = end.max(offset);
+        let next = size.min(offset + (16 << 20));
         let ok = advise(libc::radvisory {
-            ra_offset: offset as libc::off_t,
-            ra_count: count as i32,
+            ra_offset: from as libc::off_t,
+            ra_count: (next - from) as i32,
         });
-        end = if ok { offset + count } else { size };
+        end = if ok { next } else { size };
     }
 }
 
@@ -770,13 +784,14 @@ fn print_range(input: impl Read, start: usize, end: usize, out: &mut impl Write)
 #[cfg(target_os = "macos")]
 #[test]
 fn shared_cold_ranges_request_one_bounded_read_ahead() {
-    // Replay slow and fast reads without depending on a real cache miss.
-    let scan = |mib: u64, micros, supported| {
+    // Replay the two counter samples without depending on a real cache miss.
+    let scan = |mib: u64, samples: &[Option<u64>], supported| {
         let size = mib << 20;
         let mut calls = Vec::new();
+        let mut samples = samples.iter().copied();
         let mut advance = range_read_ahead(
             size,
-            || std::time::Duration::from_micros(micros),
+            || samples.next().unwrap(),
             |hint| {
                 calls.push((hint.ra_offset, hint.ra_count));
                 supported
@@ -789,15 +804,21 @@ fn shared_cold_ranges_request_one_bounded_read_ahead() {
         calls
     };
     let first = BLOCK as i64;
-    assert_eq!(scan(4, 300, true), [(first, (4 << 20) - BLOCK as i32)]);
-    assert!(scan(48, 1, true).is_empty());
-    assert_eq!(scan(48, 300, false), [(first, 16 << 20)]);
+    let cold = [Some(8192), Some(8192 + BLOCK as u64)];
+    assert_eq!(scan(4, &cold, true), [(first, (4 << 20) - BLOCK as i32)]);
+    // Thirty readers of a warm log can delay the first block without any disk I/O.
+    assert!(scan(48, &[Some(8192), Some(8192)], true).is_empty());
+    assert!(scan(48, &[None], true).is_empty());
+    assert!(scan(48, &[Some(8192), None], true).is_empty());
+    assert_eq!(scan(48, &cold, false), [(first, 16 << 20)]);
     assert_eq!(
-        scan(48, 300, true),
+        scan(48, &cold, true),
         [
             (first, 16 << 20),
-            (first + (16 << 20), 16 << 20),
-            (first + (32 << 20), (16 << 20) - BLOCK as i32),
+            (first + (16 << 20), 8 << 20),
+            (first + (24 << 20), 8 << 20),
+            (first + (32 << 20), 8 << 20),
+            (first + (40 << 20), (8 << 20) - BLOCK as i32),
         ]
     );
 }

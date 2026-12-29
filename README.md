@@ -252,7 +252,9 @@ For nine lines spread across a cached 48 MiB file, one client took **8.23 ms** i
 
 [Reproduce the range comparison](bench/README.md#several-sections-of-a-log) on macOS. Medians cover 11 shuffled rounds per group on an Apple M3 Ultra.
 
-With **cold input pages** on a shared 48 MiB file, adaptive read-ahead cut the 30-client median from **153.29 to 27.88 ms** and the 10-client median from **64.03 to 13.24 ms**. A single reader and already cached inputs showed no consistent gain. [Compare both starting conditions](docs/guide.md#cold-and-warm-range-reads).
+With **cold input pages** on a shared 48 MiB file, 30 fresh CLI processes took **25.57 ms** with read-ahead, down from 166.39 ms without it. On the same input mawk took 100.63 ms and macOS sed took 1,436.08 ms. Cached CLI reads showed no consistent gain.
+
+With **30 persistent MCP workers**, checking disk activity and requesting the next section earlier cut the median from 25.79 to **23.99 ms** on cold pages and from 21.77 to **20.57 ms** on cached pages compared with the timer in `da23185`. [Compare both runs and cache states](docs/guide.md#cold-and-warm-range-reads).
 
 ### Count matches in large logs
 

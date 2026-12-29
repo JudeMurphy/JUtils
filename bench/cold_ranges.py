@@ -29,14 +29,14 @@ def spawn(command, env, count):
     return (time.perf_counter_ns() - start) / 1e6
 
 
-def measure(data, commands, rounds, rng, env, launch):
+def measure(data, commands, rounds, rng, env, launch, states=("cold", "warm")):
     # Mapped read/write only for this disposable, page-aligned file. No system cache flush.
     libc = c.CDLL(None, use_errno=True)
     addr = c.c_void_p(c.addressof(c.c_char.from_buffer(data)))
     size = c.c_size_t(len(data))
     pages = (c.c_ubyte * (len(data) // mmap.PAGESIZE))()
     for clients in (1, 10, 30):
-        samples = {(state, name): [] for state in ("cold", "warm") for name in commands}
+        samples = {(state, name): [] for state in states for name in commands}
         for _ in range(rounds):
             for state, name in rng.sample(list(samples), len(samples)):
                 # Darwin MS_SYNC | MS_INVALIDATE on this mapping only.
@@ -48,10 +48,56 @@ def measure(data, commands, rounds, rng, env, launch):
                 if resident != (len(pages) if state == "warm" else 0):
                     raise RuntimeError(f"{state} precondition failed: {resident}/{len(pages)} pages")
                 samples[state, name].append(launch(commands[name], env, clients))
-        for state in ("cold", "warm"):
+        for state in states:
             wins = sum(a < b for a, b in zip(samples[state, "after"], samples[state, "before"]))
             print(clients, state, f"{wins}/{rounds}",
                   {k: round(statistics.median(samples[state, k]), 3) for k in commands}, flush=True)
+
+
+def measure_mcp(args, log, env, sed, expected):
+    import asyncio
+    import json
+    from contextlib import AsyncExitStack
+    from mcp_preview import connection, message
+
+    rng = random.Random(args.seed)
+    query = dict(name="jutils_read", arguments={"reads": [["sed", *sed[:-1], log.name]]})
+    groups = {"before": [], "after": []}
+    request = 1
+
+    async def read(agents):
+        nonlocal request
+        request += 1
+        frame = message("tools/call", query, request)
+        start = time.perf_counter_ns()
+        for proc in agents:
+            proc.stdin.write(frame)
+        replies = await asyncio.gather(*(p.stdout.readline() for p in agents))
+        ms = (time.perf_counter_ns() - start) / 1e6
+        for line in replies:
+            obj = json.loads(line)
+            result = obj["result"]
+            rows = json.loads(result["content"][0]["text"])
+            if (obj["id"] != request or result.get("isError")
+                    or rows != [{"status": 0, "out": expected}]):
+                raise ValueError("incorrect range response")
+        return ms
+
+    with asyncio.Runner() as loop, log.open("r+b") as f, mmap.mmap(f.fileno(), 0) as data:
+        stack = AsyncExitStack()
+        try:
+            for _ in range(30):
+                for name in rng.sample(list(groups), 2):
+                    agent = connection(getattr(args, name).resolve(), log.parent, env)
+                    groups[name].append(loop.run(stack.enter_async_context(agent)))
+            def launch(agents, env, count):
+                return loop.run(asyncio.wait_for(read(agents[:count]), 30))
+            for group in groups.values():
+                launch(group, env, 30)
+            states = ("warm",) if args.warm_only else ("cold", "warm")
+            measure(data, groups, args.rounds, rng, env, launch, states)
+        finally:
+            loop.run(stack.aclose())
 
 
 def main():
@@ -60,10 +106,16 @@ def main():
     parser.add_argument("after", type=Path)
     parser.add_argument("--mawk", type=Path)
     parser.add_argument("--mib", type=int, choices=(4, 48), default=4)
-    parser.add_argument("--launch", choices=("spawn", "barrier"), default="spawn")
+    parser.add_argument("--launch", choices=("spawn", "barrier", "mcp"), default="spawn",
+                        help="with mcp, pass two jutils-agent binaries instead of CLI binaries")
+    parser.add_argument("--warm-only", action="store_true", help="test sustained MCP reads")
     parser.add_argument("--rounds", type=int, default=21)
     parser.add_argument("--seed", type=int, default=291795)
     args = parser.parse_args()
+    if args.warm_only and args.launch != "mcp":
+        parser.error("--warm-only requires --launch mcp")
+    if args.mawk and args.launch == "mcp":
+        parser.error("--mawk requires a CLI comparison")
     if sys.platform != "darwin":
         parser.error("uses macOS page residency and invalidation flags")
     with tempfile.TemporaryDirectory() as tmp:
@@ -76,6 +128,8 @@ def main():
         expected = raw[:192] + raw[(mid - 1) * 64:(mid + 2) * 64] + raw[-192:]
         del raw
         sed = ["-n", f"1,3p;{mid},{mid+2}p;{rows-2},{rows}p", str(log)]
+        if args.launch == "mcp":
+            return measure_mcp(args, log, env, sed, expected.decode())
         commands = {"before": [str(args.before.resolve()), "sed", *sed],
                     "after": [str(args.after.resolve()), "sed", *sed],
                     "bsd": ["/usr/bin/sed", *sed]}

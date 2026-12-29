@@ -488,9 +488,46 @@ The [test](../tests/mac_suite.rs) opens a temporary copy of JTerm with isolated 
 
 ### Cold and warm range reads
 
-For multiple numeric ranges in a regular file of at least 1 MiB, the CLI and worker time the first block. If the first 128 KiB takes at least 140 microseconds, JUtils asks macOS to read ahead up to 16 MiB at a time. Refusing a hint disables further requests. The normal reads still validate the input through EOF before returning any selected lines.
+When scanning multiple numeric ranges in a regular file of at least 1 MiB, JUtils samples its own macOS disk read count before and after the first 128 KiB. A delay alone can come from other readers of a cached file. If the counter rises, JUtils asks macOS to read ahead up to 16 MiB. It requests the next section when 8 MiB or less remains in that window. The requests never overlap or extend past the original file size. A missing counter or a refused hint disables further requests. Other activity in the same process may affect the decision. The CLI and worker still read and validate the input through EOF before returning the selected lines.
 
-[Run the benchmark](../bench/cold_ranges.py) with native releases in the same directory. The first binary is `76dbe9f`. Supply a local mawk executable to include it.
+#### Persistent MCP workers
+
+For this comparison use Python 3.11 or later, the native worker from `da23185` (timer) and the current native worker (counter). The benchmark interleaves process launches, initializes one connection per worker and shuffles the tool and cache order for every round. It measures from sending the first request until the last reply arrives and checks each reply against the nine expected rows. Add `--warm-only` for sustained cached reads.
+
+```sh
+python3 bench/cold_ranges.py /path/timer/jutils-agent /path/counter/jutils-agent --launch mcp --mib 48 --rounds 61 --seed 291827
+python3 bench/cold_ranges.py /path/counter/jutils-agent /path/timer/jutils-agent --launch mcp --mib 48 --rounds 61 --seed 291828
+```
+
+Median group time in ms on an M3 Ultra running macOS 27.0.1, UTF-8. Both runs below show timer → counter even though the second command reverses the inputs. The script counts wins for the second argument.
+
+| Workers | Cold, first run | Cold, reversed | Cached, first run | Cached, reversed |
+|---:|---:|---:|---:|---:|
+| 1 | 8.71 → 7.95 | 8.90 → 8.00 | 3.37 → 3.40 | 3.43 → 3.45 |
+| 10 | 10.34 → 8.39 | 10.63 → 8.50 | 5.27 → 5.35 | 5.53 → 5.37 |
+| 30 | 25.79 → 23.99 | 26.20 → 25.03 | 21.77 → 20.57 | 22.53 → 21.18 |
+
+At 30 workers the counter version won 103 of 122 cold pairs and 117 of 122 cached pairs. There was no consistent improvement with 1 or 10 workers on cached data.
+
+#### Current CLI results
+
+Compare `76dbe9f` (no hints) and the current CLI using the same fixture, Mac and locale. These runs include starting fresh processes. Cold means no input pages were resident immediately before launch. The device and executable caches can be warm.
+
+```sh
+python3 bench/cold_ranges.py /path/before /path/after --mawk /path/mawk --mib 48 --rounds 11 --seed 291829
+```
+
+| Clients | Cold before → after (ms) | Cached before → after (ms) | Cold macOS sed (ms) | Cold mawk (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 11.08 → 9.73 | 5.41 → 5.77 | 73.76 | 56.15 |
+| 10 | 67.21 → 11.29 | 8.88 → 8.88 | 215.50 | 61.08 |
+| 30 | 166.39 → 25.57 | 23.59 → 24.01 | 1436.08 | 100.63 |
+
+All 33 cold pairs improved. Cached wins were 3, 5 and 7 of 11 respectively. One cached reader had a higher median. Use the paired results within each run, since system load can vary between runs.
+
+#### Initial CLI results
+
+[Run the benchmark](../bench/cold_ranges.py) with native releases on the same Mac. This table compares `76dbe9f` with the initial timer in `da23185`. Supply a local mawk executable to include it.
 
 ```sh
 python3 bench/cold_ranges.py /path/before /path/after --mawk /path/mawk --mib 4 --rounds 21 --seed 291801
