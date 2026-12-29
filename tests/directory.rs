@@ -241,10 +241,15 @@ fn resident_bytes(stderr: Vec<u8>) -> u64 {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn dense_rg_before_head_keeps_resident_memory_bounded() {
+fn dense_rg_counts_and_previews_keep_resident_memory_bounded() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("log"), b"x\n".repeat(800_000)).unwrap();
-    for (flag, pattern) in [("-nF", "x"), ("-nvF", "absent")] {
+    fs::write(tmp.path().join("log"), b"x\n".repeat(1_600_000)).unwrap();
+    for (flag, pattern, expected) in [
+        ("-nF", "x", "1:x\n2:x\n"),
+        ("-nvF", "absent", "1:x\n2:x\n"),
+        ("-cF", "x", "1600000\n"),
+        ("-vcF", "absent", "1600000\n"),
+    ] {
         let result = Command::new("/usr/bin/time")
             .args([
                 "-l",
@@ -265,9 +270,9 @@ fn dense_rg_before_head_keeps_resident_memory_bounded() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
-        assert_eq!(result.stdout, b"1:x\n2:x\n");
+        assert_eq!(result.stdout, expected.as_bytes());
         let rss = resident_bytes(result.stderr);
-        assert!(rss <= 24 << 20, "resident bytes {rss}");
+        assert!(rss <= 24 << 20, "{flag} resident bytes {rss}");
     }
 }
 

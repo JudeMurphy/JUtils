@@ -976,6 +976,34 @@ fn discarded_grep_stops_at_the_first_match_but_still_checks_what_precedes_it() {
     assert_eq!(run(&["-nF", "absent"], true), Some(1));
 }
 
+// Under contention macOS can report EBADF or the devfs device for /dev/fd/1.
+fn stdout_metadata() -> io::Result<std::fs::Metadata> {
+    use std::os::fd::AsFd;
+    std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?).metadata()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn concurrent_output_checks_do_not_force_rg_to_delegate() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let out = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
+    let want = out.metadata().unwrap();
+    let ready = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                ready.wait();
+                for _ in 0..256 {
+                    let got = stdout_metadata().unwrap();
+                    assert_eq!((got.dev(), got.ino()), (want.dev(), want.ino()));
+                }
+            });
+        }
+    });
+}
+
 fn is_dev_null(dst: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     dst.file_type().is_char_device()
@@ -1112,12 +1140,16 @@ fn main() -> ExitCode {
         }
         exec(format!("{prefix}{tool}").as_ref(), &args)
     };
+    let destination = match tool {
+        "grep" | "rg" => stdout_metadata().ok(),
+        _ => None,
+    };
     if tool == "rg" {
         use std::os::unix::fs::FileTypeExt;
-        let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
+        let Some(dst) = &destination else {
             return native();
         };
-        if !dst.is_file() && !dst.file_type().is_fifo() && !is_dev_null(&dst) {
+        if !dst.is_file() && !dst.file_type().is_fifo() && !is_dev_null(dst) {
             return native();
         }
         // Keep Rust's ignored SIGPIPE. Like rg, a closed reader after a match is success.
@@ -1160,10 +1192,10 @@ fn main() -> ExitCode {
         if !fast || recursive::sigpipe_blocked() || (!c && !records::verified_utf8_locale()) {
             return native();
         }
-        let Ok(dst) = std::fs::metadata("/dev/fd/1") else {
+        let Some(dst) = &destination else {
             return native();
         };
-        if dst.is_file() || (!c && is_dev_null(&dst)) {
+        if dst.is_file() || (!c && is_dev_null(dst)) {
             return match recursive::redirected(a, !c, io::stdout().as_fd(), &mut out) {
                 Some(result) => finish(tool, result, &mut out),
                 None => native(),
@@ -1171,9 +1203,7 @@ fn main() -> ExitCode {
         }
     }
     // The first match settles the exit status when nobody can see the lines.
-    let discard = matches!(tool, "grep" | "rg")
-        && fast
-        && std::fs::metadata("/dev/fd/1").is_ok_and(|dst| is_dev_null(&dst));
+    let discard = fast && destination.as_ref().is_some_and(is_dev_null);
     let result = match (tool, parsed.as_deref()) {
         ("rg", Some(a)) if discard => {
             records::run_retaining_grep(tool, a, &mut out, None, c, None, true)
@@ -1351,7 +1381,7 @@ fn recursive_stage(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> 
     {
         return None;
     }
-    let dst = std::fs::metadata("/dev/fd/1").ok()?;
+    let dst = stdout_metadata().ok()?;
     if dst.is_file() || (!c && is_dev_null(&dst)) {
         // The check for free space counts only what this search writes.
         if let Err(e) = out.flush() {

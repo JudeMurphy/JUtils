@@ -17,8 +17,10 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--jutils", action="store_true", help="run JUtils batch instead of JBash")
-    parser.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
-    parser.add_argument("--native", action="store_true", help="also run Bash/Dash or grep/rg for --rg-head")
+    search = parser.add_mutually_exclusive_group()
+    search.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
+    search.add_argument("--rg-count", choices=["hits", "inverse"], help="count selected lines in JUtils rg")
+    parser.add_argument("--native", action="store_true", help="also run Bash/Dash or grep/rg for searches")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
@@ -28,26 +30,42 @@ def main():
         parser.error("use positive rounds and 1 to 30 clients")
     rng = random.Random(args.seed)
     binaries = {"before": str(args.before.resolve()), "after": str(args.after.resolve())}
-    if args.native and args.rg_head:
+    searching = args.rg_head or args.rg_count
+    if args.native and searching:
         rg = shutil.which("rg")
         if not rg:
-            parser.error("--native --rg-head needs ripgrep")
+            parser.error("native search comparisons need ripgrep")
         binaries.update(grep="/usr/bin/grep", rg=str(Path(rg).resolve()))
+        if args.rg_count:
+            binaries["jgrep"] = binaries["after"]
+            if ggrep := shutil.which("ggrep"):
+                binaries["gnu"] = str(Path(ggrep).resolve())
     elif args.native:
         binaries.update(bash="/bin/bash", dash="/bin/dash")
     original = os.getcwd()
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max(args.clients)) as pool:
         env = dict(PATH="/usr/bin:/bin", HOME=tmp, TMPDIR=tmp, LC_ALL=args.locale,
                    COMMAND_MODE="unix2003")
+        if args.rg_count and args.native:
+            # The old CLI can delegate under contention. Time that fallback too.
+            env["PATH"] = str(Path(binaries["rg"]).parent) + ":" + env["PATH"]
         match = b"needle " + b"x" * 56 + b"\n"
         for size in (4096, 4 << 20):
             row = match if args.rg_head else b"text " + b"." * ((size // 4) - 6) + b"\n"
+            if args.rg_count:
+                row = b"x\n" if args.rg_count == "hits" else b"y\n"
             Path(tmp, str(size)).write_bytes(row * (size // len(row)))
 
         def measure(name, size, repeats, expected, ready):
             path = str(size)
             one = ["tail", "-5", path, "::", "cut", "-c1-200"]
-            if args.rg_head:
+            if args.rg_count:
+                flags = "-cF" if args.rg_count == "hits" else "-vcF"
+                cmd = [binaries[name]]
+                if name in ("before", "after", "jgrep"):
+                    cmd.append("grep" if name == "jgrep" else "rg")
+                cmd.extend([flags, "x", path])
+            elif args.rg_head:
                 if name in ("before", "after"):
                     cmd = [binaries[name], "batch", "rg", "-nF", "needle", path, "::", "head", "-5"]
                 else:
@@ -66,15 +84,20 @@ def main():
                 end = time.perf_counter_ns()
                 out.seek(0)
                 if status or err.tell() or out.read() != expected:
-                    raise RuntimeError(f"{name} failed validation on {size} bytes, status {status}")
+                    err.seek(0)
+                    code = os.waitstatus_to_exitcode(status)
+                    raise RuntimeError(f"{name} failed validation on {size} bytes, exit {code}, "
+                                       f"stderr {err.read(512)!r}")
                 return start, end, usage
 
         os.chdir(tmp)
         try:
             for size in (4096, 4 << 20):
                 for clients in args.clients:
-                    for repeats in ((1,) if args.rg_head else (1, 4)):
-                        if args.rg_head:
+                    for repeats in ((1,) if searching else (1, 4)):
+                        if args.rg_count:
+                            expected = f"{size // 2}\n".encode()
+                        elif args.rg_head:
                             expected = b"".join(f"{i}:".encode() + match for i in range(1, 6))
                         else:
                             expected = (b"text " + b"." * 195 + b"\n") * (4 * repeats)

@@ -21,7 +21,41 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Count matching lines
+
+Median milliseconds for the group, 21 shuffled rounds on warm 4 MiB files. The two modes ran separately on a shared Apple M3 Ultra, macOS 27.0.1, `en_US.UTF-8`. Compare entries within each row. Load changed during the run.
+
+| Mode | Clients | 43f3e69 rg | New rg | JUtils grep | GNU grep | ripgrep | macOS grep |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Hits | 1 | 16.99 | 3.17 | 4.46 | 22.62 | 34.02 | 93.53 |
+| Hits | 10 | 28.16 | 7.89 | 10.21 | 30.64 | 48.10 | 110.56 |
+| Hits | 30 | 59.12 | 25.05 | 47.66 | 57.02 | 80.77 | 163.54 |
+| Inverse | 1 | 9.54 | 3.01 | 65.24 | 7.82 | 12.30 | 63.12 |
+| Inverse | 10 | 12.06 | 5.12 | 67.88 | 9.69 | 14.46 | 65.43 |
+| Inverse | 30 | 21.34 | 10.73 | 107.87 | 16.55 | 22.81 | 92.29 |
+
+For one client counting hits, median peak resident memory in MiB was 41.30 before, 7.30 after, 5.19 for JUtils grep, 2.73 for GNU grep, 4.39 for ripgrep and 1.86 for macOS grep. For the 4 KiB control, one client took 1.99 ms before and 1.88 ms after, compared with 1.83 ms for JUtils grep and 1.85 ms for macOS grep.
+
+Use native macOS release builds (`cargo build --release --locked --offline`) from 43f3e69 and the revision under test. Set `BEFORE` and `AFTER` to the two JUtils paths. Put ripgrep 16 and GNU grep 3.12 (`ggrep`) on PATH to match the published comparisons. If `ggrep` is missing the runner omits the `gnu` entry.
+
+```sh
+python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-count hits --native --rounds 21 --clients 1 10 30 --seed 291595 --locale en_US.UTF-8
+python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-count inverse --native --rounds 21 --clients 1 10 30 --seed 291596 --locale en_US.UTF-8
+```
+
+For `hits` each row is `x` followed by LF and each program receives `-cF x FILE`. For `inverse` the row is `y` followed by LF and the flags are `-vcF`. All programs must print 2,048 for the 4 KiB file and 2,097,152 for the 4 MiB file, each followed by one LF, with empty stderr and status 0. The `before` and `after` entries use JUtils rg, `jgrep` uses the second build's grep command and `rg` and `grep` run ripgrep and macOS grep directly. These are dense stress tests. Ordinary files often have longer lines and fewer hits.
+
+The runner uses the same shuffling method, client barrier and units as the preview benchmark below. With `--rg-count --native`, both builds have the same ripgrep on PATH. This includes the cost of an occasional fallback by the old build when concurrent macOS lookups of `/dev/fd/1` fail. Omit `--native` to test with only `/usr/bin:/bin` on PATH. A missing fallback program or any wrong answer fails the run.
+
 ## First five matches
+
+Median milliseconds to finish each group on the 4 MiB fixture, 31 rounds in `en_US.UTF-8`. The optimized preview first shipped in 43f3e69.
+
+| Clients | JUtils 21c069a | JUtils 43f3e69 | ripgrep -m 5 | macOS grep -m 5 |
+|---:|---:|---:|---:|---:|
+| 1 | 5.10 | 2.51 | 2.62 | **1.69** |
+| 10 | 7.40 | 4.61 | 4.24 | **3.69** |
+| 30 | 13.31 | 10.17 | 8.90 | **8.88** |
 
 Use native release binaries built with `cargo build --release --locked --offline` at 21c069a and at the revision under test. Set `BEFORE` and `AFTER` to their paths. Put ripgrep on PATH.
 

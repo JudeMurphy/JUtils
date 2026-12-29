@@ -261,13 +261,64 @@ impl<'a> Judge<'a> {
         self.exact.get_or_init(build).as_ref()
     }
 
-    /// The chosen lines. None if ripgrep's syntax does not take the pattern.
     fn lines(&self, rows: &[u8], invert: bool, limit: usize) -> Option<Vec<(usize, usize)>> {
+        self.search(rows, invert, |find| choose(find, rows, invert, limit))
+    }
+
+    fn count(&self, rows: &[u8], invert: bool) -> Option<u64> {
+        // Count each matching row once. No line starts or positions need storing.
+        let hits = self.search(rows, invert, |find| {
+            let sparse = |mut rest: &[u8]| {
+                let mut hits = 0;
+                while !rest.is_empty()
+                    && let Some(i) = find(rest)
+                {
+                    hits += 1;
+                    let Some(end) = memchr(b'\n', &rest[i..]) else {
+                        break;
+                    };
+                    rest = &rest[i + end + 1..];
+                }
+                hits
+            };
+            if let Some(Matcher::Text(finder, false)) = &self.matcher
+                && let [byte] = finder.needle()
+            {
+                // A dense header says little about the rest of a log.
+                let mut rest = rows;
+                let mut hits = 0;
+                while rest.len() > PIECE {
+                    let end = memrchr(b'\n', &rest[..PIECE])
+                        .map(|i| i + 1)
+                        .or_else(|| memchr(b'\n', &rest[PIECE..]).map(|i| PIECE + i + 1))
+                        .unwrap_or(rest.len());
+                    hits += count_block(&rest[..end], *byte, sparse);
+                    rest = &rest[end..];
+                }
+                hits + count_block(rest, *byte, sparse)
+            } else {
+                sparse(rows)
+            }
+        })?;
+        if invert {
+            crate::records::records_in_chunk(rows).checked_sub(hits)
+        } else {
+            Some(hits)
+        }
+    }
+
+    /// Only the positive search can skip selection when the literal is absent.
+    fn search<T: Default>(
+        &self,
+        rows: &[u8],
+        invert: bool,
+        select: impl FnOnce(&dyn Fn(&[u8]) -> Option<usize>) -> T,
+    ) -> Option<T> {
         let sure = match &self.matcher {
             Some(Matcher::Text(..)) => true,
             Some(Matcher::Lines(lines)) => {
                 if !invert && !lines.possible(rows, self.fold) {
-                    return Some(Vec::new());
+                    return Some(T::default());
                 }
                 rows.len() < LARGE
                     && (rows.is_ascii() || !lines.only_ascii && std::str::from_utf8(rows).is_ok())
@@ -275,7 +326,7 @@ impl<'a> Judge<'a> {
             None => false,
         };
         if sure && let Some(matcher) = &self.matcher {
-            return Some(choose(&|rows| matcher.find(rows), rows, invert, limit));
+            return Some(select(&|rows| matcher.find(rows)));
         }
         let exact = self.exact()?;
         let find = |rows: &[u8]| {
@@ -295,7 +346,86 @@ impl<'a> Judge<'a> {
             }
             None
         };
-        Some(choose(&find, rows, invert, limit))
+        Some(select(&find))
+    }
+}
+
+fn count_block(rows: &[u8], byte: u8, sparse: impl FnOnce(&[u8]) -> u64) -> u64 {
+    if let Some(sample) = rows.get(..1024)
+        && memchr::memchr_iter(byte, sample).count() >= 32
+        && memchr::memchr_iter(b'\n', sample).count() >= 32
+    {
+        count_byte_lines(rows, byte)
+    } else {
+        sparse(rows)
+    }
+}
+
+/// For frequent one-byte literals on short lines. The needle cannot be LF.
+fn count_byte_lines(rows: &[u8], byte: u8) -> u64 {
+    // Mark the high bit of each matching byte without carrying between bytes.
+    let matches = |x: u64| {
+        const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        !(x | ((x & LOW) + LOW) | LOW)
+    };
+    let needle = u64::from_le_bytes([byte; 8]);
+    let lf = u64::from_le_bytes([b'\n'; 8]);
+    let (words, tail) = rows.as_chunks::<8>();
+    let mut count = 0;
+    let mut pending = false;
+    for &word in words {
+        let word = u64::from_le_bytes(word);
+        let ends = matches(word ^ lf);
+        let hits = matches(word ^ needle);
+        // A hit starts a carry. More hits keep it set until LF takes it.
+        let (sum, carry) = (!ends).overflowing_add(hits + u64::from(pending));
+        count += u64::from((sum & ends).count_ones());
+        pending = carry;
+    }
+    for &b in tail {
+        if b == b'\n' {
+            count += u64::from(pending);
+            pending = false;
+        } else {
+            pending |= b == byte;
+        }
+    }
+    count + u64::from(pending)
+}
+
+#[test]
+fn a_count_never_splits_a_long_line_between_dense_and_sparse_blocks() {
+    let ask = Ask::new(&["--no-config", "-cF", "x", "file"]).unwrap();
+    let judge = Judge::new(&ask).unwrap();
+    let mut rows = b"xx\n".repeat(PIECE / 3);
+    let dense = (rows.len() / 3) as u64;
+    rows.extend_from_slice(b"x");
+    rows.resize(rows.len() + PIECE, b'a');
+    rows.extend_from_slice(b"x\nabsent\nx");
+    assert_eq!(judge.count(&rows, false), Some(dense + 2));
+    assert_eq!(judge.count(&rows, true), Some(1));
+}
+
+#[test]
+fn byte_counts_cross_word_boundaries_and_include_an_open_line() {
+    // All combinations of hits, non-hits and newlines in a word, with
+    // and without an incoming match. The high bit must distinguish bytes.
+    for mut code in 0..3usize.pow(8) {
+        let mut text = [0xf8; 24];
+        for b in &mut text[8..16] {
+            *b = [b'x', b'\n', 0xf8][code % 3];
+            code /= 3;
+        }
+        for len in 16..=24 {
+            text[7] = if len % 2 == 0 { b'x' } else { b'\n' };
+            text[16..].copy_from_slice(b".x\nxx\n.x");
+            let rows = &text[..len];
+            let expected = rows
+                .split(|&b| b == b'\n')
+                .filter(|s| s.contains(&b'x'))
+                .count();
+            assert_eq!(count_byte_lines(rows, b'x'), expected as u64, "{rows:?}");
+        }
     }
 }
 
@@ -627,15 +757,16 @@ impl<'a> Search<'a> {
             warning = Some(nul);
         }
         let ask = self.ask;
+        if ask.count {
+            let n = judge.count(rows, ask.invert)?;
+            return Some((n > 0).then(|| format!("{n}\n").into_bytes()));
+        }
         let chosen = judge.lines(rows, ask.invert, self.match_limit)?;
         if chosen.is_empty() {
             return Some(None);
         }
         if ask.list {
             return Some(Some(Vec::new()));
-        }
-        if ask.count {
-            return Some(Some(format!("{}\n", chosen.len()).into_bytes()));
         }
         let shown = shown();
         let name = self.names.then_some(&shown[..]);

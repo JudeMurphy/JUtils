@@ -238,19 +238,19 @@ This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
 
+### Count matching lines
+
+`jutils rg -cF x log` counted 2,097,152 matching lines in **3.17 ms**, down from 16.99 ms. Peak memory fell from **41.30 to 7.30 MiB**. JUtils now skips the list of match positions and can check eight bytes at a time for frequent single-byte literals. It still buffers the input.
+
+This was a dense 4 MiB stress test. GNU grep took 22.62 ms, ripgrep 34.02 ms and macOS grep 93.53 ms. All three used less peak memory. On 4 KiB, macOS grep was slightly faster than JUtils rg for a single client. See [positive and inverted counts at 1, 10 and 30 clients](bench/README.md#count-matching-lines) for 21 shuffled rounds on an Apple M3 Ultra with macOS 27.0.1.
+
 ### First five matches in one file
 
 `jutils batch rg -nF needle log :: head -5` now saves only the matches needed for the preview. It still reads the file to check for binary data. Counts, folders and searches across multiple files keep their previous behavior.
 
 On a cached 4 MiB text file where every line matched, one fresh client took **2.51 ms**, down from 5.10 ms. Median peak memory fell from **18.22 to 7.36 MiB**. The 4 KiB case showed no consistent gain.
 
-| Clients | JUtils 21c069a | JUtils with limit | ripgrep -m 5 | macOS grep -m 5 |
-|---:|---:|---:|---:|---:|
-| 1 | 5.10 | 2.51 | 2.62 | **1.69** |
-| 10 | 7.40 | 4.61 | 4.24 | **3.69** |
-| 30 | 13.31 | 10.17 | 8.90 | **8.88** |
-
-Median milliseconds to finish the group in [31 shuffled rounds](bench/README.md#first-five-matches) on an Apple M3 Ultra with macOS 27.0.1 and `en_US.UTF-8`. The direct commands can stop at five matches on this fixture. This comparison covers the CLI only.
+With 30 clients the median fell from 13.31 to 10.17 ms. Direct macOS grep and ripgrep could stop at five matches on this input and finished in 8.88 and 8.90 ms. See [all three client counts and the commands](bench/README.md#first-five-matches) for the 31 shuffled CLI rounds on an Apple M3 Ultra with macOS 27.0.1 and `en_US.UTF-8`.
 
 ### Grep previews in JBash
 
