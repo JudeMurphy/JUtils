@@ -486,6 +486,27 @@ The [test](../tests/mac_suite.rs) opens a temporary copy of JTerm with isolated 
   <strong>JUtils</strong>
 </p>
 
+### First worker request
+
+Reuse one MCP connection for reads in the same approved project and permission scope. Even on Apple Silicon, where the standalone worker now shares the CLI's startup code, reusing a connection saves more than speeding up a new process. Intel and the shared JCore library keep their existing loaders.
+
+Compare native release builds from `125f8df` and this revision with [first_request.py](../bench/first_request.py).
+
+```sh
+python3 -I bench/first_request.py /path/old/jutils-agent /path/new/jutils-agent --rounds 31 --seed 291855 --spawn
+python3 -I bench/first_request.py /path/old/jutils-agent /path/new/jutils-agent --rounds 31 --seed 291855
+```
+
+The table shows medians for MCP with `--spawn` on an M3 Ultra, macOS 27.0.1, Python 3.15.3, UTF-8 and warm files. Each pair runs in random order. The clock starts before launching the group and stops when all first replies arrive. That includes initialization, the ready notification and `head -n 1` on a 4,102-byte file. The next read uses the same connection. The script checks every reply, stderr and exit status. CPU includes both reads and exit, averaged per worker within each round. Peak RSS is the median per worker within each round.
+
+| Clients | First group, ms | Next group, ms | CPU per worker, ms | Peak RSS per worker, KiB | Faster first group |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.007 → 1.486 | 0.032 → 0.033 | 1.788 → 1.269 | 3,104 → 3,152 | 31/31 |
+| 10 | 3.753 → 3.195 | 0.172 → 0.160 | 2.090 → 1.634 | 3,120 → 3,160 | 27/31 |
+| 30 | 8.116 → 7.649 | 0.763 → 0.701 | 3.085 → 2.621 | 3,120 → 3,168 | 21/31 |
+
+The host launch method matters. With Python's default descriptor handling, one MCP client took 3.120 → 2.716 ms and 30 took 52.926 → 52.010 ms. The optional `--spawn` mode lets Python use `posix_spawn` and refuses inheritable descriptors above 2. Both modes also report plain worker requests. These are startup measurements. Independent warm reads showed no consistent speedup.
+
 ### Paired head and tail
 
 To inspect both ends of one log, send one read set. For example, the following returns the last five lines first.
