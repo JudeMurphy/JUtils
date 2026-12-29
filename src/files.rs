@@ -321,20 +321,82 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
         scripts = rest;
     }
     events.sort_unstable();
-    let data = records::read_text(&mut regular(path)?)?;
+    let (mut file, meta) = regular_info(path)?;
     let mut active = 0;
     let mut edits = events.into_iter().peekable();
-    for (i, line) in records::split(&data).enumerate() {
-        while let Some((_, delta)) = edits.next_if(|&(at, _)| at == i + 1) {
+    let mut advance = |line| {
+        while let Some((_, delta)) = edits.next_if(|&(at, _)| at == line) {
             active += delta;
         }
-        if edits.peek().is_none() {
-            break;
-        }
-        for _ in 0..active {
-            if let Err(e) = out.write_all(line) {
-                return Some(Err(e));
+        edits.peek().map(|&(next, _)| (active, next))
+    };
+    // Small and shell-embedded reads already fit in one bounded snapshot.
+    if crate::EMBEDDED || meta.len() <= BLOCK as u64 {
+        let data = records::read_text(&mut file)?;
+        for (i, row) in records::split(&data).enumerate() {
+            let Some((copies, _)) = advance(i + 1) else {
+                break;
+            };
+            for _ in 0..copies {
+                if let Err(e) = out.write_all(row) {
+                    return Some(Err(e));
+                }
             }
+        }
+        return Some(Ok(0));
+    }
+    let mut line = 1;
+    let mut selected = Vec::new();
+    let mut spans = Vec::new();
+    // Store each selected byte once, even for overlapping ranges. A split
+    // record keeps its line number and repeat count until its LF arrives.
+    let valid = records::checked_blocks((&file).take(meta.len()), true, |rows| {
+        let Some((copies, next)) = advance(line) else {
+            return Ok(true);
+        };
+        if copies == 0 && next - line >= 128 {
+            let after = line + vector::newlines(rows) as usize;
+            // Bytes after the last LF already belong to line "after".
+            if after < next || (after == next && rows.ends_with(b"\n")) {
+                line = after;
+                return Ok(true);
+            }
+        }
+        for row in records::split(rows) {
+            let Some((copies, _)) = advance(line) else {
+                break;
+            };
+            if copies > 0 {
+                if selected.len() + row.len() > records::MAX_TEXT as usize
+                    || selected.try_reserve(row.len()).is_err()
+                {
+                    return Ok(false);
+                }
+                if spans.last().is_none_or(|&(_, n)| n != copies) {
+                    spans.push((selected.len(), copies));
+                }
+                selected.extend_from_slice(row);
+            }
+            line += usize::from(row.ends_with(b"\n"));
+        }
+        Ok(true)
+    })
+    .ok()?;
+    if !valid || !crate::diff::unchanged(&file, &meta) {
+        return None;
+    }
+    spans.push((selected.len(), 0));
+    for pair in spans.windows(2) {
+        let (start, copies) = pair[0];
+        let bytes = &selected[start..pair[1].0];
+        let result = if copies == 1 {
+            out.write_all(bytes)
+        } else {
+            records::split(bytes)
+                .try_for_each(|row| (0..copies).try_for_each(|_| out.write_all(row)))
+        };
+        if let Err(e) = result {
+            return Some(Err(e));
         }
     }
     Some(Ok(0))

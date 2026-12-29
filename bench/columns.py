@@ -12,6 +12,10 @@ from pathlib import Path
 from threading import Barrier
 
 
+def range_row(line):
+    return f"{line % 256:03} ".encode() + b"x" * 59 + b"\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
@@ -21,7 +25,8 @@ def main():
     search.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
     search.add_argument("--rg-count", choices=["hits", "inverse", "log", "sparse"],
                         help="count selected lines in JUtils rg")
-    parser.add_argument("--native", action="store_true", help="also run Bash/Dash or grep/rg for searches")
+    search.add_argument("--sed-ranges", action="store_true", help="nine lines from three parts of a log")
+    parser.add_argument("--native", action="store_true", help="include native commands for the chosen task")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
@@ -41,6 +46,11 @@ def main():
             binaries["jgrep"] = binaries["after"]
             if ggrep := shutil.which("ggrep"):
                 binaries["gnu"] = str(Path(ggrep).resolve())
+    elif args.native and args.sed_ranges:
+        binaries["sed"] = "/usr/bin/sed"
+        for name in ("gsed", "mawk"):
+            if exe := shutil.which(name):
+                binaries[name] = str(Path(exe).resolve())
     elif args.native:
         binaries.update(bash="/bin/bash", dash="/bin/dash")
     original = os.getcwd()
@@ -53,8 +63,12 @@ def main():
         match = b"needle " + b"x" * 56 + b"\n"
         log = args.rg_count in ("log", "sparse")
         sizes = (4096, 48 << 20 if log else 4 << 20)
+        if args.sed_ranges:
+            sizes = (4096, 16 << 20, 48 << 20)
         for size in sizes:
-            if log:
+            if args.sed_ranges:
+                row = b"".join(range_row(i) for i in range(1, min(256, size // 64) + 1))
+            elif log:
                 row = match
                 if args.rg_count == "sparse":
                     row += match.replace(b"needle", b"normal") * 63
@@ -67,7 +81,16 @@ def main():
         def measure(name, size, repeats, expected, ready):
             path = str(size)
             one = ["tail", "-5", path, "::", "cut", "-c1-200"]
-            if args.rg_count:
+            if args.sed_ranges:
+                n, m = size // 64, size // 128
+                if name == "mawk":
+                    cmd = [binaries[name], f"NR<=3 || (NR>={m} && NR<={m+2}) || NR>={n-2}", path]
+                else:
+                    cmd = [binaries[name]]
+                    if name in ("before", "after"):
+                        cmd.append("sed")
+                    cmd.extend(["-n", f"1,3p;{m},{m+2}p;{n-2},{n}p", path])
+            elif args.rg_count:
                 flags = "-vcF" if args.rg_count == "inverse" else "-cF"
                 cmd = [binaries[name]]
                 if name in ("before", "after", "jgrep"):
@@ -102,8 +125,11 @@ def main():
         try:
             for size in sizes:
                 for clients in args.clients:
-                    for repeats in ((1,) if searching else (1, 4)):
-                        if args.rg_count:
+                    for repeats in ((1,) if searching or args.sed_ranges else (1, 4)):
+                        if args.sed_ranges:
+                            n, m = size // 64, size // 128
+                            expected = b"".join(range_row(i) for i in (1, 2, 3, m, m+1, m+2, n-2, n-1, n))
+                        elif args.rg_count:
                             per_hit = {"log": 64, "sparse": 4096}.get(args.rg_count, 2)
                             expected = f"{size // per_hit}\n".encode()
                         elif args.rg_head:

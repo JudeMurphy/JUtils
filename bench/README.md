@@ -21,6 +21,30 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Several sections of a log
+
+Build the current release and keep the previous binary (a4910f7). For the optional comparisons put GNU sed as `gsed` and mawk on PATH. Run on macOS with Python 3.10 or later.
+
+```sh
+python3 -I bench/columns.py /absolute/previous/jutils target/release/jutils --sed-ranges --native --locale en_US.UTF-8 --rounds 11 --seed 291736
+```
+
+Each client starts a fresh process and reads one cached file of numbered 64-byte rows. One `sed -n` script prints the first three lines, three starting halfway through and the last three. The equivalent mawk command uses NR. Every process must return the expected 576 bytes, no stderr and status 0. The timer covers process launch through exit. Compare within rows. Each cell is the median elapsed time in milliseconds for the whole group across 11 shuffled rounds on a shared Apple M3 Ultra running macOS 27.0.1.
+
+| File | Clients | Previous | JUtils | macOS sed | GNU sed 4.10 | mawk 1.3.4 20261228 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 3.159 | 3.098 | 2.697 | 3.747 | 3.566 |
+| 4 KiB | 10 | 6.679 | 6.960 | 5.768 | 9.931 | 9.833 |
+| 4 KiB | 30 | 14.250 | 13.793 | 15.240 | 19.362 | 22.404 |
+| 16 MiB | 1 | 7.928 | 5.257 | 28.088 | 28.361 | 22.345 |
+| 16 MiB | 10 | 15.835 | 10.092 | 53.023 | 57.612 | 29.334 |
+| 16 MiB | 30 | 28.668 | 22.651 | 176.769 | 176.380 | 48.922 |
+| 48 MiB | 1 | 80.664 | 8.234 | 76.616 | 75.829 | 58.942 |
+| 48 MiB | 10 | 154.041 | 14.887 | 150.979 | 155.587 | 66.759 |
+| 48 MiB | 30 | 507.808 | 28.524 | 502.433 | 511.227 | 95.341 |
+
+JUtils beat the previous build in all 66 pairs on the two larger files. At 16 MiB median peak RSS per process fell from 19.047 to 2.953 MiB. At 48 MiB the previous binary delegated to macOS sed and used 1.781 MiB. The new reader used 2.953 MiB. For 30 clients at 48 MiB, median group mean CPU per child fell from 359.255 to 7.184 ms. On 4 KiB files the old and new timings were close. macOS sed won at 1 and 10 clients. Memory grows with the selected input. These numbers cover small selections.
+
 ## Five matches over MCP
 
 Use two release builds of `jutils-agent` and Python 3.10 or later. The baseline here is 28f3948. The task is to return the first five numbered lines containing a fixed string. The previous worker had to return every match to the caller for selection. The new worker can accept `["rg","-nF","-m","5","needle","log"]`. Both still validate the file through EOF.

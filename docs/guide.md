@@ -213,6 +213,7 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 | `sed -n '/^error/p' FILE` | Filter records with the same ASCII literals and optional anchors as the awk filters. Preserve a missing final newline. |
 | `sed -n '$=' FILE` | Stream the total record count. No output on empty input. |
 | `sed -n 30,100p FILE` | One positive line number (`30p`) or an inclusive ascending range. Reads to EOF to catch errors. |
+| `sed -n '1,3p;20,22p' FILE` | Up to 128 numeric print commands separated by semicolons or supplied with repeated `-e`. Overlapping lines print once per matching command in file order. Above 128 KiB the CLI and worker scan blocks, keep selected bytes once and validate through EOF. A record or selected input over 32 MiB leaves this path. The shell's embedded reader keeps its existing 8 MiB input limit. |
 | `sed -n '/^fn main/,/^}/p' FILE` | Lines from one match to another, also `/a/,+5p`, `10,/b/p`, `/a/,$p`, several commands with `;` or `-e`, and `-E`. One text file up to 8 MiB. |
 | `sed 's/old/new/g' FILE` | Global literal substitution on bounded text. ASCII letters, digits, spaces, underscores and hyphens. Search length 1–128 bytes, replacement may be empty. |
 | `ls [-1AadlrStT] [NAME]...` | Any number of files and folders, also long lists such as `ls -la` and `ls -ltr`, in the C locale, `en_US.UTF-8` and `C.UTF-8`. A missing name is reported as by macOS with status 1. Devices in a long list, a tab next to a symbol in a UTF-8 locale, color or block size settings and root delegate. |

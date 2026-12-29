@@ -160,6 +160,28 @@ fn independent_bounded_records() {
 }
 
 #[test]
+fn multi_range_sed_reads_past_32_mib_and_rejects_a_late_nul() {
+    let dir = fixture();
+    let mut log = fs::File::create(dir.path().join("log")).unwrap();
+    let block = b"x\n".repeat(65536);
+    log.write_all(b"first\n").unwrap();
+    for _ in 0..256 {
+        log.write_all(&block).unwrap();
+    }
+    log.write_all(b"last").unwrap();
+    let mut client = Client::new(dir.path(), &[]);
+    let read = json!([["sed", "-n", "16777218p;1,2p;1p", "log"]]);
+    assert_eq!(
+        client.read(read.clone()),
+        json!([{"status":0,"out":"first\nfirst\nx\nlast"}])
+    );
+    log.write_all(b"\0").unwrap();
+    let rows = client.read(read);
+    assert_eq!(rows[0]["status"], 2);
+    assert!(rows[0].get("out").is_none() && rows[0].get("out_hex").is_none());
+}
+
+#[test]
 fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
     let dir = fixture();
     let root = dir.path();
@@ -351,6 +373,7 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));
                     assert!(description.contains("'-nF','-m','5'"));
+                    assert!(description.contains("1,3p;20,22p"));
                 }
                 "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),
                 _ => (),

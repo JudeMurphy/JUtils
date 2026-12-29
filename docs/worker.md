@@ -79,6 +79,7 @@ The worker accepts up to 128 reads per 64 KiB line including the newline. Each r
 | Search for any of several literals | `["index","many","src","fn run","fn check"]` |
 | Locate syntax and tests | `["understand","src","parse_config"]` |
 | Inspect a file | `["sed","-n","10,40p","src/main.rs"]` |
+| Read two sections in one pass | `["sed","-n","1,3p;20,22p","build.log"]` |
 | Read from one match to another | `["sed","-n","/^fn main/,/^}/p","src/main.rs"]` |
 | Count literal matches | `["grep","-Fc","TODO","src/main.rs"]` |
 | First five matching lines | `["rg","-nF","-m","5","TODO","src/main.rs"]` |
@@ -101,6 +102,8 @@ The MCP server also accepts `jutils_failures` with a physical relative `path` fo
 The [index](../src/index.rs) remembers one literal search tree, the latest multi-pattern automaton and up to 128 individual compiled search patterns. The worker checks directory identity and timestamps on every request and rebuilds on changes. With a descriptor limit of at least 1,024, it also uses macOS vnode notifications for up to 64 directories per index. At lower limits, the optional watchers stay off to leave descriptors available for pipes and files. Every text search group reopens selected files, checks permissions and compares the current bytes before reusing negative matches. A changed file invalidates those misses. An interrupted refresh drops its state. This spends I/O to avoid assuming an unchanged timestamp means unchanged contents.
 
 Limits are 65,536 files, 4,096 directories, depth 64, 16 MiB of path bytes, 64 MiB of selected file data including binary input and 4,096 bytes per search key. Restrict the directory or filter to work on larger repositories. No index is saved after exit.
+
+For several numeric ranges in one text file, put up to 128 print commands in one `sed -n` script. The reader can scan past 32 MiB, retaining only selected bytes from large files. It prints overlapping lines repeatedly in file order. Keep individual records and selected input within 32 MiB and the reply within 256 KiB. A later NUL can cancel the fast path before any output.
 
 Streaming `cut` and text-mode `grep` reject records that would require buffering more than 32 MiB. The regular CLI remains available for larger input and native behavior.
 

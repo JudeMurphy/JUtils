@@ -2201,6 +2201,26 @@ fn sha256_streams_multiple_files_and_escapes_names() {
 }
 
 #[test]
+fn sed_does_not_skip_the_unterminated_last_line_after_a_large_gap() {
+    let c = Case::new();
+    let mut data = b"abcd\n".repeat(900_000);
+    data.extend_from_slice(b"last");
+    c.put(data);
+    c.fast_on_file(&[
+        "sed",
+        "-n",
+        "-e",
+        "900001p",
+        "-e",
+        "2p",
+        "-e",
+        "131070,131073p",
+        "-e",
+        "2,3p",
+    ]);
+}
+
+#[test]
 fn sed_overlapping_ranges_emit_in_input_order() {
     let mut c = Case::new();
     for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {

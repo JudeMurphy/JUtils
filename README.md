@@ -242,6 +242,14 @@ This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
 
+### Read several sections from one log
+
+Use `jutils sed -n '1,3p;20,22p' build.log` for two sections in one pass. Overlapping ranges repeat each matching line in file order. The reader checks through EOF before writing.
+
+For nine lines spread across a cached 48 MiB file, one client took **8.23 ms** instead of 80.66 ms. With 30 clients the group took **28.52 ms** instead of 507.81 ms. The fastest rival, mawk, took 95.34 ms at 30 clients. Peak memory per process rose from 1.78 to 2.95 MiB on this file because the previous build used macOS sed. At 16 MiB it fell from **19.05 to 2.95 MiB**. macOS sed won at 4 KiB with 1 and 10 clients.
+
+[Reproduce the range comparison](bench/README.md#several-sections-of-a-log) on macOS. Medians cover 11 shuffled rounds per group on an Apple M3 Ultra.
+
 ### Count matches in large logs
 
 On a cached 48 MiB log, `jutils rg -cF needle log` used **3.25 MiB** of peak memory per process, down from **51.34 MiB**. The reader works on complete lines in blocks. A long line crossing blocks needs extra space.

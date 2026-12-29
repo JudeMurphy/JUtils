@@ -279,26 +279,45 @@ fn dense_rg_counts_and_previews_keep_resident_memory_bounded() {
 #[cfg(target_os = "macos")]
 #[test]
 fn large_literal_count_handles_split_matches_without_buffering_the_file() {
+    check_small_reply(
+        &["rg", "-cF", "needle"],
+        b"2097153\n",
+        b"\xef\xbb\xbf",
+        &b"needle\n".repeat(16384),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn multi_range_sed_keeps_only_the_requested_lines() {
+    check_small_reply(
+        &["sed", "-n", "1p;1p;3p"],
+        b"first\nfirst\nneedle",
+        b"first\n",
+        &[b'x'; 128 << 10],
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn check_small_reply(args: &[&str], expected: &[u8], prefix: &[u8], block: &[u8]) {
     use std::io::Write;
 
     let tmp = tempfile::tempdir().unwrap();
     let mut log = fs::File::create(tmp.path().join("log")).unwrap();
-    let block = b"needle\n".repeat(16384);
-    log.write_all(b"\xef\xbb\xbf").unwrap();
+    log.write_all(prefix).unwrap();
     for _ in 0..128 {
-        log.write_all(&block).unwrap();
+        log.write_all(block).unwrap();
+    }
+    if !block.ends_with(b"\n") {
+        log.write_all(b"\n").unwrap();
     }
     log.write_all(b"needle").unwrap();
     drop(log);
     let result = Command::new("/usr/bin/time")
-        .args([
-            "-l",
-            env!("CARGO_BIN_EXE_jutils"),
-            "rg",
-            "-cF",
-            "needle",
-            "log",
-        ])
+        .arg("-l")
+        .arg(env::var_os("JUTILS").unwrap_or_else(|| env!("CARGO_BIN_EXE_jutils").into()))
+        .args(args)
+        .arg("log")
         .current_dir(tmp.path())
         .env_clear()
         .env("LC_ALL", "C")
@@ -306,7 +325,7 @@ fn large_literal_count_handles_split_matches_without_buffering_the_file() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, b"2097153\n");
+    assert_eq!(result.stdout, expected);
     let rss = resident_bytes(result.stderr);
     assert!(rss <= 12 << 20, "resident bytes {rss}");
 }

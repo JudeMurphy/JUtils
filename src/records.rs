@@ -507,10 +507,10 @@ fn write_lines<'a>(lines: impl Iterator<Item = &'a [u8]>, out: &mut impl Write) 
 }
 
 // These BSD tools have different NUL conventions. Decide before emitting a byte.
-const MAX_TEXT: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_TEXT: u64 = 32 * 1024 * 1024;
 
 // Validate each record in streams that defer output until EOF.
-fn checked_blocks(
+pub(crate) fn checked_blocks(
     input: impl Read,
     check: bool,
     mut visit: impl FnMut(&[u8]) -> io::Result<bool>,
