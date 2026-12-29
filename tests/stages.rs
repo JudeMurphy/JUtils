@@ -282,6 +282,12 @@ fn a_chain_of_common_filters_starts_no_program() {
             "cat f2.txt :: grep -nE FAIL[01] :: tail -1",
             "cat f2.txt :: rg -n FAIL1 :: wc -l",
             "rg line f2.txt :: head -n 1",
+            "rg -c line f2.txt :: head -1",
+            "rg -nF line f2.txt :: head -3 :: tail -1",
+            "rg -nvF absent f2.txt :: head -2",
+            "rg -n -C 1 FAIL1 f2.txt :: head -3",
+            // Parallel ripgrep can otherwise emit either file first.
+            "rg --sort=path -nF line f2.txt f3.txt :: head -2",
             "rg --sort=path line src :: wc -l :: head -n 1",
             "tail -n 3 f4.txt :: sed -n 2,$p",
             "sort f2.txt :: head -n 2",

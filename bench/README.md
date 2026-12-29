@@ -21,6 +21,19 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## First five matches
+
+Use native release binaries built with `cargo build --release --locked --offline` at 21c069a and at the revision under test. Set `BEFORE` and `AFTER` to their paths. Put ripgrep on PATH.
+
+```sh
+python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-head --native --rounds 31 --clients 1 10 30 --seed 291580 --locale en_US.UTF-8
+python3 -I bench/columns.py "$BEFORE" "$AFTER" --rg-head --native --rounds 21 --clients 1 10 30 --seed 291584 --locale C
+```
+
+Every 64-byte row in both cached fixtures (4 KiB and 4 MiB) starts with `needle `. Each round shuffles the two JUtils binaries, macOS grep and ripgrep. The direct commands use `-nF -m 5 needle FILE`. The equivalent JUtils batch uses `rg -nF needle FILE :: head -5`. The runner checks all five numbered lines, empty stderr and success for each process. Maximum match counts and line previews can differ on other inputs, including context searches.
+
+For each size, client count and executable, take the median across rounds. Each JSON line gives wall time in milliseconds from the first spawn to the last wait, mean CPU milliseconds per child, median peak resident MiB per child, mean minor faults and total block operations. Clients start from a barrier and use separate temporary output files. This measures fresh CLI processes with warm input data.
+
 ## What was timed
 
 [The runner](compare_utilities.py) generates a 32 MiB ASCII log with one matching line per 1,024 records. Each line is 64 bytes including LF. Both excerpts select lines 480,001 through 480,021. JUtils, macOS and GNU use the listed `cat -n` and `sed -n` commands for the numbered range. uutils uses `head` and `tail` to take the slice, then `nl` to restore the original line numbers. The ratios apply to those commands. All four line counts include macOS `awk` to remove padding and filenames.

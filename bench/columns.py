@@ -1,8 +1,9 @@
-"""macOS. Compare buffered cut in paired JBash or JUtils binaries and native shell pipelines."""
+"""macOS. Compare column and search previews in paired builds and native commands."""
 import argparse
 import json
 import os
 import random
+import shutil
 import statistics
 import tempfile
 import time
@@ -16,7 +17,8 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--jutils", action="store_true", help="run JUtils batch instead of JBash")
-    parser.add_argument("--native", action="store_true", help="also run macOS Bash and Dash")
+    parser.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
+    parser.add_argument("--native", action="store_true", help="also run Bash/Dash or grep/rg for --rg-head")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
@@ -26,20 +28,31 @@ def main():
         parser.error("use positive rounds and 1 to 30 clients")
     rng = random.Random(args.seed)
     binaries = {"before": str(args.before.resolve()), "after": str(args.after.resolve())}
-    if args.native:
+    if args.native and args.rg_head:
+        rg = shutil.which("rg")
+        if not rg:
+            parser.error("--native --rg-head needs ripgrep")
+        binaries.update(grep="/usr/bin/grep", rg=str(Path(rg).resolve()))
+    elif args.native:
         binaries.update(bash="/bin/bash", dash="/bin/dash")
     original = os.getcwd()
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max(args.clients)) as pool:
         env = dict(PATH="/usr/bin:/bin", HOME=tmp, TMPDIR=tmp, LC_ALL=args.locale,
                    COMMAND_MODE="unix2003")
+        match = b"needle " + b"x" * 56 + b"\n"
         for size in (4096, 4 << 20):
-            row = b"text " + b"." * ((size // 4) - 6) + b"\n"
-            Path(tmp, str(size)).write_bytes(row * 4)
+            row = match if args.rg_head else b"text " + b"." * ((size // 4) - 6) + b"\n"
+            Path(tmp, str(size)).write_bytes(row * (size // len(row)))
 
         def measure(name, size, repeats, expected, ready):
             path = str(size)
             one = ["tail", "-5", path, "::", "cut", "-c1-200"]
-            if args.jutils and name in ("before", "after"):
+            if args.rg_head:
+                if name in ("before", "after"):
+                    cmd = [binaries[name], "batch", "rg", "-nF", "needle", path, "::", "head", "-5"]
+                else:
+                    cmd = [binaries[name], "-nF", "-m", "5", "needle", path]
+            elif args.jutils and name in ("before", "after"):
                 cmd = [binaries[name], "batch", *(((one + [":::"]) * repeats)[:-1])]
             else:
                 cmd = [binaries[name], "-c", "; ".join([f"tail -5 {path} | cut -c1-200"] * repeats)]
@@ -60,8 +73,11 @@ def main():
         try:
             for size in (4096, 4 << 20):
                 for clients in args.clients:
-                    for repeats in (1, 4):
-                        expected = (b"text " + b"." * 195 + b"\n") * (4 * repeats)
+                    for repeats in ((1,) if args.rg_head else (1, 4)):
+                        if args.rg_head:
+                            expected = b"".join(f"{i}:".encode() + match for i in range(1, 6))
+                        else:
+                            expected = (b"text " + b"." * 195 + b"\n") * (4 * repeats)
                         for trial in range(args.rounds):
                             for name in rng.sample(list(binaries), len(binaries)):
                                 ready = Barrier(clients)

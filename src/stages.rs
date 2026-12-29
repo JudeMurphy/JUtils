@@ -548,7 +548,13 @@ pub(crate) fn has_filter(stage: &[&str]) -> bool {
 }
 
 /// The whole output of the first stage. None starts its program.
-fn read(tool: &str, args: &[&str], c: bool, known: bool) -> Option<(u8, Vec<u8>)> {
+fn read(
+    tool: &str,
+    args: &[&str],
+    c: bool,
+    known: bool,
+    head: Option<usize>,
+) -> Option<(u8, Vec<u8>)> {
     if tool == "git" {
         return Some((0, crate::history::answer(args, false)?));
     }
@@ -557,7 +563,7 @@ fn read(tool: &str, args: &[&str], c: bool, known: bool) -> Option<(u8, Vec<u8>)
     }
     let mut out = Buffer::default();
     let code = match tool {
-        "rg" => folders::run(args, true, None, &mut out),
+        "rg" => folders::run_with_head(args, true, None, head, &mut out),
         "grep" => named::run(Path::new(""), args, !c, &mut out)
             .or_else(|| files::run(tool, args, c, &mut out)),
         "sed" => sed::or_ranges(files::run(tool, args, c, &mut out), args, c, &mut out),
@@ -623,6 +629,10 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     {
         return Some(out.write_all(&bytes).map(|()| 0));
     }
+    let head = match parts.as_slice() {
+        [["rg", ..], ["head", args @ ..], ..] => filters::head_count(args),
+        _ => None,
+    };
     let mut notes = String::new();
     let mut code = 0;
     let mut text: Option<Vec<u8>> = None;
@@ -630,7 +640,7 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     for part in &parts {
         let (tool, args) = (part[0], &part[1..]);
         let answer = match &text {
-            None => read(tool, args, c, known),
+            None => read(tool, args, c, known, head),
             Some(text) if known => pass(tool, args, text, c),
             Some(_) => None,
         };

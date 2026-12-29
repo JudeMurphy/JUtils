@@ -402,7 +402,7 @@ mod recursive {
                     continue;
                 }
                 if context && !binary {
-                    let chosen = choose(&|rows| matcher.find(rows), rest, false, false);
+                    let chosen = choose(&|rows| matcher.find(rows), rest, false, usize::MAX);
                     if chosen.is_empty() {
                         break 'blocks;
                     }

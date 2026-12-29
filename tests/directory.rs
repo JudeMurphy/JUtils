@@ -221,8 +221,14 @@ fn recursive_sparse_miss_keeps_resident_memory_bounded() {
         .unwrap();
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
-    let stats = String::from_utf8(result.stderr).unwrap();
-    let rss = stats
+    let rss = resident_bytes(result.stderr);
+    assert!(rss <= 32 << 20, "resident bytes {rss}");
+}
+
+#[cfg(target_os = "macos")]
+fn resident_bytes(stderr: Vec<u8>) -> u64 {
+    String::from_utf8(stderr)
+        .unwrap()
         .lines()
         .find(|l| l.contains("maximum resident set size"))
         .unwrap()
@@ -230,8 +236,39 @@ fn recursive_sparse_miss_keeps_resident_memory_bounded() {
         .next()
         .unwrap()
         .parse::<u64>()
-        .unwrap();
-    assert!(rss <= 32 << 20, "resident bytes {rss}");
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dense_rg_before_head_keeps_resident_memory_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("log"), b"x\n".repeat(800_000)).unwrap();
+    for (flag, pattern) in [("-nF", "x"), ("-nvF", "absent")] {
+        let result = Command::new("/usr/bin/time")
+            .args([
+                "-l",
+                env!("CARGO_BIN_EXE_jutils"),
+                "batch",
+                "rg",
+                flag,
+                pattern,
+                "log",
+                "::",
+                "head",
+                "-2",
+            ])
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("PATH", tmp.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"1:x\n2:x\n");
+        let rss = resident_bytes(result.stderr);
+        assert!(rss <= 24 << 20, "resident bytes {rss}");
+    }
 }
 
 #[cfg(target_os = "macos")]

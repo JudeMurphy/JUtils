@@ -85,11 +85,11 @@ pub(crate) fn choose(
     find: &dyn Fn(&[u8]) -> Option<usize>,
     rows: &[u8],
     invert: bool,
-    first: bool,
+    limit: usize,
 ) -> Vec<(usize, usize)> {
     let mut chosen = Vec::new();
     let mut at = 0;
-    while at < rows.len() && !(first && !chosen.is_empty()) {
+    while at < rows.len() && chosen.len() < limit {
         let hit = find(&rows[at..]).map(|i| {
             let start = memrchr(b'\n', &rows[at..at + i]).map_or(at, |i| at + i + 1);
             let end = memchr(b'\n', &rows[at + i..]).map_or(rows.len(), |n| at + i + n);
@@ -97,7 +97,7 @@ pub(crate) fn choose(
         });
         let (start, end) = hit.unwrap_or((rows.len(), rows.len()));
         if invert {
-            while at < start {
+            while at < start && chosen.len() < limit {
                 let stop = memchr(b'\n', &rows[at..]).map_or(rows.len(), |i| at + i);
                 chosen.push((at, stop));
                 at = stop + 1;
@@ -190,9 +190,13 @@ impl<'a> Ask<'a> {
         {
             return None;
         }
-        let first = self.list || self.quiet;
+        let limit = if self.list || self.quiet {
+            1
+        } else {
+            usize::MAX
+        };
         let find = |rows: &[u8]| self.matcher.find(rows);
-        let chosen = choose(&find, rows, self.invert, first);
+        let chosen = choose(&find, rows, self.invert, limit);
         let name = named.then_some(path);
         if self.quiet {
         } else if self.list {

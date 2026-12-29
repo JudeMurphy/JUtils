@@ -262,7 +262,7 @@ impl<'a> Judge<'a> {
     }
 
     /// The chosen lines. None if ripgrep's syntax does not take the pattern.
-    fn lines(&self, rows: &[u8], invert: bool, first: bool) -> Option<Vec<(usize, usize)>> {
+    fn lines(&self, rows: &[u8], invert: bool, limit: usize) -> Option<Vec<(usize, usize)>> {
         let sure = match &self.matcher {
             Some(Matcher::Text(..)) => true,
             Some(Matcher::Lines(lines)) => {
@@ -275,7 +275,7 @@ impl<'a> Judge<'a> {
             None => false,
         };
         if sure && let Some(matcher) = &self.matcher {
-            return Some(choose(&|rows| matcher.find(rows), rows, invert, first));
+            return Some(choose(&|rows| matcher.find(rows), rows, invert, limit));
         }
         let exact = self.exact()?;
         let find = |rows: &[u8]| {
@@ -295,7 +295,7 @@ impl<'a> Judge<'a> {
             }
             None
         };
-        Some(choose(&find, rows, invert, first))
+        Some(choose(&find, rows, invert, limit))
     }
 }
 
@@ -395,6 +395,7 @@ struct Found {
 struct Search<'a> {
     ask: &'a Ask<'a>,
     judge: Option<Judge<'a>>,
+    match_limit: usize,
     choice: Choice,
     names: bool,
     /// Device and number of the file that takes the answer.
@@ -614,7 +615,7 @@ impl<'a> Search<'a> {
                 whole += memrchr(b'\n', &rows[whole..whole + PIECE]).map(|i| i + 1)?;
             }
             rows = &rows[..whole];
-            if self.ask.count || judge.lines(rows, self.ask.invert, true)?.is_empty() {
+            if self.ask.count || judge.lines(rows, self.ask.invert, 1)?.is_empty() {
                 return Some(None);
             }
             if self.ask.list && !self.ask.invert {
@@ -626,7 +627,7 @@ impl<'a> Search<'a> {
             warning = Some(nul);
         }
         let ask = self.ask;
-        let chosen = judge.lines(rows, ask.invert, ask.list)?;
+        let chosen = judge.lines(rows, ask.invert, self.match_limit)?;
         if chosen.is_empty() {
             return Some(None);
         }
@@ -754,6 +755,16 @@ pub(crate) fn run(
     input: Option<&[u8]>,
     out: &mut impl Write,
 ) -> Outcome {
+    run_with_head(args, quiet, input, None, out)
+}
+
+pub(crate) fn run_with_head(
+    args: &[&str],
+    quiet: bool,
+    input: Option<&[u8]>,
+    head: Option<usize>,
+    out: &mut impl Write,
+) -> Outcome {
     let mut ask = Ask::new(args)?;
     if input.is_some() && (!ask.paths.is_empty() || ask.files) {
         return None;
@@ -795,7 +806,17 @@ pub(crate) fn run(
     let current = std::env::current_dir().ok()?;
     let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
     let target = File::from(target).metadata().ok()?;
+    // Each selected line contributes at least one output line. Only cap a
+    // single named file. Counts need all matches and folders may emit warnings.
+    let match_limit = if ask.list {
+        1
+    } else if !ask.count && files.len() == 1 && folders.is_empty() {
+        head.unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
     let mut search = Search {
+        match_limit,
         judge: if ask.files {
             None
         } else {

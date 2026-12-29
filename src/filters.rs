@@ -115,14 +115,18 @@ impl Write for Prefix {
 }
 
 /// Only for a batch. A shell pipe can terminate its writer early.
-pub(crate) fn head<'a>(args: &[&str], text: &'a [u8]) -> Option<&'a [u8]> {
+pub(crate) fn head_count(args: &[&str]) -> Option<usize> {
     let count = match args {
         [] => "10",
         ["-n", count] => count,
         [flag] => flag.strip_prefix("-n").or_else(|| flag.strip_prefix('-'))?,
         _ => return None,
     };
-    Some(files::line_range(text, &mut 1, 1, files::number(count)?))
+    files::number(count)
+}
+
+pub(crate) fn head<'a>(args: &[&str], text: &'a [u8]) -> Option<&'a [u8]> {
+    Some(files::line_range(text, &mut 1, 1, head_count(args)?))
 }
 
 /// A stage with no file arguments reads only the previous stage's bounded bytes.

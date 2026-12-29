@@ -249,6 +249,10 @@ When adding an optimization, select it automatically for compatible inputs. Incl
 
 **Deduplication** with `awk '!seen[$0]++'` or large `sort -u` streams complete records, retaining at most 262,144 distinct lines and 16 MiB of key bytes. Each record must fit within 32 MiB and contain no NUL. Larger sets delegate when invoked separately.
 
+### Limit a search preview
+
+For one regular file, `jutils batch rg -nF ERROR build.log :: head -5` keeps at most five selected matches during a supported search. The file still gets checked for binary content. Context lines count toward the final five output lines. A count needs every match and a directory search can require the original commands. A miss still reports the failed stage. The `::` syntax belongs to the CLI. For MCP use the documented read arrays.
+
 ### Read several forms in one call
 
 Use captured output for the fast paths. The CLI, batch, agent and `jutils_read` share the following read operations. The agent and MCP still require physical paths inside the session root.
