@@ -72,7 +72,7 @@ For several sections in one approved text file use `["sed","-n","1,3p;20,22p","b
 
 For the first five hits in one approved text file, send `["rg","-n","-m","5","error|warning","file"]` in `jutils_read`. For a literal use `["rg","-nF","-m","5","TEXT","file"]`. Use `-F` to omit line numbers. The worker checks through EOF even with a positive limit. A miss returns 1. Status 2 means the pattern, file or size needs review. Omit the limit when every match matters.
 
-For wide hits send `["preview","rg","200","-n","-m","5","error|warning","log"]`. The 200 bytes include the line number and colon. Omit `"-m","5"` for every hit. A split UTF-8 character can produce `out_hex`. Use the CLI if the connected tool lacks this form.
+For the last five hits send `["preview","rg","200","-n","tail","5","error|warning","log"]` in `jutils_read` or JCore. Choose 1 to 128 matches in file order. In the CLI use `LC_ALL=C jutils batch rg -n 'error|warning' log :: tail -5` with an optional `:: cut -c1-200` before or after tail. For the first five wide hits send `["preview","rg","200","-n","-m","5","error|warning","log"]`. The 200 bytes include the line number and colon. Omit `"-m","5"` for every hit. A split UTF-8 character can produce `out_hex`. Use the CLI if the connected tool lacks this form.
 
 Use `LC_ALL=C jutils batch rg -n 'error|warning' FILE :: cut -c1-200` for 200 bytes per matching line. For the first five, add `:: head -5` before or after the cut. In a UTF-8 locale `-c` counts characters. A matching JBash can run these batches in the shell. Use `jutils batch rg -nF TEXT FILE :: head -5` for full literal hits or `rg -c` for a count. A miss names the failed stage and returns nonzero.
 

@@ -2,7 +2,7 @@
 use crate::{files, named, records, sed, streams};
 use std::io::{self, Write};
 
-const LIMIT: usize = 8 << 20;
+use crate::records::PREVIEW_BYTES as LIMIT;
 
 pub(crate) struct Buffer(pub(crate) Vec<u8>, usize);
 
@@ -64,25 +64,34 @@ pub(crate) fn preview(source: &[&str], filter: &[&str], c: bool) -> Option<Vec<u
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn rg_columns(
+pub(crate) fn rg_filtered(
     query: &[&str],
     path: &str,
     stages: &[&str],
     c: bool,
     out: &mut Buffer,
 ) -> Option<u8> {
-    let (range, limit) = match stages {
-        ["cut", range] => (range, usize::MAX),
-        ["head", args @ .., "::", "cut", range] => (range, head_count(args)?),
-        ["cut", range, "::", "head", args @ ..] => (range, head_count(args)?),
+    use records::RgHits::{First, Last};
+
+    let (range, hits) = match stages {
+        ["cut", range] => (range, First(usize::MAX)),
+        ["head", args @ .., "::", "cut", range] => (range, First(head_count(args)?)),
+        ["cut", range, "::", "head", args @ ..] => (range, First(head_count(args)?)),
+        ["tail", args @ .., "::", "cut", range] | ["cut", range, "::", "tail", args @ ..] => {
+            (range, Last(files::excerpt_lines(true, args)?))
+        }
+        ["tail", args @ ..] => {
+            let hits = Last(files::excerpt_lines(true, args)?);
+            return records::rg_preview(query, path, hits, None, out)?.ok();
+        }
         _ => return None,
     };
     let cut = records::RgCut {
         width: files::number(range.strip_prefix("-c1-")?)?,
         bytes: c,
-        check_rest: stages[0] == "cut" && limit != usize::MAX,
+        check_rest: stages[0] == "cut" && !matches!(hits, First(usize::MAX)),
     };
-    records::rg_preview(query, path, limit, Some(cut), out)?.ok()
+    records::rg_preview(query, path, hits, Some(cut), out)?.ok()
 }
 
 /// Only for a batch. A shell pipe can terminate its writer early.

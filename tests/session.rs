@@ -161,6 +161,52 @@ fn preview_bounds_each_line_before_the_worker_reply_limit() {
 }
 
 #[test]
+fn last_matches_preview_discards_oversize_hits_but_rejects_an_oversize_result() {
+    let dir = fixture();
+    let mut data = b"hit".to_vec();
+    data.resize(8 << 20, b'x');
+    data.extend_from_slice(b"\nhit\nmiss\nhit");
+    fs::write(dir.path().join("log"), data).unwrap();
+    let rows = Client::new(dir.path(), &[]).read(json!([
+        ["preview", "rg", "9000000", "-nF", "tail", "2", "hit", "log"],
+        ["preview", "rg", "9000000", "-nF", "tail", "3", "hit", "log"]
+    ]));
+    assert_eq!(rows[0], json!({"status":0,"out":"2:hit\n4:hit\n"}));
+    assert_refused_without_output(&rows.as_array().unwrap()[1..]);
+}
+
+#[test]
+fn last_matches_preview_validates_the_entire_file_before_replying() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut log = b"hit\n".repeat(70000);
+    log.extend_from_slice(b"miss\nother\nhit");
+    fs::write(root.join("log"), &log).unwrap();
+    log[0] = 0;
+    fs::write(root.join("binary"), log).unwrap();
+    symlink("log", root.join("alias")).unwrap();
+    let rows = Client::new(root, &[]).read(json!([
+        ["preview", "rg", "8", "-n", "tail", "3", "hit|other", "log"],
+        ["preview", "rg", "1", "-F", "tail", "2", "hit", "log"],
+        ["preview", "rg", "2", "-nF", "tail", "1", "none", "log"],
+        ["preview", "rg", "2", "-nF", "tail", "1", "hit", "binary"],
+        ["preview", "rg", "2", "-nF", "tail", "1", "hit", "alias"],
+        ["preview", "rg", "2", "-nF", "tail", "1", "hit", "../log"],
+        ["preview", "rg", "2", "-nF", "tail", "01", "hit", "log"],
+        ["preview", "rg", "2", "-nF", "tail", "129", "hit", "log"]
+    ]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(
+        rows[0],
+        json!({"status":0,"out":"70000:hi\n70002:ot\n70003:hi\n"})
+    );
+    assert_eq!(rows[1], json!({"status":0,"out":"h\nh\n"}));
+    assert_eq!(rows[2], json!({"status":1,"out":""}));
+    assert_refused_without_output(&rows[3..]);
+}
+
+#[test]
 fn search_preview_counts_the_line_number_and_checks_past_the_last_hit() {
     let dir = fixture();
     let root = dir.path();
@@ -466,6 +512,7 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     for preview in [
                         r#"["preview","tail","5","200","log"]"#,
                         r#"["preview","rg","200","-n","-m","5","error|warning","log"]"#,
+                        r#"["preview","rg","200","-n","tail","5","error|warning","log"]"#,
                     ] {
                         assert!(description.contains(&preview.replace('"', "'")));
                         assert!(skill.contains(preview));

@@ -41,7 +41,7 @@ pub(crate) fn run_retaining_grep(
             if crate::SESSION
                 && let [flag, "-m", n] = flags
             {
-                return rg_preview(&[flag, needle], path, number(n)?, None, out);
+                return rg_preview(&[flag, needle], path, RgHits::First(number(n)?), None, out);
             }
             let mut search = Search {
                 first: discard,
@@ -1065,31 +1065,124 @@ pub(crate) struct RgCut {
     pub check_rest: bool,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) enum RgHits {
+    First(usize),
+    Last(usize),
+}
+
+pub(crate) const PREVIEW_BYTES: usize = 8 << 20;
+
+#[cfg(target_os = "macos")]
+fn matching_row<'a>(rows: &mut &'a [u8], at: usize, number: &mut u64) -> &'a [u8] {
+    let start = memrchr(b'\n', &rows[..at]).map_or(0, |i| i + 1);
+    let end = memchr(b'\n', &rows[at..]).map_or(rows.len(), |i| at + i + 1);
+    *number += memchr_iter(b'\n', &rows[..start]).count() as u64 + 1;
+    let row = &rows[start..end];
+    *rows = &rows[end..];
+    row
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct LastHits {
+    rows: std::collections::VecDeque<(u64, Box<[u8]>)>,
+    bytes: usize,
+    needed: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl LastHits {
+    // Search successively wider windows from the end of the block. Forward
+    // matching inside each window skips long gaps without probing every line.
+    fn retain(
+        &mut self,
+        mut rows: &[u8],
+        mut number: u64,
+        hit: Option<bool>,
+        matcher: &crate::tree::Matcher<'_>,
+        limit: usize,
+        prefix: Option<usize>,
+    ) {
+        if hit == Some(false) {
+            return;
+        }
+        let mut selected = Vec::new();
+        let mut hits = std::collections::VecDeque::new();
+        let mut span = 256;
+        while !rows.is_empty() && selected.len() < limit {
+            let start =
+                memrchr(b'\n', &rows[..rows.len().saturating_sub(span)]).map_or(0, |i| i + 1);
+            let mut window = &rows[start..];
+            rows = &rows[..start];
+            span = (span * 4).min(16384);
+            if number != 0 {
+                number -= records_in_chunk(window);
+            }
+            let mut line = number;
+            while !window.is_empty() {
+                let Some(at) = hit.map(|_| 0).or_else(|| matcher.find(window)) else {
+                    break;
+                };
+                let row = matching_row(&mut window, at, &mut line);
+                if hits.len() + selected.len() == limit {
+                    hits.pop_front();
+                }
+                hits.push_back((line, row));
+            }
+            selected.extend(hits.drain(..).rev());
+        }
+        for (number, row) in selected.into_iter().rev() {
+            let row = &row[..prefix.map_or(row.len(), |w| w.min(row.len()))];
+            self.needed = (self.needed + 1).min(limit);
+            // An oversized hit can fall out of the result. Keep the suffix
+            // that fits and require the full set of requested hits at EOF.
+            while self.rows.len() == limit || self.bytes + row.len() > PREVIEW_BYTES {
+                let Some((_, old)) = self.rows.pop_front() else {
+                    break;
+                };
+                self.bytes -= old.len();
+            }
+            if row.len() <= PREVIEW_BYTES {
+                self.bytes += row.len();
+                self.rows.push_back((number, row.into()));
+            }
+        }
+    }
+}
 /// A single-file preview. Callers discard their private buffer on any decline.
 #[cfg(target_os = "macos")]
 pub(crate) fn rg_preview(
     args: &[&str],
     path: &str,
-    limit: usize,
+    hits: RgHits,
     cut: Option<RgCut>,
     out: &mut impl Write,
 ) -> Outcome {
     use crate::lines::{Bounds, Syntax};
     use crate::tree::{Matcher, Request};
 
-    let [flag @ ("-n" | "-nF" | "-Fn" | "-F"), needle] = args else {
-        return None;
+    let (limit, tail) = match hits {
+        RgHits::First(n) => (n, false),
+        RgHits::Last(n @ 1..=128) => (n, true),
+        _ => return None,
+    };
+    let (flag, needle) = match args {
+        [flag @ ("-n" | "-nF" | "-Fn" | "-F"), needle] => (*flag, *needle),
+        [needle] if tail => ("", *needle),
+        _ => return None,
     };
     if !needle.is_ascii() || needle.len() > 128 || needle.contains('\r') {
         return None;
     }
     pattern(needle)?;
-    let mode = if *flag == "-F" {
+    let mode = if matches!(flag, "-F" | "") {
         Mode::Print
     } else {
         Mode::Number
     };
-    let syntax = if *flag == "-n" {
+    let syntax = if matches!(flag, "-n" | "") {
         Syntax::Ripgrep
     } else {
         Syntax::Fixed
@@ -1099,6 +1192,7 @@ pub(crate) fn rg_preview(
     if !crate::SESSION && meta.len() > crate::tree::RG_FILE_LIMIT as u64 {
         return None;
     }
+    let mut last = LastHits::default();
     let mut input = (&file).take(meta.len());
     let mut first = true;
     let mut index = 0;
@@ -1149,12 +1243,25 @@ pub(crate) fn rg_preview(
                 return Ok(false);
             }
         }
-        // When cut precedes head it can still fail on malformed characters after the last hit.
+        // When cut comes first, malformed characters outside the selection can still fail.
         if check_utf8 && simdutf8::basic::from_utf8(rows).is_err() {
             return Ok(false);
         }
         // Keep checking for binary data through EOF, even after the last hit.
         if left == 0 {
+            return Ok(true);
+        }
+        if matches!(matcher, Matcher::Lines(_))
+            && !rows.is_ascii()
+            && (matcher.only_ascii() || !check_utf8 && simdutf8::basic::from_utf8(rows).is_err())
+        {
+            return Ok(false);
+        }
+        if tail {
+            if matches!(mode, Mode::Number) {
+                index += records_in_chunk(rows);
+            }
+            last.retain(rows, index, hit, &matcher, limit, prefix);
             return Ok(true);
         }
         if let Some(found) = hit {
@@ -1165,21 +1272,12 @@ pub(crate) fn rg_preview(
             }
             return Ok(true);
         }
-        if matches!(matcher, Matcher::Lines(_))
-            && !rows.is_ascii()
-            && (matcher.only_ascii() || !check_utf8 && simdutf8::basic::from_utf8(rows).is_err())
-        {
-            return Ok(false);
-        }
         while left != 0
             && let Some(hit) = matcher.find(rows)
         {
-            let end = memchr(b'\n', &rows[hit..]).map_or(rows.len(), |n| hit + n + 1);
-            index += memchr_iter(b'\n', &rows[..hit]).count() as u64 + 1;
-            let start = memrchr(b'\n', &rows[..hit]).map_or(0, |n| n + 1);
-            write_hit(&rows[start..end], index)?;
+            let row = matching_row(&mut rows, hit, &mut index);
+            write_hit(row, index)?;
             left -= 1;
-            rows = &rows[end..];
         }
         remaining.set(left);
         if left != 0 {
@@ -1190,7 +1288,18 @@ pub(crate) fn rg_preview(
     match scan_selected(&mut input, true, selecting, append, emit) {
         Err(e) => Some(Err(e)),
         Ok(true) if input.limit() == 0 && crate::diff::unchanged(&file, &meta) => {
-            Some(Ok(u8::from(limit == remaining.get())))
+            if !tail {
+                return Some(Ok(u8::from(limit == remaining.get())));
+            }
+            if last.rows.len() != last.needed {
+                return None;
+            }
+            let status = u8::from(last.rows.is_empty());
+            let mut rows = last.rows.into_iter();
+            Some(
+                rows.try_for_each(|(n, row)| write_hit(&row, n))
+                    .map(|()| status),
+            )
         }
         _ => None,
     }

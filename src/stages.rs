@@ -567,7 +567,8 @@ fn read(
             if let Some(n) = head
                 && let Some((&path, query)) = args.split_last()
                 && tree::rg_path(path)
-                && let Some(status) = records::rg_preview(query, path, n, None, &mut out)
+                && let Some(status) =
+                    records::rg_preview(query, path, records::RgHits::First(n), None, &mut out)
             {
                 return Some((status.ok()?, out.0));
             }
@@ -645,7 +646,7 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         && let Some(stages) = stage.get(parts[0].len() + 1..)
     {
         let mut buf = Buffer::default();
-        if let Some(code) = filters::rg_columns(query, path, stages, c, &mut buf) {
+        if let Some(code) = filters::rg_filtered(query, path, stages, c, &mut buf) {
             if code != 0 {
                 eprintln!("jutils: rg before :: returned {code}");
             }

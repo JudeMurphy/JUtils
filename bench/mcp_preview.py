@@ -70,7 +70,8 @@ async def run(args, root):
                 else:
                     Path(root, name).write_bytes(row * lines)
                     all_rows = b"".join(str(i + 1).encode() + b":" + row for i in range(lines))
-                    wanted = b"".join(str(i + 1).encode() + b":" + row for i in range(5))
+                    start = lines - 5 if args.rg_tail else 0
+                    wanted = b"".join(str(i + 1).encode() + b":" + row for i in range(start, start + 5))
                     # An unbounded 4 MiB result exceeds the worker reply limit.
                     methods = ["preview"]
                     if args.bounded:
@@ -93,9 +94,12 @@ async def run(args, root):
                             reads = [[tool, *flags, name] for tool in ("head", "tail")]
                             expected = [dict(status=0, out=(part * 5).decode()) for part in (row, last)]
                         else:
-                            flags = ["-m", "5"] if limited else []
-                            option, text = ("-n", "needle|other") if method == "alternatives" else ("-nF", "needle")
-                            reads = [["rg", option, *flags, text, name]]
+                            if args.rg_tail and limited:
+                                reads = [["preview", "rg", "200", "-nF", "tail", "5", "needle", name]]
+                            else:
+                                flags = ["-m", "5"] if limited else []
+                                option, text = ("-n", "needle|other") if method == "alternatives" else ("-nF", "needle")
+                                reads = [["rg", option, *flags, text, name]]
                             expected = [dict(status=0, out=(wanted if limited else all_rows).decode())]
                         wire = message("tools/call", dict(name="jutils_read",
                                        arguments=dict(reads=reads)), request_id)
@@ -126,6 +130,7 @@ if __name__ == "__main__":
     mode.add_argument("--columns", action="store_true", help="compare five full lines with their first 200 bytes")
     mode.add_argument("--search-columns", action="store_true", help="compare five numbered hits and their prefixes")
     mode.add_argument("--ends", action="store_true", help="read the first and last five lines together")
+    mode.add_argument("--rg-tail", action="store_true", help="compare all hits with the last five numbered hits")
     mode.add_argument("--bounded", action="store_true", help="compare five hits with -nF and the new -n pattern")
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])

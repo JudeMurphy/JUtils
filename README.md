@@ -290,6 +290,14 @@ On a cached 4 MiB text file where every line matched, one fresh client took **2.
 
 With 30 clients the median fell from 13.31 to 10.17 ms. Direct macOS grep and ripgrep could stop at five matches on this input and finished in 8.88 and 8.90 ms. See [all three client counts and the commands](bench/README.md#first-five-matches) for the 31 shuffled CLI rounds on an Apple M3 Ultra with macOS 27.0.1 and `en_US.UTF-8`.
 
+### Last five matches in one file
+
+Use `LC_ALL=C jutils batch rg -n 'error|warning' log :: tail -5`. To limit each hit to 200 bytes, add `:: cut -c1-200` before or after tail. In `jutils_read` or JCore send `["preview","rg","200","-n","tail","5","error|warning","log"]`. Choose 1 to 128 hits in file order. The reader checks through EOF and keeps a bounded set of matches.
+
+On a warm 64 MiB log where every 64-byte line matched, a fresh process took **8.68 ms**, down from 1,178.01 ms. Peak memory fell from 156.44 to 3.38 MiB. The previous build passed all numbered hits to a pipeline. Ripgrep with GNU tail took 95.27 ms. On a 4 KiB file macOS awk won at 1.72 ms versus 2.34 ms for JUtils.
+
+On a cold 4 MiB file with 512-byte lines, 30 readers clipping each hit finished in **12.42 ms**, down from 15.29 ms. With 30 warm MCP clients and a 128 KiB log, returning five hits took 1.40 ms and 476 bytes per client. Returning all 2,048 hits took 2.60 ms and 144,422 bytes. [Commands and paired results](bench/README.md#last-matching-lines).
+
 ### Clip numbered hits while searching
 
 Use `LC_ALL=C jutils batch rg -n 'error|warning' log :: cut -c1-200 :: head -5` to see up to 200 bytes from the first five hits. In `jutils_read` or JCore use `["preview","rg","200","-n","-m","5","error|warning","log"]`. The number and colon count toward the limit. Omit `"-m","5"` to get every hit. A split UTF-8 character can return `out_hex`.

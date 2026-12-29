@@ -627,6 +627,29 @@ fn a_tree_search_keeps_its_place_in_a_file() {
 }
 
 #[test]
+fn last_matches_preview_avoids_delegating_when_numbered_hits_exceed_eight_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("log"), b"hit\n".repeat(1 << 20)).unwrap();
+    for suffix in ["tail -2 :: cut -c1-9", "cut -c1-9 :: tail -n 2"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root)
+            .env("LC_ALL", "C")
+            .args(["batch", "rg", "-n", "^hit$", "log", "::"])
+            .args(suffix.split(' '))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, b"1048575:h\n1048576:h\n");
+    }
+}
+
+#[test]
 fn five_clipped_hits_in_an_eight_mib_log_do_not_report_a_miss() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

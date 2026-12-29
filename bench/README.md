@@ -21,6 +21,58 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Last matching lines
+
+Compare with the native JUtils executables from `6e3ce3a` in `$OLD`. Build this revision with `cargo build --release --locked`. Put ripgrep on PATH. The run used ripgrep 16, macOS grep, tail, cut and awk, plus mawk 1.3.4 (20261228), GNU coreutils 9.13 and uutils coreutils 0.13.0. Put `mawk`, `gtail`, `gcut`, `uu-tail` and `uu-cut` on PATH to include them.
+
+```sh
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --alternatives --native --seed 296061 --rounds 17
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut tail-cut --alternatives --row-bytes 512 --native --seed 296062 --rounds 15
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" target/release/jutils-agent --rg-tail --seed 296033 --rounds 41
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --alternatives --native --large-mib 8 --clients 1 --seed 296064 --rounds 21
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut cut-tail --row-bytes 512 --alternatives --cold --native --seed 296065 --rounds 13
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --late --native --seed 296066 --rounds 17
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut cut-tail --row-bytes 512 --unicode --locale en_US.UTF-8 --alternatives --native --seed 296067 --rounds 15
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --alternatives --native --large-mib 64 --clients 1 --seed 296069 --rounds 7
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --alternatives --clients 1 10 30 --seed 296040 --rounds 57
+```
+
+The CLI searches one file for `needle|other` with `-n`. A dense 64-byte row is `needle `, 56 copies of `x` and a newline. Every row matches except in the `--late` run, a literal search with five hits at EOF. `--rg-tail` returns five whole hits. `tail-cut` selects five before clipping to 200 columns. `cut-tail` clips all hits first. The external pipelines put tail first to avoid unnecessary work. Awk and mawk save the last five rows and line numbers and format just those hits. The ripgrep pipelines try macOS, GNU and uutils tail. When clipping is enabled they also try GNU and uutils cut with macOS tail. The UTF-8 run uses character columns and excludes byte-oriented awk implementations. All runs check the exact output, each exit code and empty stderr. No start-up shell surrounds the native pipelines.
+
+Median milliseconds for the whole group on an Apple M3 Ultra, macOS 27.0.1, under shared load. Each round shuffled the commands. The CLI starts a fresh process per client. Except where marked, files were cached and the locale was C. Cold runs invalidate only the disposable 4 MiB fixture and verify zero resident pages before each group.
+
+| Input | Clients | Before | After | Wins vs before | Fastest external | External ms |
+|---|---:|---:|---:|---:|---|---:|
+| 4 KiB | 1 | 2.418 | 2.341 | 12/17 | awk | 1.723 |
+| 4 KiB | 10 | 4.771 | 4.702 | 12/17 | awk | 4.220 |
+| 4 KiB | 30 | 11.698 | 11.993 | 11/17 | awk | 11.533 |
+| 4 KiB, clip | 1 | 2.164 | 2.051 | 10/15 | awk | 1.508 |
+| 4 KiB, clip | 10 | 4.150 | 4.249 | 6/15 | awk | 3.549 |
+| 4 KiB, clip | 30 | 10.201 | 9.408 | 13/15 | awk | 8.620 |
+| 4 MiB | 1 | 6.134 | 2.888 | 17/17 | ripgrep + GNU tail | 9.277 |
+| 4 MiB | 10 | 8.676 | 5.023 | 17/17 | mawk | 11.520 |
+| 4 MiB | 30 | 18.564 | 11.290 | 17/17 | mawk | 22.217 |
+| 4 MiB, clip | 1 | 3.782 | 2.678 | 15/15 | mawk | 3.602 |
+| 4 MiB, clip | 10 | 6.303 | 4.500 | 15/15 | mawk | 5.428 |
+| 4 MiB, clip | 30 | 15.979 | 11.659 | 14/15 | mawk | 11.978 |
+| 4 MiB, cold clip | 1 | 5.573 | 4.009 | 10/13 | mawk | 5.242 |
+| 4 MiB, cold clip | 10 | 7.558 | 5.224 | 11/13 | mawk | 7.729 |
+| 4 MiB, cold clip | 30 | 15.290 | 12.419 | 12/13 | mawk | 14.409 |
+| 4 MiB, five hits at EOF | 1 | 3.175 | 3.077 | 13/17 | ripgrep | 3.900 |
+| 4 MiB, five hits at EOF | 10 | 6.115 | 5.685 | 13/17 | mawk | 7.072 |
+| 4 MiB, five hits at EOF | 30 | 13.364 | 12.768 | 11/17 | mawk | 15.522 |
+| 4 MiB, UTF-8 clip | 1 | 11.559 | 3.740 | 15/15 | ripgrep + GNU tail | 7.271 |
+| 4 MiB, UTF-8 clip | 10 | 15.130 | 6.303 | 15/15 | ripgrep + uutils tail | 22.076 |
+| 4 MiB, UTF-8 clip | 30 | 28.294 | 13.319 | 15/15 | ripgrep + uutils tail | 48.757 |
+| 8 MiB | 1 | 150.722 | 3.370 | 21/21 | ripgrep + GNU tail | 14.943 |
+| 64 MiB | 1 | 1178.013 | 8.684 | 7/7 | ripgrep + GNU tail | 95.266 |
+
+The 64 MiB file has 1,048,576 matching rows. Formatting every hit used to exceed the 8 MiB intermediate limit, sending the search through a pipe. The new filter scans through EOF and formats only the requested rows. Median CPU time fell from 1,280.43 to 8.01 ms and peak RSS from 156.44 to 3.38 MiB. For each pipeline we sum CPU time and report the largest process RSS from `wait4`. Ripgrep took 1,124.21 ms with macOS tail, 95.27 ms with GNU tail and 98.35 ms with uutils tail. The five-row mawk program took 113.13 ms. The CLI uses this optimized search through 64 MiB. Larger files can use an external pipeline.
+
+On the 4 MiB file, both JUtils builds stayed in process. Peak RSS with one reader fell from 18.16 to 3.38 MiB. In the separate 57-round comparison, the new build won 57, 57 and 56 trials for 1, 10 and 30 readers. At 4 KiB it won 30, 31 and 30 trials, too close to call. The macOS awk command won all 17 single-reader comparisons on 4 KiB against the new CLI.
+
+The MCP comparison used 41 shuffled rounds on warm connections and `en_US.UTF-8`. It checks the full output and the selected suffix separately. With 30 clients searching a 128 KiB log for a numbered literal, all 2,048 rows took 2.616 ms before and 2.599 ms after. The new last-five request took 1.404 ms. Each JSON-RPC reply fell from 144,422 to 476 bytes. The full 4 MiB result would exceed the worker limit, so only the preview ran at that size. It took 0.600, 1.551 and 4.046 ms for 1, 10 and 30 clients respectively.
+
 ## Clipping numbered hits
 
 Keep signed `jutils` and `jutils-agent` from `081c3e6` in `$OLD` and build this revision with `cargo build --release --locked`. Put ripgrep on PATH. The comparisons here used ripgrep 16, macOS grep, cut and awk, plus GNU `gcut` 9.13, `uu-cut` 0.13.0 and mawk 1.3.4 (20261228). The harness includes the last three if available.

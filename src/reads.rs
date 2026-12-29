@@ -108,9 +108,9 @@ fn clipped(
         let code = match filter {
             ["head", args @ ..] if !args.contains(&"::") => {
                 let n = filters::head_count(args)?;
-                records::rg_preview(query, path, n, None, out)?.ok()?
+                records::rg_preview(query, path, records::RgHits::First(n), None, out)?.ok()?
             }
-            _ => filters::rg_columns(query, path, filter, c, out)?,
+            _ => filters::rg_filtered(query, path, filter, c, out)?,
         };
         return (code == 0).then_some(());
     }
@@ -279,14 +279,56 @@ fn oversized_numbered_grep_delegates_before_reading_the_entire_file() {
     assert_eq!(io::read_to_string(log.take(3)).unwrap(), "hit");
 }
 
+#[cfg(test)]
+fn preview_in(dir: &Path) -> impl Fn(&str, bool, usize) -> Option<(u8, Vec<u8>)> + '_ {
+    move |line, c, limit| {
+        let argv: Vec<_> = line.split(' ').collect();
+        read_limited(dir, &argv, c, &mut None, limit)
+    }
+}
+
+#[test]
+fn last_matches_preview_keeps_order_and_honors_the_final_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = b"skip\nice\n".to_vec();
+    log.extend(vec![b'x'; (128 << 10) - log.len() - 1]);
+    log.extend_from_slice("ice\nété ice\nskip\nfinal".as_bytes());
+    fs::write(dir.path().join("log"), &log).unwrap();
+    let run = preview_in(dir.path());
+    let suffix = "jutils batch rg -n ice|final log :: tail -3 :: cut -c1-4";
+    let first = "jutils batch rg -n ice|final log :: cut -c1-4 :: tail -n 3";
+    for line in [suffix, first] {
+        assert_eq!(run(line, true, 15), Some((0, "3:xx\n4:é\n6:fi\n".into())));
+        assert_eq!(run(line, false, 16), Some((0, "3:xx\n4:ét\n6:fi\n".into())));
+        assert_eq!(run(line, false, 15), None);
+    }
+    let bare = "jutils batch rg ice|final log :: tail -2";
+    assert_eq!(run(bare, true, 16), Some((0, "été ice\nfinal\n".into())));
+    for tail in ["+1", "-0", "-010", "-129", "-f", "-c4"] {
+        let cmd = format!("jutils batch rg -nF ice log :: tail {tail}");
+        assert_eq!(run(&cmd, true, 100), None, "{tail}");
+    }
+    log[0] = 0;
+    fs::write(dir.path().join("log"), log).unwrap();
+    assert_eq!(run(suffix, true, 15), None);
+    let mut sparse = b"ice\n".to_vec();
+    sparse.extend(b"x\n".repeat(70_000));
+    sparse.extend_from_slice(b"ice\nice\n");
+    sparse.extend(b"x\n".repeat(4096));
+    sparse.extend_from_slice(b"ice");
+    fs::write(dir.path().join("log"), sparse).unwrap();
+    let gaps = "jutils batch rg -n ^ice$ log :: tail -3";
+    assert_eq!(
+        run(gaps, true, 30),
+        Some((0, b"70002:ice\n70003:ice\n74100:ice\n".to_vec()))
+    );
+}
+
 #[test]
 fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("log"), "skip\néclair\nfinal").unwrap();
-    let preview = |line: &str, c, limit| {
-        let argv: Vec<_> = line.split(' ').collect();
-        read_limited(dir.path(), &argv, c, &mut None, limit)
-    };
+    let preview = preview_in(dir.path());
     let line = "jutils batch tail -2 log :: cut -c1-2";
     assert_eq!(preview(line, true, 6), Some((0, "é\nfi\n".into())));
     assert_eq!(preview(line, false, 7), Some((0, "éc\nfi\n".into())));

@@ -165,18 +165,20 @@ impl Session {
                         && tree::rg_path(path)
                         && env::var_os("RIPGREP_CONFIG_PATH").is_none() =>
                 {
-                    let limit = match count {
-                        [] => Some(usize::MAX),
-                        ["-m", n] if !n.starts_with('0') => files::number(n),
+                    use records::RgHits::{First, Last};
+                    let hits = match count {
+                        [] => Some(First(usize::MAX)),
+                        ["-m", n] if !n.starts_with('0') => files::number(n).map(First),
+                        ["tail", n] if !n.starts_with('0') => files::number(n).map(Last),
                         _ => None,
                     };
-                    files::number(bytes).zip(limit).and_then(|(width, limit)| {
+                    files::number(bytes).zip(hits).and_then(|(width, hits)| {
                         let cut = records::RgCut {
                             width,
                             bytes: true,
                             check_rest: false,
                         };
-                        records::rg_preview(&[flag, needle], path, limit, Some(cut), out)
+                        records::rg_preview(&[flag, needle], path, hits, Some(cut), out)
                     })
                 }
                 _ => None,
