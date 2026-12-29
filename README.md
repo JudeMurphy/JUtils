@@ -29,6 +29,8 @@ With a matching [JBash](https://github.com/JudeMurphy/JBash) build, a batch can 
 LC_ALL=C jutils batch grep -nF "fn main" src/main.rs :: head -n 2 ::: cat README.md :: tail -n 3
 ```
 
+For wide log lines, try `LC_ALL=C jutils batch tail -5 log :: cut -c1-20`. In a test with 30 clients, each batch repeated that preview four times on four 2 MiB lines. Median peak RSS per client fell from **41.55 to 3.45 MiB**, a 12× reduction. Median time for the group fell from **46.06 to 39.24 ms**, with 31 wins in 31 pairs. A 4 KiB file showed no clear timing gain. [Reproduce the measurement](docs/guide.md#wide-log-benchmark).
+
 These commands combine several steps.
 
 ```sh

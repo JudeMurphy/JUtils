@@ -274,43 +274,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         ("wc", ["-l"]) if fs::metadata("/dev/fd/0").ok()?.is_file() => {
             Some(count(io::stdin().lock(), "-l", None, out))
         }
-        ("head" | "tail", [short, path]) => {
-            let n = short.strip_prefix('-')?;
-            if n.starts_with('0') {
-                return None;
-            }
-            Some(lines(
-                &mut regular(path)?,
-                tool == "tail",
-                1,
-                number(n)?,
-                out,
-            ))
-        }
-        ("head" | "tail", [path]) => Some(lines(&mut regular(path)?, tool == "tail", 1, 10, out)),
-        // BSD tail interprets a leading zero as octal.
-        ("tail", ["-n" | "-c", n, _]) if n.starts_with('0') => None,
-        ("head" | "tail", ["-c", n, path]) => {
-            let bytes = number(n)? as u64;
-            let mut f = regular(path)?;
-            Some(
-                if tool == "tail" {
-                    f.seek(SeekFrom::End(0))
-                        .and_then(|len| f.seek(SeekFrom::Start(len.saturating_sub(bytes))))
-                        .and_then(|_| io::copy(&mut f, out))
-                } else {
-                    io::copy(&mut f.take(bytes), out)
-                }
-                .map(|_| 0),
-            )
-        }
-        ("head" | "tail", ["-n", n, path]) => Some(lines(
-            &mut regular(path)?,
-            tool == "tail",
-            1,
-            number(n)?,
-            out,
-        )),
+        ("head" | "tail", _) => excerpt(tool == "tail", args, out),
         ("sed", ["-n", scripts @ .., path])
             if scripts.first() == Some(&"-e")
                 || scripts.first().is_some_and(|s| s.contains(';')) =>
@@ -743,19 +707,35 @@ fn sed_range_reads_one_block_then_checks_eof() {
     }
 }
 
-fn lines(
-    f: &mut File,
-    tail: bool,
-    start: usize,
-    end: usize,
-    out: &mut impl Write,
-) -> io::Result<u8> {
+pub(crate) fn excerpt(tail: bool, args: &[&str], out: &mut impl Write) -> Outcome {
+    let (&path, flags) = args.split_last()?;
+    let end = match flags {
+        [] => 10,
+        // BSD tail interprets a leading zero as octal.
+        ["-n" | "-c", n] if tail && n.starts_with('0') => return None,
+        ["-c", n] => {
+            let bytes = number(n)? as u64;
+            let mut f = regular(path)?;
+            let copied = if tail {
+                f.seek(SeekFrom::End(0))
+                    .and_then(|len| f.seek(SeekFrom::Start(len.saturating_sub(bytes))))
+                    .and_then(|_| io::copy(&mut f, out))
+            } else {
+                io::copy(&mut f.take(bytes), out)
+            };
+            return Some(copied.map(|_| 0));
+        }
+        ["-n", n] => number(n)?,
+        [short] if !short.starts_with("-0") => number(short.strip_prefix('-')?)?,
+        _ => return None,
+    };
+    let f = &mut regular(path)?;
     // For short excerpts, avoid reading 128 KiB just to return a few lines.
-    if end <= 128 {
-        window(f, tail, start, end, out, &mut [0; 8192])
+    Some(if end <= 128 {
+        window(f, tail, 1, end, out, &mut [0; 8192])
     } else {
-        window(f, tail, start, end, out, &mut [0; BLOCK])
-    }
+        window(f, tail, 1, end, out, &mut [0; BLOCK])
+    })
 }
 
 // Skip whole blocks in bulk. If both ends are known, walk from the closer one.

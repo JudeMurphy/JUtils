@@ -81,6 +81,15 @@ pub fn read_limited(
     Some((code, out.0))
 }
 
+/// Apply an already resolved cut stage to a regular head or tail input.
+pub fn preview(cwd: &Path, source: &[&str], filter: &[&str], c: bool) -> Option<Vec<u8>> {
+    let (&name, flags) = source.split_last()?;
+    let path = input(cwd, name)?;
+    let mut words = flags.to_vec();
+    words.push(path.to_str()?);
+    filters::preview(&words, filter, c)
+}
+
 fn clipped(
     cwd: &Path,
     source: &[&str],
@@ -89,6 +98,9 @@ fn clipped(
     out: &mut Buffer,
 ) -> Option<()> {
     use std::io::Write;
+    if filter.first() == Some(&"cut") {
+        return out.write_all(&preview(cwd, source, filter, c)?).ok();
+    }
     let mut text = Buffer::default();
     if !matches!(filter.first(), Some(&"head" | &"tail")) || filter.contains(&"::") {
         return None;
@@ -249,6 +261,41 @@ fn oversized_numbered_grep_delegates_before_reading_the_entire_file() {
     assert!(log.stream_position().unwrap() < size as u64);
     log.rewind().unwrap();
     assert_eq!(io::read_to_string(log.take(3)).unwrap(), "hit");
+}
+
+#[test]
+fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("log"), "skip\néclair\nfinal").unwrap();
+    let preview = |line: &str, c, limit| {
+        let argv: Vec<_> = line.split(' ').collect();
+        read_limited(dir.path(), &argv, c, &mut None, limit)
+    };
+    let line = "jutils batch tail -2 log :: cut -c1-2";
+    assert_eq!(preview(line, true, 6), Some((0, "é\nfi\n".into())));
+    assert_eq!(preview(line, false, 7), Some((0, "éc\nfi\n".into())));
+    assert_eq!(preview(line, false, 6), None);
+    let wide = format!("{}\na\n\nbc", "x".repeat(8191));
+    fs::write(dir.path().join("wide"), wide).unwrap();
+    for tool in ["head", "tail"] {
+        let cmd = format!("jutils batch {tool} -4 wide :: cut -c1-2");
+        assert_eq!(preview(&cmd, true, 9), Some((0, b"xx\na\n\nbc\n".to_vec())));
+    }
+    fs::write(dir.path().join("wide"), format!("{}é", "x".repeat(8191))).unwrap();
+    assert_eq!(preview("jutils batch head -1 wide :: cut -c1-2", false, 9), None);
+    for stage in [
+        "tail -n 02 log :: cut -c1-2",
+        "tail -2 log :: cut -c1-2 log",
+        "tail -2 log :: cut -c1-0",
+        "tail -2 log :: cut -c1-2 ::",
+        "tail -2 log :: cut -c1-2 ::: cat missing",
+    ] {
+        assert_eq!(
+            preview(&format!("jutils batch {stage}"), true, 64),
+            None,
+            "{stage}"
+        );
+    }
 }
 
 #[cfg(test)]

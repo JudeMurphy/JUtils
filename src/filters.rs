@@ -50,6 +50,70 @@ fn a_partial_tail_block_does_not_double_the_output_allocation() {
     assert!(out.0.capacity() <= 1 << 20, "{}", out.0.capacity());
 }
 
+/// Keep only the requested prefix as head or tail produces blocks. A failed
+/// validation discards the private buffer before the caller delegates.
+pub(crate) fn preview(source: &[&str], filter: &[&str], c: bool) -> Option<Vec<u8>> {
+    let [tool @ ("head" | "tail"), args @ ..] = source else {
+        return None;
+    };
+    let ["cut", flag] = filter else { return None };
+    let width = files::number(flag.strip_prefix("-c1-")?)?;
+    let mut cut = Prefix {
+        out: Buffer::default(),
+        width,
+        left: width,
+        c,
+    };
+    files::excerpt(*tool == "tail", args, &mut cut)?.ok()?;
+    // BSD cut adds a newline at EOF only after reaching the last column.
+    if cut.left == 0 {
+        cut.out.write_all(b"\n").ok()?;
+    }
+    Some(cut.out.0)
+}
+
+struct Prefix {
+    out: Buffer,
+    width: usize,
+    left: usize,
+    c: bool,
+}
+
+impl Write for Prefix {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let ascii = self.c || bytes.is_ascii();
+        if !self.c && memchr::memchr(0, bytes).is_some() {
+            return Err(io::Error::other("delegate binary input"));
+        }
+        for row in records::split(bytes) {
+            let line = records::body(row);
+            let (take, columns) = if ascii {
+                let n = self.left.min(line.len());
+                (n, n)
+            } else {
+                // A multibyte character crossing a block boundary needs the regular reader.
+                let text = std::str::from_utf8(line).map_err(io::Error::other)?;
+                let end = text
+                    .char_indices()
+                    .nth(self.left)
+                    .map_or(line.len(), |(i, _)| i);
+                (end, text[..end].chars().count())
+            };
+            self.out.write_all(&line[..take])?;
+            self.left -= columns;
+            if row.len() != line.len() {
+                self.out.write_all(b"\n")?;
+                self.left = self.width;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Only for a batch. A shell pipe can terminate its writer early.
 pub(crate) fn head<'a>(args: &[&str], text: &'a [u8]) -> Option<&'a [u8]> {
     let count = match args {

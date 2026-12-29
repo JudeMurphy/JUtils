@@ -307,7 +307,7 @@ In UTF-8 locales, optimized pipeline searches require valid UTF-8 text of at mos
 
 In a batch, a chain with `::` runs in one process as long as each stage is one JUtils reads itself: `head` and `tail` with a line count, `cut -c`, `-b` or `-d -f`, `sed -n` with line or pattern ranges, `grep` and `rg` without files, `sort` with `-n`, `-r` or `-u`, `uniq`, `uniq -c`, `rev`, simple forms of `tr`, `wc -l` and `cat`. The chain can begin with any read of a batch, also `sort FILE`, `uniq FILE` or `sed -n '/a/,/b/p' FILE`. The first stage that needs another program, and every stage after it, gets the text through a pipe. A search of a folder with `head` after it starts its programs, so that `head` can stop the search. So does text over 8 MiB, and in a UTF-8 locale text that is not valid UTF-8. The output is the same either way.
 
-For a short view of long records, use `LC_ALL=C jutils batch tail -5 build.log :: cut -c1-200`. A short tail starts with 8 KiB and grows its reads up to 128 KiB only when it needs earlier blocks. The filter takes the selected columns from the buffered lines. In the C locale each byte counts as a character. Keep your UTF-8 locale for character positions. With `jutils_read`, send `["tail", "-n", "5", "build.log"]` for small rows. The `::` syntax belongs to the CLI.
+For a short view of long records, use `LC_ALL=C jutils batch tail -5 build.log :: cut -c1-200`. A short tail starts with 8 KiB and grows its reads up to 128 KiB only when it needs earlier blocks. When a single `head` or `tail` feeds `:: cut -c1-N`, the reader keeps the prefix across blocks and discards the remaining columns as it reads. If a UTF-8 character straddles a block boundary, the regular path handles the whole stage before any output is committed. In the C locale each byte counts as a character. Keep your UTF-8 locale for character positions. With `jutils_read`, send `["tail", "-n", "5", "build.log"]` for small rows. The `::` syntax belongs to the CLI.
 
 ### Git and agents
 
@@ -453,3 +453,14 @@ The [test](../tests/mac_suite.rs) opens a temporary copy of JTerm with isolated 
   <a href="https://github.com/JudeMurphy/JBash">JBash</a> ·
   <strong>JUtils</strong>
 </p>
+
+### Wide log benchmark
+
+Use the [shared JBash harness](https://github.com/JudeMurphy/JBash/blob/main/bench/head.py) on macOS. BEFORE and AFTER are JUtils executable paths. The baseline is 4072eef. The Mac was an M3 Ultra running macOS 27. Files were cached. Each process ran one or four tail and cut stages in a batch under LC_ALL=C. Output bytes, stderr and status were checked in every round.
+
+```sh
+python3 -I bench/head.py BEFORE AFTER --utilities --paired-only --rounds 31 --seed 291121
+python3 -I bench/head.py BEFORE AFTER --utilities --rounds 3 --seed 291111
+```
+
+With four previews of 8 MiB each, 1, 10 and 30 clients went from 9.41 to 6.69 ms, 20.00 to 15.11 ms and 46.06 to 39.24 ms. Times span first launch through last completion. Peak RSS is the median of the per-wave median process peaks. A separate three-round run compared the same output through native macOS pipelines. With 30 clients, JUtils took 41.48 ms and the fastest shell, Dash, took 1,357.29 ms. The three-round control was noisy, including a 59.90 ms JUtils median for one client. Use the longer paired run for before and after comparisons.

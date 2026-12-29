@@ -37,6 +37,11 @@ strip = true
 rand_mt = { version = "6.1", default-features = false }
 wait-timeout = "0.2"
 
+# Exercise the reader embedded by JBash with its own path and size guards.
+[[test]]
+name = "embedded_reads"
+path = "src/reads.rs"
+
 [[example]]
 name = "benchmark"
 path = "bench/main.rs"

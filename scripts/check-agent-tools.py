@@ -65,6 +65,15 @@ def check_mcp():
         context = json.loads(result["content"][0]["text"])
         require(context.get("snippets") and context["definitions"] and context["callers"],
                 "Missing code context. Update jutils-agent.")
+    # The launcher must forward MCP frames without the job runner's headings.
+    tail = request(4, "tools/call", name="jutils_read",
+                   arguments={"reads": [["tail", "-1", "one.py"]]})
+    hello, reply = frames("jterm-exec", str(bin_dir / "jutils-agent"), "--mcp", "--root",
+                          str(Path.cwd()), requests=[*messages[:2], tail])
+    result = reply.get("result", {})
+    require(hello.get("id") == 1 and reply.get("id") == 4 and result and not result.get("isError")
+            and json.loads(result["content"][0]["text"]) == [{"status": 0, "out": "    return 1\n"}],
+            "JTerm MCP tail read failed")
     index = context["index"]
     require(index["reused"] == 2 and index["rescanned"] == index["parsed"] == 0,
             "Second lookup did not reuse both files")
@@ -98,7 +107,8 @@ def main():
             Path("two.py").write_text("probe()\n")
             require(run("jutils", "batch", "head", "-n", "1", "two.py", ":::", "cat", "two.py")
                     == "probe()\nprobe()\n", "JUtils batch failed")
-            run("jterm-exec", "/usr/bin/true")
+            require(run("jbash", "-c", "LC_ALL=C ~/.local/bin/jutils batch tail -1 one.py :: cut -c1-7")
+                    == "    ret\n", "JBash and JUtils preview failed")
             check_reads()
             check_mcp()
         finally:

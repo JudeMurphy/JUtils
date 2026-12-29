@@ -617,6 +617,12 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     }
     // This process answers as many stages as it can, from the first one on.
     let known = (c || records::verified_utf8_locale()) && !ends_early(&parts);
+    if known
+        && let [source, filter] = parts.as_slice()
+        && let Some(bytes) = filters::preview(source, filter, c)
+    {
+        return Some(out.write_all(&bytes).map(|()| 0));
+    }
     let mut notes = String::new();
     let mut code = 0;
     let mut text: Option<Vec<u8>> = None;
