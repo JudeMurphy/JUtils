@@ -88,6 +88,16 @@ The worker accepts up to 128 reads per 64 KiB line including the newline. Each r
 
 For one file, use `-F` without numbers or `-nF` or `-Fn` with them. Use `-n` with a simple pattern such as `error|warning` or `^warning`. The worker rejects unsupported expressions without running another program. Follow the flag with `"-m"` and a decimal limit from 1 through 2147483647, then a nonempty ASCII literal or pattern (up to 128 bytes) and path. The limit counts matching lines, including an unterminated final line. A miss returns status 1 and empty output. The reader checks the remaining input even after reaching the limit. A later NUL, a record over 32 MiB or a reply over 256 KiB fails the read without partial output. The same syntax works in JBash session reads and JTerm read jobs with a matching JCore library.
 
+For long records, request a byte preview in `jutils_read`, a worker or JCore.
+
+```json
+{"reads":[["preview","head","3","80","build.log"],["preview","tail","5","200","build.log"]]}
+```
+
+Each read takes an end of the file, a line count, a byte limit per line and one physical relative path. Supply both counts as positive decimal strings through 2147483647 without leading zeros. The worker applies the 256 KiB reply limit to the selected bytes including line endings. An oversized result returns status 2 with no partial data. The preview uses the same file checks as `head` and `tail`, and runs no programs.
+
+The result matches a C-locale `head` or `tail` piped to macOS `cut -c1-N`. A final line without a newline gets one only if it reaches the requested width. A byte boundary can split a UTF-8 character. Decode `out_hex` for non-UTF-8 results. To keep the complete input lines, request `head` or `tail` directly.
+
 Named-file operations use the supported [Rust forms](guide.md#compatibility) of `head`, `tail`, `cat`, `nl`, `sed`, `grep`, `rg`, `wc`, `cut`, `awk`, `sort`, `uniq` and `diff`. Lexical `basename` and `dirname` are available too. Use relative physical paths. The worker rejects absolute file operands, parent traversal and symlinks in any component of a file read. It does not interpret shell strings, run arbitrary awk programs or read file data from stdin.
 
 ### Repository index

@@ -151,6 +151,16 @@ impl Session {
                 };
             }
             "index" => Some(self.index.run(args, out)),
+            "preview" => match args {
+                [end @ ("head" | "tail"), lines, bytes, path]
+                    if !lines.starts_with('0') && !bytes.starts_with('0') =>
+                {
+                    files::number(bytes).and_then(|width| {
+                        files::preview(*end == "tail", &["-n", lines, path], width, true, out)
+                    })
+                }
+                _ => None,
+            },
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol
             "grep" | "rg" | "head" | "tail" | "sed" | "cut" | "cat" | "awk" | "nl" | "diff"
             | "rev" | "comm" | "ls" | "shasum" | "wc" | "sort" | "uniq" | "basename"

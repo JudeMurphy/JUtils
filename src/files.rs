@@ -425,8 +425,13 @@ fn disk_bytes_read() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn file_read_ahead(file: &File, size: u64) -> impl FnMut(usize) + '_ {
+    disk_read_ahead(file, size, false)
+}
+
+#[cfg(target_os = "macos")]
+fn disk_read_ahead(file: &File, size: u64, backward: bool) -> impl FnMut(usize) + '_ {
     use std::os::fd::AsRawFd;
-    range_read_ahead(size, disk_bytes_read, move |hint| {
+    range_read_ahead(size, backward, disk_bytes_read, move |hint| {
         // SAFETY: file and hint outlive fcntl. No hint replaces a read.
         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const hint) >= 0 }
     })
@@ -435,27 +440,29 @@ pub(crate) fn file_read_ahead(file: &File, size: u64) -> impl FnMut(usize) + '_ 
 #[cfg(target_os = "macos")]
 fn range_read_ahead(
     size: u64,
+    backward: bool,
     mut disk: impl FnMut() -> Option<u64>,
     mut advise: impl FnMut(libc::radvisory) -> bool,
 ) -> impl FnMut(usize) {
     let before = if size >= 1 << 20 { disk() } else { None };
+    let window = if backward { 1 << 20 } else { 16 << 20 };
     let (mut offset, mut end) = (0, 0);
     move |read| {
         let Some(start) = before else { return };
         offset += read as u64;
-        if end == size || offset >= size || offset + (8 << 20) < end {
+        if end == size || offset >= size || offset + window / 2 < end {
             return;
         }
         if end == 0 && disk().is_none_or(|now| now <= start) {
             end = size;
             return;
         }
-        // Refill halfway through so faster readers needn't wait at the boundary.
-        // An invalid record can stop the scan, so stay within 16 MiB of it.
+        // A tail can stop after any block. Don't prefetch more than we've consumed.
         let from = end.max(offset);
-        let next = size.min(offset + (16 << 20));
+        let ahead = if backward { window.min(offset) } else { window };
+        let next = size.min(offset + ahead);
         let ok = advise(libc::radvisory {
-            ra_offset: from as libc::off_t,
+            ra_offset: (if backward { size - next } else { from }) as libc::off_t,
             ra_count: (next - from) as i32,
         });
         end = if ok { next } else { size };
@@ -788,12 +795,13 @@ fn print_range(input: impl Read, start: usize, end: usize, out: &mut impl Write)
 #[test]
 fn shared_cold_ranges_request_one_bounded_read_ahead() {
     // Replay the two counter samples without depending on a real cache miss.
-    let scan = |mib: u64, samples: &[Option<u64>], supported| {
+    let run = |mib: u64, samples: &[Option<u64>], supported, backward| {
         let size = mib << 20;
         let mut calls = Vec::new();
         let mut samples = samples.iter().copied();
         let mut advance = range_read_ahead(
             size,
+            backward,
             || samples.next().unwrap(),
             |hint| {
                 calls.push((hint.ra_offset, hint.ra_count));
@@ -808,6 +816,15 @@ fn shared_cold_ranges_request_one_bounded_read_ahead() {
     };
     let first = BLOCK as i64;
     let cold = [Some(8192), Some(8192 + BLOCK as u64)];
+    let scan = |size, samples, supported| run(size, samples, supported, false);
+    let back = run(4, &cold, true, true);
+    assert_eq!(back[0], ((4 << 20) - 2 * first, BLOCK as i32));
+    assert_eq!(back.last().unwrap().0, 0);
+    for pair in back.windows(2) {
+        assert_eq!(pair[0].0, pair[1].0 + i64::from(pair[1].1));
+        assert!(pair[1].1 > 0 && pair[1].1 <= 1 << 20);
+    }
+    assert!(run(4, &[Some(0), Some(0)], true, true).is_empty());
     assert_eq!(scan(4, &cold, true), [(first, (4 << 20) - BLOCK as i32)]);
     // Thirty readers of a warm log can delay the first block without any disk I/O.
     assert!(scan(48, &[Some(8192), Some(8192)], true).is_empty());
@@ -881,6 +898,99 @@ pub(crate) fn excerpt_lines(tail: bool, flags: &[&str]) -> Option<usize> {
     }
 }
 
+pub(crate) fn preview(
+    tail: bool,
+    args: &[&str],
+    width: usize,
+    c: bool,
+    out: &mut impl Write,
+) -> Outcome {
+    if tail
+        && c
+        && width <= SHORT_PREFIX
+        && let Some((&path, flags)) = args.split_last()
+        && let Some(lines @ 1..=128) = excerpt_lines(true, flags)
+    {
+        use std::os::unix::fs::FileExt;
+        let (file, meta) = regular_info(path)?;
+        #[cfg(target_os = "macos")]
+        let mut advice = None;
+        #[cfg(target_os = "macos")]
+        let mut pending = 0;
+        let read = |buf: &mut [u8], pos, wide| {
+            #[cfg(target_os = "macos")]
+            if buf.len() == BLOCK {
+                let advance =
+                    advice.get_or_insert_with(|| disk_read_ahead(&file, pos + BLOCK as u64, true));
+                if wide {
+                    advance(pending);
+                    pending = 0;
+                }
+                pending += BLOCK;
+            }
+            file.read_exact_at(buf, pos)
+        };
+        let result = tail_columns(meta.len(), read, lines, width, out);
+        return crate::diff::unchanged(&file, &meta).then_some(result);
+    }
+    let mut cut = Prefix {
+        out,
+        width,
+        left: width,
+        c,
+    };
+    let status = excerpt(tail, args, &mut cut)?;
+    // BSD cut adds a newline at EOF only after reaching the last column.
+    Some(status.and_then(|code| {
+        if cut.left == 0 {
+            cut.out.write_all(b"\n")?;
+        }
+        Ok(code)
+    }))
+}
+
+struct Prefix<'a, W> {
+    out: &'a mut W,
+    width: usize,
+    left: usize,
+    c: bool,
+}
+
+impl<W: Write> Write for Prefix<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let ascii = self.c || bytes.is_ascii();
+        if !self.c && memchr::memchr(0, bytes).is_some() {
+            return Err(io::Error::other("delegate binary input"));
+        }
+        for row in records::split(bytes) {
+            let line = records::body(row);
+            let (take, columns) = if ascii {
+                let n = self.left.min(line.len());
+                (n, n)
+            } else {
+                // A multibyte character crossing a block boundary needs the regular reader.
+                let text = std::str::from_utf8(line).map_err(io::Error::other)?;
+                let end = text
+                    .char_indices()
+                    .nth(self.left)
+                    .map_or(line.len(), |(i, _)| i);
+                (end, text[..end].chars().count())
+            };
+            self.out.write_all(&line[..take])?;
+            self.left -= columns;
+            if row.len() != line.len() {
+                self.out.write_all(b"\n")?;
+                self.left = self.width;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn excerpt(tail: bool, args: &[&str], out: &mut impl Write) -> Outcome {
     let (&path, flags) = args.split_last()?;
     if let ["-c", n] = flags {
@@ -930,6 +1040,36 @@ fn tail_offset(block: &[u8], left: &mut usize) -> Option<usize> {
     None
 }
 
+// Start at EOF. Ordinary tail reuses the final buffer when streaming the rest.
+fn backward_blocks(
+    len: u64,
+    align: bool,
+    mut read: impl FnMut(&mut [u8], u64) -> io::Result<()>,
+    buf: &mut [u8],
+    mut visit: impl FnMut(&[u8], bool, bool) -> io::Result<bool>,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut pos = len;
+    let mut wide = None;
+    while pos > 0 {
+        // Grow only when the suffix spans more than one block.
+        let width = wide.as_ref().map_or(buf.len(), Vec::len);
+        if pos < len && width < BLOCK && pos > width as u64 {
+            // Grow the second preview read to a page boundary. Rounding down
+            // can miss the newline just before a page-sized suffix.
+            let extra = if align { pos as usize % 16384 } else { 0 };
+            wide = Some(vec![0; (width * 4 + extra).min(BLOCK).min(pos as usize)]);
+        }
+        let buf = wide.as_deref_mut().unwrap_or(buf);
+        let n = pos.min(buf.len() as u64) as usize;
+        pos -= n as u64;
+        read(&mut buf[..n], pos)?;
+        if visit(&buf[..n], pos == 0, pos + n as u64 == len)? {
+            break;
+        }
+    }
+    Ok(wide)
+}
+
 pub(crate) fn window(
     f: &mut (impl Read + Seek),
     tail: bool,
@@ -940,28 +1080,21 @@ pub(crate) fn window(
 ) -> io::Result<u8> {
     if tail {
         let len = f.seek(SeekFrom::End(0))?;
-        let mut pos = len;
-        let mut wide = None;
-        while pos > 0 {
-            // Grow only when the suffix spans more than one block.
-            let width = wide.as_ref().map_or(buf.len(), Vec::len);
-            if pos < len && width < BLOCK && pos > width as u64 {
-                wide = Some(vec![0; (width * 4).min(BLOCK).min(pos as usize)]);
-            }
-            let buf = wide.as_deref_mut().unwrap_or(buf);
-            let n = pos.min(buf.len() as u64) as usize;
-            pos -= n as u64;
+        let read = |buf: &mut [u8], pos| {
             f.seek(SeekFrom::Start(pos))?;
-            f.read_exact(&mut buf[..n])?;
-            if pos + n as u64 == len && buf[n - 1] == b'\n' {
+            f.read_exact(buf)
+        };
+        let mut wide = backward_blocks(len, false, read, buf, |block, first, last| {
+            if last && block.ends_with(b"\n") {
                 end += 1;
             }
-            let at = tail_offset(&buf[..n], &mut end);
-            if at.is_some() || pos == 0 {
-                out.write_all(&buf[at.unwrap_or(0)..n])?;
-                break;
+            let at = tail_offset(block, &mut end);
+            if at.is_some() || first {
+                out.write_all(&block[at.unwrap_or(0)..])?;
+                return Ok(true);
             }
-        }
+            Ok(false)
+        })?;
         scan_buffer(f, wide.as_deref_mut().unwrap_or(buf), |chunk| {
             out.write_all(chunk).map(|()| true)
         })?;
@@ -979,6 +1112,131 @@ pub(crate) fn window(
         }
     }
     Ok(0)
+}
+
+const SHORT_PREFIX: usize = 1024;
+
+fn tail_columns(
+    len: u64,
+    mut read: impl FnMut(&mut [u8], u64, bool) -> io::Result<()>,
+    mut lines: usize,
+    width: usize,
+    out: &mut impl Write,
+) -> io::Result<u8> {
+    // Fill from the right. Each noninitial block is wider than the largest prefix,
+    // so a line starting near a boundary needs bytes from only the next block.
+    let mut answer = vec![0; lines * (width + 1)];
+    let mut cursor = answer.len();
+    let mut carry = [0; SHORT_PREFIX];
+    let mut kept = 0;
+    let mut terminated = false;
+    let gap = std::cell::Cell::new(0);
+    let fetch = |buf: &mut [u8], pos| read(buf, pos, gap.get() == 2);
+    backward_blocks(len, true, fetch, &mut [0; 8192], |block, first, last| {
+        let mut end = block.len();
+        let starts = memchr_iter(b'\n', block).rev().map(|i| i + 1);
+        for start in starts.chain(first.then_some(0)) {
+            if !last || start != block.len() {
+                let here = (end - start).min(width);
+                let next = kept.min(width - here);
+                if terminated || here + next == width {
+                    cursor -= 1;
+                    answer[cursor] = b'\n';
+                }
+                cursor -= next;
+                answer[cursor..cursor + next].copy_from_slice(&carry[..next]);
+                cursor -= here;
+                answer[cursor..cursor + here].copy_from_slice(&block[start..start + here]);
+                lines -= 1;
+                if lines == 0 {
+                    return Ok(true);
+                }
+            }
+            terminated = true;
+            kept = 0;
+            end = start.saturating_sub(1);
+        }
+        // Two full blocks without a line break justify wider reads on a cold file.
+        if gap.get() < 2 && block.len() == BLOCK {
+            gap.set(if end == block.len() { gap.get() + 1 } else { 0 });
+        }
+        kept = end.min(width);
+        carry[..kept].copy_from_slice(&block[..kept]);
+        Ok(false)
+    })?;
+    out.write_all(&answer[cursor..])?;
+    Ok(0)
+}
+
+#[cfg(test)]
+#[test]
+fn preview_reads_a_multi_block_tail_once() {
+    for last in [b"".as_slice(), b"\n"] {
+        let mut log = vec![b'x'; 4 * BLOCK];
+        // The second prefix straddles the first read boundary.
+        let split = log.len() - 8192 - 2 + last.len();
+        log[split..split + 5].copy_from_slice(b"\nabcd");
+        log.extend_from_slice(last);
+        let mut input = ReadProbe {
+            data: io::Cursor::new(log),
+            ..ReadProbe::default()
+        };
+        let mut out = Vec::new();
+        let len = input.data.get_ref().len() as u64;
+        let read = |buf: &mut [u8], pos, wide| {
+            assert_eq!(wide, input.bytes >= 49152 + 2 * BLOCK);
+            if buf.len() == BLOCK {
+                assert_eq!(pos % 16384, 0);
+            }
+            input.seek(SeekFrom::Start(pos))?;
+            input.read_exact(buf)
+        };
+        tail_columns(len, read, 2, 3, &mut out).unwrap();
+        assert_eq!(out, b"xxx\nabc\n");
+        assert_eq!(input.bytes, input.data.get_ref().len());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn five_32k_lines_need_no_extra_block_to_find_the_previous_newline() {
+    let mut row = vec![b'x'; 32768];
+    *row.last_mut().unwrap() = b'\n';
+    let mut input = ReadProbe {
+        data: io::Cursor::new(row.repeat(16)),
+        ..ReadProbe::default()
+    };
+    let len = input.data.get_ref().len() as u64;
+    let mut out = Vec::new();
+    window(&mut input, true, 1, 5, &mut out, &mut [0; 8192]).unwrap();
+    assert_eq!(out, row.repeat(5));
+    assert!(input.bytes <= 208 * 1024, "{} bytes", input.bytes);
+    input.bytes = 0;
+    let read = |buf: &mut [u8], pos, _| {
+        input.seek(SeekFrom::Start(pos))?;
+        input.read_exact(buf)
+    };
+    out.clear();
+    tail_columns(len, read, 5, 3, &mut out).unwrap();
+    assert_eq!(out, b"xxx\n".repeat(5));
+    assert!(input.bytes <= 176 * 1024, "{} bytes", input.bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn frequent_breaks_keep_tail_reads_local() {
+    let mut line = vec![b'x'; BLOCK];
+    line[BLOCK - 1] = b'\n';
+    let log = line.repeat(6);
+    let read = |buf: &mut [u8], pos: u64, wide: bool| {
+        assert!(!wide);
+        let start = pos as usize;
+        buf.copy_from_slice(&log[start..start + buf.len()]);
+        Ok(())
+    };
+    let mut out = Vec::new();
+    tail_columns(log.len() as u64, read, 5, 3, &mut out).unwrap();
+    assert_eq!(out, b"xxx\n".repeat(5));
 }
 
 #[cfg(test)]

@@ -21,6 +21,87 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Byte previews of long lines
+
+Use `d8d9c93` as the baseline. Set `OLD` to the directory containing its signed `jutils` and `jutils-agent`. Build this revision with `cargo build --release --locked`. Run each comparison on the same Mac.
+
+```sh
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --jutils --rounds 31 --seed 293084
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --jutils --cold --rounds 31 --seed 293085
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" target/release/jutils-agent --columns --rounds 51 --seed 293086
+```
+
+The CLI test shuffles both releases in each round. Every fresh process reads the same file once or four times in a single batch and returns exactly four 200-byte prefixes with line endings per read. The cold test invalidates only the disposable file and checks that no mapped pages remain resident before each group. The harness checks stdout, stderr and exit status for every run. In a group with four reads the file can warm up after the first. Wall times include startup through the last exit.
+
+Median milliseconds on an Apple M3 Ultra running macOS 27.0.1 with other work on the machine. Each 4 MiB file contains four equal lines. CPU is the median group total divided by the number of clients. The two releases return identical output.
+
+| Cache | Clients | Reads each | Previous | New | CPU per client, previous → new | Wins of 31 |
+|---|---:|---:|---:|---:|---:|---:|
+| Warm | 1 | 1 | 2.974 | 2.835 | 2.344 → 2.209 | 24 |
+| Warm | 1 | 4 | 4.777 | 3.993 | 4.065 → 3.168 | 27 |
+| Warm | 10 | 1 | 6.259 | 5.432 | 3.266 → 2.575 | 26 |
+| Warm | 10 | 4 | 10.498 | 7.177 | 6.601 → 4.146 | 29 |
+| Warm | 30 | 1 | 18.404 | 16.819 | 3.343 → 2.775 | 17 |
+| Warm | 30 | 4 | 29.644 | 20.691 | 10.501 → 5.702 | 30 |
+| Cold | 1 | 1 | 9.971 | 4.969 | 4.161 → 3.215 | 31 |
+| Cold | 1 | 4 | 10.943 | 5.585 | 5.393 → 3.900 | 31 |
+| Cold | 10 | 1 | 12.352 | 6.073 | 4.394 → 2.848 | 30 |
+| Cold | 10 | 4 | 16.445 | 7.830 | 8.287 → 4.566 | 31 |
+| Cold | 30 | 1 | 25.879 | 13.893 | 9.706 → 2.919 | 31 |
+| Cold | 30 | 4 | 54.966 | 15.897 | 26.497 → 4.359 | 31 |
+
+JUtils takes the requested bytes during the reverse scan. After two full 128 KiB blocks without a line break, it can ask macOS to read earlier pages if the scan caused disk I/O. A hint covers at most 1 MiB and can fetch unneeded data if the scan ends early. Ordinary `tail` keeps its original read sizes.
+
+The new build finished first in 185 of 186 cold pairs and 153 of 186 warm pairs for 4 MiB. The 4 KiB control showed no consistent gain, with 87 wins in 186 pairs. With one client and one read, its median moved from 2.076 to 2.114 ms.
+
+### MCP response time and size
+
+MCP uses one persistent connection per client and release. Each group sends one request per connection. Timing ends when all replies arrive. The harness checks every request ID, status and byte after timing. The full request asks for the last five lines. The preview asks for the first 200 bytes of each of those lines. Reply size is the median byte count for the first client, including JSON-RPC framing and a request ID whose length varies.
+
+Group medians in milliseconds on an Apple M3 Ultra running macOS 27.0.1. Input records were 256 bytes, 8 KiB and 32 KiB respectively. A win compares the preview against the previous full request, which returns more text.
+
+| File | Clients | Previous full | New full | Preview | Reply bytes, full → preview | Wins of 51 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 0.1631 | 0.1610 | 0.1640 | 1410 → 1135 | 28 |
+| 128 KiB | 1 | 0.1857 | 0.1782 | 0.1383 | 41091 → 1136 | 46 |
+| 4 MiB | 1 | 0.3755 | 0.3735 | 0.1758 | 163971 → 1136 | 51 |
+| 4 KiB | 10 | 0.3147 | 0.3096 | 0.3089 | 1410 → 1135 | 28 |
+| 128 KiB | 10 | 0.5191 | 0.5065 | 0.3683 | 41091 → 1136 | 51 |
+| 4 MiB | 10 | 0.9420 | 0.9135 | 0.4530 | 163971 → 1136 | 51 |
+| 4 KiB | 30 | 0.8430 | 0.8185 | 0.8454 | 1410 → 1135 | 24 |
+| 128 KiB | 30 | 1.9568 | 1.9258 | 1.0073 | 41091 → 1136 | 48 |
+| 4 MiB | 30 | 2.8553 | 2.7698 | 1.3505 | 163971 → 1136 | 49 |
+
+Full replies stayed byte-identical. The smaller reply won 151 of 153 pairs on the 4 MiB log and 80 of 153 on the 4 KiB log. Use the preview when the first few columns answer the question. The same byte limit can split a UTF-8 character, in which case the response uses `out_hex`.
+
+### CLI comparisons with other programs
+
+Put `gtail`, `gcut`, `uu-tail`, `uu-cut` and `mawk` on PATH to include the extra competitors. These runs included GNU coreutils 9.13, uutils 0.13.0 and mawk 1.3.4-20261228. Dash launches the additional pairs of utilities. The direct mawk command stores five prefixes in a ring and reopens the input for each read in the same process. Each row gives the median group time in milliseconds over nine shuffled rounds for the 4 MiB input. The fastest rival can vary by row.
+
+```sh
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --jutils --cold --native --rounds 9 --seed 293087
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --jutils --native --rounds 9 --seed 293088
+```
+
+| Cache | Clients | Reads each | JUtils | Fastest rival | Rival time | macOS Bash | macOS Dash |
+|---|---:|---:|---:|---|---:|---:|---:|
+| Warm | 1 | 1 | 3.248 | mawk | 3.657 | 76.92 | 70.16 |
+| Warm | 1 | 4 | 4.072 | mawk | 4.636 | 282.11 | 281.54 |
+| Warm | 10 | 1 | 9.733 | mawk | 8.580 | 117.73 | 121.41 |
+| Warm | 10 | 4 | 9.542 | mawk | 9.743 | 391.31 | 369.05 |
+| Warm | 30 | 1 | 28.627 | mawk | 23.960 | 268.99 | 246.85 |
+| Warm | 30 | 4 | 24.438 | mawk | 30.731 | 866.26 | 873.28 |
+| Cold | 1 | 1 | 3.942 | mawk | 3.354 | 78.46 | 76.98 |
+| Cold | 1 | 4 | 5.011 | mawk | 4.775 | 282.13 | 278.96 |
+| Cold | 10 | 1 | 5.816 | mawk | 5.404 | 102.37 | 98.32 |
+| Cold | 10 | 4 | 9.079 | mawk | 10.955 | 369.75 | 362.13 |
+| Cold | 30 | 1 | 22.742 | mawk | 22.254 | 234.08 | 232.91 |
+| Cold | 30 | 4 | 26.762 | mawk | 30.936 | 949.86 | 860.58 |
+
+JUtils led six of twelve 4 MiB rows by median. Direct mawk led the other six, including all three single cold reads. The 10- and 30-client single warm reads were also slower than the prior version in this nine-round run. The paired run above had 26 and 17 wins out of 31 for those two cases. Both runs shared the Mac with other work, so compare programs within a run.
+
+To check load sensitivity, we repeated only the two JUtils builds and direct mawk, with the same commands and fixtures. For this comparison keep `before`, `after` and `mawk` in `binaries` after the native programs are added. Use 41 rounds and seeds 293092 (cold) and 293093 (warm). On 4 MiB, JUtils led by median in all six warm cases and four cold cases. With one cold read, mawk led at one client (4.87 vs 4.95 ms) and ten clients (7.71 vs 7.86 ms). JUtils won 19 and 23 of those 41 pairs respectively. Those margins were small.
+
 ## Several sections of a log
 
 Build the current release and keep the previous binary (a4910f7). For the optional comparisons put GNU sed as `gsed` and mawk on PATH. Run on macOS with Python 3.10 or later.

@@ -119,6 +119,44 @@ fn private_entries_never_produce_a_partial_ls() {
 }
 
 #[test]
+fn preview_bounds_each_line_before_the_worker_reply_limit() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut log = vec![b'x'; (256 << 10) + 1];
+    log.extend_from_slice(b"\n\nlast\nok");
+    fs::write(root.join("wide log"), log).unwrap();
+    fs::write(root.join("accent"), "éclair").unwrap();
+    fs::write(root.join(".env"), b"private").unwrap();
+    symlink("wide log", root.join("alias")).unwrap();
+    let mut client = Client::new(root, &[]);
+    let rows = client.read(json!([
+        ["preview", "head", "2", "3", "wide log"],
+        ["preview", "tail", "2", "3", "wide log"],
+        ["preview", "tail", "1", "2", "wide log"],
+        ["preview", "head", "1", "1", "accent"],
+        ["head", "-1", "wide log"],
+        ["preview", "head", "1", "262145", "wide log"],
+        ["preview", "head", "1", "3", "alias"],
+        ["preview", "tail", "1", "3", ".env"],
+        ["preview", "head", "1", "3", "../wide log"],
+        ["preview", "tail", "01", "2", "test file"],
+        ["preview", "head", "1", "0", "test file"],
+        ["preview", "cat", "1", "2", "test file"],
+        ["preview", "head", "1", "2", "test file", "extra"]
+    ]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 13);
+    assert_eq!(rows[0], json!({"status":0,"out":"xxx\n\n"}));
+    assert_eq!(rows[1], json!({"status":0,"out":"las\nok"}));
+    assert_eq!(rows[2], json!({"status":0,"out":"ok\n"}));
+    assert_eq!(rows[3], json!({"status":0,"out_hex":"c30a"}));
+    for row in &rows[4..] {
+        assert_eq!(row["status"], 2, "{row}");
+        assert!(row.get("out").is_none() && row.get("out_hex").is_none());
+    }
+}
+
+#[test]
 fn independent_bounded_records() {
     let dir = fixture();
     let root = dir.path();
@@ -387,6 +425,8 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                 "jutils_read" => {
                     assert!(description.contains("queued"));
                     assert!(description.contains(":: filters are CLI-only"));
+                    assert!(description.contains("['preview','tail','5','200','log']"));
+                    assert!(skill.contains(r#"["preview","tail","5","200","log"]"#));
                     assert!(description.contains("rg -nF TEXT FILE :: head -5"));
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));

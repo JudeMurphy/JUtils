@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import random
+import shlex
 import shutil
 import statistics
 import tempfile
@@ -26,7 +27,7 @@ def main():
     search.add_argument("--rg-count", choices=["hits", "inverse", "log", "sparse"],
                         help="count selected lines in JUtils rg")
     search.add_argument("--sed-ranges", action="store_true", help="nine lines from three parts of a log")
-    parser.add_argument("--cold", action="store_true", help="evict and verify only the 4 MiB --rg-head fixture")
+    parser.add_argument("--cold", action="store_true", help="evict and verify only the 4 MiB tail or --rg-head fixture")
     parser.add_argument("--late", action="store_true", help="put the five --rg-head hits at EOF")
     parser.add_argument("--alternatives", action="store_true", help="use needle|other for --rg-head")
     parser.add_argument("--native", action="store_true", help="include native commands for the chosen task")
@@ -37,14 +38,17 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or any(not 1 <= n <= 30 for n in args.clients):
         parser.error("use positive rounds and 1 to 30 clients")
-    if (args.cold or args.late or args.alternatives) and not args.rg_head:
-        parser.error("--cold, --late and --alternatives need --rg-head")
+    if (args.late or args.alternatives) and not args.rg_head:
+        parser.error("--late and --alternatives need --rg-head")
+    if args.cold and (args.rg_count or args.sed_ranges):
+        parser.error("--cold needs the tail or --rg-head fixture")
     if args.cold:
         import mmap
         from cold_ranges import check_pages
     rng = random.Random(args.seed)
     binaries = {"before": str(args.before.resolve()), "after": str(args.after.resolve())}
     searching = args.rg_head or args.rg_count
+    pipelines = {}
     if args.native and searching:
         rg = shutil.which("rg")
         if not rg:
@@ -61,6 +65,13 @@ def main():
                 binaries[name] = str(Path(exe).resolve())
     elif args.native:
         binaries.update(bash="/bin/bash", dash="/bin/dash")
+        for name, prefix in (("gnu", "g"), ("uutils", "uu-")):
+            tail, cut = (shutil.which(prefix + tool) for tool in ("tail", "cut"))
+            if tail and cut:
+                pipelines[name] = (str(Path(tail).absolute()), str(Path(cut).absolute()))
+                binaries[name] = "/bin/dash"
+        if mawk := shutil.which("mawk"):
+            binaries["mawk"] = str(Path(mawk).absolute())
     original = os.getcwd()
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max(args.clients)) as pool:
         env = dict(PATH="/usr/bin:/bin", HOME=tmp, TMPDIR=tmp, LC_ALL=args.locale,
@@ -121,8 +132,15 @@ def main():
                     cmd = [binaries[name], flags, "-m", "5", pattern, path]
             elif args.jutils and name in ("before", "after"):
                 cmd = [binaries[name], "batch", *(((one + [":::"]) * repeats)[:-1])]
+            elif name == "mawk":
+                # Read each file again for each preview, all in the same process.
+                program = ("function emit(i){for(i=n>5?n-4:1;i<=n;i++) print a[i%5]} "
+                           "FNR==1{emit();n=0} {a[(++n)%5]=substr($0,1,200)} END{emit()}")
+                cmd = [binaries[name], program, *([path] * repeats)]
             else:
-                cmd = [binaries[name], "-c", "; ".join([f"tail -5 {path} | cut -c1-200"] * repeats)]
+                tail, cut = pipelines.get(name, ("tail", "cut"))
+                pipe = shlex.join([tail, "-5", path]) + " | " + shlex.join([cut, "-c1-200"])
+                cmd = [binaries[name], "-c", "; ".join([pipe] * repeats)]
             with open(os.devnull, "rb") as stdin, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
                 files = [(os.POSIX_SPAWN_DUP2, fd.fileno(), i)
                          for i, fd in enumerate([stdin, out, err])]

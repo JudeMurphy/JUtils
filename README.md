@@ -35,6 +35,8 @@ With **30 readers** looking for the last five lines of a cold 4 MiB file, median
 
 For wide log lines, try `LC_ALL=C jutils batch tail -5 log :: cut -c1-20`. In a test with 30 clients, each batch repeated that preview four times on four 2 MiB lines. Median peak RSS per client fell from **41.55 to 3.45 MiB**, a 12× reduction. Median time for the group fell from **46.06 to 39.24 ms**, with 31 wins in 31 pairs. A 4 KiB file showed no clear timing gain. [Reproduce the measurement](docs/guide.md#wide-log-benchmark).
 
+In `jutils_read` and JCore, request `["preview","tail","5","200","log"]` to see up to 200 bytes from each of the last five lines. Use `"head"` for the first five. This can fit under the 256 KiB reply limit even when a single line is larger. It counts bytes, so a split character can return `out_hex`. For character positions, use the CLI in a UTF-8 locale.
+
 These commands combine several steps.
 
 ```sh
@@ -293,6 +295,12 @@ With 30 clients the median fell from 13.31 to 10.17 ms. Direct macOS grep and ri
 The embedded reader now checks the shell's output limit after each block of matches. For `grep -n entry log | head -5 | cut -c1-20` on a cached 8 MiB file with every line matching, ten shells running four previews each finished in **17.51 ms**, down from 35.14 ms. At 30 shells, median peak memory per shell fell from **44.42 to 6.62 MiB**. Sparse searches showed no consistent speedup.
 
 [Reproduce the 22 shuffled pairs](https://github.com/JudeMurphy/JBash#previewing-frequent-grep-matches) on the paired shell and reader. The baseline used JUtils `fad4e47` and JBash `9f15e60`. This result covers the shell pipeline on an Apple M3 Ultra running macOS 27.0.1. The standalone CLI and MCP have separate output limits.
+
+### Byte previews in MCP and the CLI
+
+On a 4 MiB log with 32 KiB lines, `["preview","tail","5","200","log"]` returned **1,136 bytes** over MCP. Asking for all five lines returned 163,971 bytes. For 30 persistent clients, the previous full request took 2.855 ms, the new full request 2.770 ms and the shorter preview **1.351 ms**. These are medians over 51 shuffled rounds.
+
+In the CLI, 30 fresh clients each requested four `tail -5 log :: cut -c1-200` previews in one `jutils batch` on a 4 MiB log with four equal lines. With identical output to `d8d9c93`, median time fell from 54.97 to **15.90 ms** starting cold and from 29.64 to **20.69 ms** with a warm file. The cold comparison reduced CPU time per client from 26.50 to 4.36 ms. Direct mawk was faster on single cold reads. [Reproduce the benchmarks and compare the alternatives](bench/README.md#byte-previews-of-long-lines).
 
 ### Trimming long log lines
 

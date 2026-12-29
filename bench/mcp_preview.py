@@ -1,4 +1,4 @@
-"""Compare literal searches or paired head and tail reads over warm MCP pipes."""
+"""Compare searches, full lines and byte previews over warm MCP pipes."""
 import argparse
 import asyncio
 import json
@@ -51,7 +51,16 @@ async def run(args, root):
             request_id = 1
             for lines in (64, 2048, 65536):
                 name = f"log-{lines}"
-                if args.ends:
+                if args.columns:
+                    # Same input sizes as the other modes, with wider lines.
+                    length = {64: 256, 2048: 8192, 65536: 32768}[lines]
+                    data = b"".join(str(i).encode().ljust(length - 1, b"x") + b"\n"
+                                    for i in range(lines * len(row) // length))
+                    Path(root, name).write_bytes(data)
+                    tail = data[-5 * length:]
+                    clipped = b"".join(s[:200] + b"\n" for s in tail.splitlines())
+                    methods = ["before", "after", "preview"]
+                elif args.ends:
                     last = b"last " + b"y" * 58 + b"\n"
                     Path(root, name).write_bytes(row * (lines - 5) + last * 5)
                     methods = ["before", "after", "short-before", "short-after"]
@@ -69,7 +78,10 @@ async def run(args, root):
                     for method in rng.sample(methods, len(methods)):
                         request_id += 1
                         limited = args.bounded or method == "preview"
-                        if args.ends:
+                        if args.columns:
+                            reads = [["preview", "tail", "5", "200", name]] if limited else [["tail", "-5", name]]
+                            expected = [dict(status=0, out=(clipped if limited else tail).decode())]
+                        elif args.ends:
                             flags = ["-5"] if method.startswith("short-") else ["-n", "5"]
                             reads = [[tool, *flags, name] for tool in ("head", "tail")]
                             expected = [dict(status=0, out=(part * 5).decode()) for part in (row, last)]
@@ -93,7 +105,8 @@ async def run(args, root):
                                     or results != expected):
                                 raise RuntimeError(f"wrong {method} result")
                         if trial >= 0:
-                            print(json.dumps(dict(lines=lines, clients=width, trial=trial,
+                            print(json.dumps(dict(lines=len(data) // length if args.columns else lines,
+                                                  input_bytes=lines * len(row), clients=width, trial=trial,
                                                   method=method, ms=elapsed / 1e6,
                                                   bytes=len(replies[0]))))
 
@@ -103,6 +116,7 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path, help="previous jutils-agent")
     parser.add_argument("after", type=Path, help="new jutils-agent")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--columns", action="store_true", help="compare five full lines with their first 200 bytes")
     mode.add_argument("--ends", action="store_true", help="read the first and last five lines together")
     mode.add_argument("--bounded", action="store_true", help="compare five hits with -nF and the new -n pattern")
     parser.add_argument("--rounds", type=int, default=15)

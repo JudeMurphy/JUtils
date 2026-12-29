@@ -28,19 +28,19 @@ def frames(name, *args, requests):
 
 
 def check_reads():
-    reads = [dict(id=i, reads=[["head", "-n", "1", filename]])
+    reads = [dict(id=i, reads=[["head", "-n", "1", filename], ["preview", "tail", "1", "7", filename]])
              for i, filename in enumerate(["one.py", "two.py"], 1)]
     shell = frames("jbash", "--session", requests=reads)
     jobs = frames("jterm-jobs", "--jobs", "2", requests=[dict(r, op="read") for r in reads])
     done = [j for j in jobs if j["event"] == "done"]
-    require(len(done) == 2 and all(j["ok"] for j in done), "JTerm read failed. Check JCore discovery.")
+    require(len(done) == 2 and all(j["ok"] for j in done), "JTerm read failed. Check JCore discovery and version.")
     for host, rows in [("JBash", shell), ("JTerm", [j["reply"] for j in done])]:
         require(sorted(r["id"] for r in rows) == [1, 2], host + " lost a reply")
         for row in rows:
             expected = "def probe():\n" if row["id"] == 1 else "probe()\n"
-            hit, = row.get("results", [None])
-            require(hit and hit["status"] == 0 and hit["out"] == expected,
-                    host + " read failed. Check JCore installation, permissions and architecture.")
+            short = "    ret\n" if row["id"] == 1 else "probe()\n"
+            require(row.get("results") == [{"status": 0, "out": text} for text in (expected, short)],
+                    host + " read failed. Check JCore version, permissions and architecture.")
 
 
 def check_mcp():
@@ -67,13 +67,14 @@ def check_mcp():
                 "Missing code context. Update jutils-agent.")
     # The launcher must forward MCP frames without the job runner's headings.
     tail = request(4, "tools/call", name="jutils_read",
-                   arguments={"reads": [["tail", "-1", "one.py"]]})
+                   arguments={"reads": [["tail", "-1", "one.py"], ["preview", "head", "1", "3", "one.py"]]})
     hello, reply = frames("jterm-exec", str(bin_dir / "jutils-agent"), "--mcp", "--root",
                           str(Path.cwd()), requests=[*messages[:2], tail])
     result = reply.get("result", {})
     require(hello.get("id") == 1 and reply.get("id") == 4 and result and not result.get("isError")
-            and json.loads(result["content"][0]["text"]) == [{"status": 0, "out": "    return 1\n"}],
-            "JTerm MCP tail read failed")
+            and json.loads(result["content"][0]["text"]) == [
+                {"status": 0, "out": "    return 1\n"}, {"status": 0, "out": "def\n"}],
+            "JTerm MCP tail or preview read failed. Check jutils-agent.")
     index = context["index"]
     require(index["reused"] == 2 and index["rescanned"] == index["parsed"] == 0,
             "Second lookup did not reuse both files")

@@ -91,7 +91,7 @@ Stay within 128 reads and 64 KiB per request line, 256 KiB per output stream per
 
 Prefer direct Git for object batches. A raw worker started with `--git /absolute/path/to/git` accepts `["git","status"]`, `["git","diff"]` and `["git","diff","--cached"]`. Group objects in one read such as `["git","sizes","HEAD:README.md","HEAD:Cargo.toml"]`. Use `objects` instead of `sizes` for the object bytes. Send `["git","changes"]` alone. It reports status transitions since the previous successful changes request. Re-read the file or diff to detect further edits to an already dirty file. Authorize the entire checkout, environment and helpers first. `--root` sets the working directory and cannot confine Git. See the [worker protocol](https://github.com/JudeMurphy/JUtils/blob/main/docs/worker.md).
 
-For a short log tail send `["tail", "-n", "5", "build.log"]` to `jutils_read` when the rows fit. For wide rows use an approved CLI batch. Pair a single `head` or `tail` with `:: cut -c1-N` to retain the first N columns while reading. With a matching JBash build eligible previews stay in the shell. The `::` filters are CLI-only.
+In `jutils_read` or JCore use `["preview","tail","5","200","log"]` for the first 200 bytes of each of the last five lines. Use `head` for the first lines. Pass positive decimal counts without leading zeros. A split UTF-8 character can produce `out_hex`. For whole lines keep `["tail","-5","log"]`. CLI batches use `tail -5 log :: cut -c1-200` in the C locale. Keep a UTF-8 locale in the CLI to count characters. The `::` filters are CLI-only.
 
 ## Use the CLI for one-off work
 
