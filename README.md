@@ -90,12 +90,16 @@ Use the normal tool for unsupported syntax. Respect permission and private-path 
 
 - Read the start of a file and count its lines with `jutils_read`
   `{"reads":[["head","-n","5","README.md"],["wc","-l","README.md"]]}`
+- Preview the first five matching lines in one file with `jutils_read`
+  `{"reads":[["rg","-nF","-m","5","JUtils","README.md"]]}`
 - Find related symbols, callers and likely tests with `jutils_understand`
   `{"root":"src","query":["main","request"]}`
 - Search project files for several strings with `jutils_search_many`
   `{"root":"src","terms":["fn main","fn request"]}`
 
 Keep the connection open to reuse the project readers. The server groups up to four compatible queued reads without waiting for more. Each request gets its own reply. If you already know all the reads, send one `reads` array.
+
+When only five hits were needed from 2,048 matching lines, `-m 5` reduced the median MCP reply from **144,422 to 461 bytes**. One open client took **0.151 ms** instead of 0.349 ms. With 30 clients the group took 1.184 ms instead of 2.169 ms. These measure a warm connection on an M3 Ultra, including pipe traffic. [Reproduce the comparison and the separate fresh-process runs](bench/README.md#five-matches-over-mcp).
 
 The `jutils_understand` example above returns one result per symbol, in order. Check each `status`, then look in `context.snippets` for definitions, callers and likely tests. Each snippet gives the path, matching line and up to two lines of code on either side. Check `clipped` before relying on a long line.
 

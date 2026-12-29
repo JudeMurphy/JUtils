@@ -66,6 +66,8 @@ The MCP server only reads. It has these tools. If one is missing in the session,
 
 When only the count matters, use `jutils rg -cF TEXT FILE` in the CLI. It counts matching lines once each. A miss gives no count and exits 1. Use `-vcF` for lines without the text. For explicit regular files from 2 to 64 MiB, supported ASCII literal counts read blocks and keep any unfinished line. One very long line can still need a large buffer.
 
+For the first five literal hits in one approved text file, send `["rg","-nF","-m","5","TEXT","file"]` in `jutils_read`. Use `-F` to omit line numbers. Give a positive limit after the fixed-string flag. This still checks the entire file. A miss returns status 1. Omit the limit when every match matters.
+
 For the first few matches in one approved file, use `jutils batch rg -nF TEXT FILE :: head -5` in the CLI. This limits the matches kept in memory. File validation still reads the input. Use `rg -c` for a full match count. A no-match batch returns a nonzero status and names the failed stage.
 
 - Use relative physical paths. No absolute operands, `..`, symlink traversal, shell, writes, stdin data or native fallback. `jutils_read` cannot run Git.

@@ -160,6 +160,44 @@ fn independent_bounded_records() {
 }
 
 #[test]
+fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut data = b"skip\nx\nx\n".to_vec();
+    data.extend_from_slice(&b"x\n".repeat(40_000));
+    fs::write(root.join("log"), &data).unwrap();
+    let mut client = Client::new(root, &[]);
+    let preview = json!(["rg", "-nF", "-m", "2", "x", "log"]);
+    let rows = client.read(json!([
+        ["rg", "-nF", "x", "log"],
+        preview,
+        ["rg", "-F", "-m", "1", "x", "log"],
+        ["rg", "-Fn", "-m", "5", "missing", "log"]
+    ]));
+    assert_eq!(rows[0]["status"], 2); // All matches exceed the reply limit.
+    assert_eq!(rows[1], json!({"status":0,"out":"2:x\n3:x\n"}));
+    assert_eq!(rows[2], json!({"status":0,"out":"x\n"}));
+    assert_eq!(rows[3], json!({"status":1,"out":""}));
+
+    data.resize(140_000, b'a');
+    data.push(0);
+    fs::write(root.join("log"), data).unwrap();
+    fs::write(root.join(".env"), b"x\n").unwrap();
+    symlink("test file", root.join("alias")).unwrap();
+    let refused = client.read(json!([
+        preview,
+        ["rg", "-nF", "-m", "1", "x", ".env"],
+        ["rg", "-nF", "-m", "1", "next", "alias"],
+        ["rg", "-nF", "-m", "0", "next", "test file"],
+        ["rg", "-nF", "-m", "x", "next", "test file"]
+    ]));
+    for row in refused.as_array().unwrap() {
+        assert_eq!(row["status"], 2);
+        assert!(row.get("out").is_none() && row.get("out_hex").is_none());
+    }
+}
+
+#[test]
 fn rejects_escapes_stdin_and_execution() {
     let tmp = fixture();
     let root = tmp.path().join("project");
@@ -312,6 +350,7 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains("rg -nF TEXT FILE :: head -5"));
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));
+                    assert!(description.contains("'-nF','-m','5'"));
                 }
                 "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),
                 _ => (),

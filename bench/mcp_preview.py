@@ -1,0 +1,100 @@
+"""Compare full and five-line literal searches over warm MCP pipes."""
+import argparse
+import asyncio
+import json
+import random
+import tempfile
+import time
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+
+PIPE = asyncio.subprocess.PIPE
+
+
+def message(method, params, request_id=None):
+    obj = dict(jsonrpc="2.0", method=method, params=params)
+    if request_id is not None:
+        obj["id"] = request_id
+    return json.dumps(obj, separators=(",", ":")).encode() + b"\n"
+
+
+@asynccontextmanager
+async def connection(agent, root, env):
+    proc = await asyncio.create_subprocess_exec(
+        agent, "--mcp", "--root", root, env=env, stdin=PIPE, stdout=PIPE, stderr=PIPE,
+        limit=1 << 20)
+    try:
+        proc.stdin.write(message("initialize", dict(
+            protocolVersion="2025-06-18", capabilities={},
+            clientInfo=dict(name="preview", version="1")), 1))
+        hello = json.loads(await proc.stdout.readline())
+        if hello.get("id") != 1 or "result" not in hello:
+            raise RuntimeError("MCP initialization failed")
+        proc.stdin.write(message("notifications/initialized", {}))
+        yield proc
+    finally:
+        proc.stdin.close()
+        if await proc.wait() or await proc.stderr.read() or await proc.stdout.read():
+            raise RuntimeError("unclean MCP shutdown")
+
+
+async def run(args, root):
+    env = dict(PATH="/usr/bin:/bin", HOME=root, TMPDIR=root, LC_ALL=args.locale)
+    rng = random.Random(args.seed)
+    row = b"needle " + b"x" * 56 + b"\n"
+    for width in args.clients:
+        async with AsyncExitStack() as stack:
+            agents = {}
+            for key, agent in (("before", args.before), ("after", args.after)):
+                agents[key] = [await stack.enter_async_context(connection(agent, root, env))
+                               for _ in range(width)]
+            request_id = 1
+            for lines in (64, 2048, 65536):
+                name = f"log-{lines}"
+                Path(root, name).write_bytes(row * lines)
+                all_rows = b"".join(str(i + 1).encode() + b":" + row for i in range(lines))
+                wanted = b"".join(str(i + 1).encode() + b":" + row for i in range(5))
+                # An unbounded 4 MiB result exceeds the worker reply limit.
+                methods = ["preview"]
+                if len(all_rows) <= 256 << 10:
+                    methods.extend(("before", "after"))
+                for trial in range(-1, args.rounds):
+                    for method in rng.sample(methods, len(methods)):
+                        request_id += 1
+                        limited = method == "preview"
+                        flags = ["-m", "5"] if limited else []
+                        reads = [["rg", "-nF", *flags, "needle", name]]
+                        wire = message("tools/call", dict(name="jutils_read",
+                                       arguments=dict(reads=reads)), request_id)
+                        clients = agents["after" if limited else method]
+                        start = time.perf_counter_ns()
+                        for proc in clients:
+                            proc.stdin.write(wire)
+                        replies = await asyncio.gather(*(p.stdout.readline() for p in clients))
+                        elapsed = time.perf_counter_ns() - start
+                        expected = (wanted if limited else all_rows).decode()
+                        for reply in replies:
+                            obj = json.loads(reply)
+                            results = json.loads(obj["result"]["content"][0]["text"])
+                            if (obj["id"] != request_id or obj["result"].get("isError")
+                                    or results != [dict(status=0, out=expected)]):
+                                raise RuntimeError(f"wrong {method} result")
+                        if trial >= 0:
+                            print(json.dumps(dict(lines=lines, clients=width, trial=trial,
+                                                  method=method, ms=elapsed / 1e6,
+                                                  bytes=len(replies[0]))))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path, help="previous jutils-agent")
+    parser.add_argument("after", type=Path, help="new jutils-agent")
+    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
+    parser.add_argument("--locale", choices=["C", "en_US.UTF-8"], default="en_US.UTF-8")
+    parser.add_argument("--seed", type=int, default=291721)
+    opts = parser.parse_args()
+    if opts.rounds < 1 or any(not 1 <= n <= 30 for n in opts.clients):
+        parser.error("use positive rounds and 1 to 30 clients")
+    with tempfile.TemporaryDirectory() as tmp:
+        asyncio.run(asyncio.wait_for(run(opts, tmp), timeout=300))

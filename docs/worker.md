@@ -81,7 +81,10 @@ The worker accepts up to 128 reads per 64 KiB line including the newline. Each r
 | Inspect a file | `["sed","-n","10,40p","src/main.rs"]` |
 | Read from one match to another | `["sed","-n","/^fn main/,/^}/p","src/main.rs"]` |
 | Count literal matches | `["grep","-Fc","TODO","src/main.rs"]` |
+| First five matching lines | `["rg","-nF","-m","5","TODO","src/main.rs"]` |
 | Compare two files | `["diff","-u","old.rs","new.rs"]` |
+
+For one file, use `-F` without numbers or `-nF` or `-Fn` with them. Follow the flag with `"-m"` and a decimal limit from 1 through 2147483647, then the nonempty ASCII literal (up to 128 bytes) and path. The limit counts matching lines, including an unterminated final line. A miss returns status 1 and empty output. The reader checks the remaining input even after reaching the limit. A later NUL, a record over 32 MiB or a reply over 256 KiB fails the read without partial output. The same syntax works in JBash session reads and JTerm read jobs with a matching JCore library.
 
 Named-file operations use the supported [Rust forms](guide.md#compatibility) of `head`, `tail`, `cat`, `nl`, `sed`, `grep`, `rg`, `wc`, `cut`, `awk`, `sort`, `uniq` and `diff`. Lexical `basename` and `dirname` are available too. Use relative physical paths. The worker rejects absolute file operands, parent traversal and symlinks in any component of a file read. It does not interpret shell strings, run arbitrary awk programs or read file data from stdin.
 

@@ -21,6 +21,30 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Five matches over MCP
+
+Use two release builds of `jutils-agent` and Python 3.10 or later. The baseline here is 28f3948. The task is to return the first five numbered lines containing a fixed string. The previous worker had to return every match to the caller for selection. The new worker can accept `["rg","-nF","-m","5","needle","log"]`. Both still validate the file through EOF.
+
+```sh
+python3 -I bench/mcp_preview.py /absolute/previous/jutils-agent target/release/jutils-agent --rounds 101 --seed 291723
+python3 -I bench/columns.py /absolute/previous/jutils target/release/jutils --rg-head --native --locale en_US.UTF-8 --seed 291724 --rounds 15
+```
+
+Median milliseconds for the group on a shared Apple M3 Ultra running macOS 27.0.1 with cached files. Each 64-byte line contains one hit. Each client has a private pipe. Timers cover sending requests through receiving all replies, excluding startup, JSON decoding by the client and any local slicing. The driver checks every full response, warms each method once and shuffles order each round. The child environment uses en_US.UTF-8 and the worker uses byte semantics.
+
+| Input and request | 1 client | 10 clients | 30 clients |
+|---|---:|---:|---:|
+| 4 KiB, previous full result | 0.124 | 0.276 | 0.838 |
+| 4 KiB, five lines | 0.116 | 0.259 | 0.816 |
+| 128 KiB, previous full result | 0.349 | 0.891 | 2.169 |
+| 128 KiB, current full result | 0.336 | 0.867 | 2.170 |
+| 128 KiB, five lines | 0.151 | 0.417 | 1.184 |
+| 4 MiB, five lines | 0.425 | 0.868 | 4.169 |
+
+At 128 KiB the preview beat the previous full request in 302 of 303 pairs. Median JSON reply size per client was 461 bytes versus 144,422, including framing. At 4 KiB the time difference was small. At 4 MiB a full reply exceeds the 256 KiB output limit, so there is no full-result timing.
+
+The second command measures fresh processes separately. For the same five lines from 4 MiB, macOS grep took 2.932 / 5.646 / 12.391 ms at 1 / 10 / 30 clients, ripgrep took 3.977 / 8.078 / 14.922 ms and JUtils batch took 4.358 / 11.299 / 18.721 ms. The native commands use `-m 5` and can stop reading early. JUtils batch checks the whole file. Startup and output handling differ from the open MCP connections above.
+
 ## Large log counts
 
 Use native release builds from eabe87d and the revision under test. Set `BEFORE` and `AFTER` as below. Use ripgrep 16 and GNU grep 3.12 (`ggrep`) on PATH.

@@ -46,6 +46,13 @@ pub(crate) fn run_retaining_grep(
             } else {
                 *needle
             };
+            let flags = match flags {
+                ["-F" | "-Fn" | "-nF", "-m", n] if crate::SESSION => {
+                    search.max_matches = Some(number(n)? as u64);
+                    &flags[..1]
+                }
+                _ => flags,
+            };
             let mode = match flags {
                 [] => Mode::Print,
                 ["-n"] => Mode::Number,
@@ -1191,6 +1198,7 @@ struct Search {
     invert: bool,
     validate_utf8: bool,
     first: bool,
+    max_matches: Option<u64>,
     matches: u64,
     index: u64,
 }
@@ -1434,7 +1442,10 @@ impl Search {
             }
             return Ok(());
         }
-        while let Some(hit) = self.find(finder, buf) {
+        // A worker preview stops matching here. collect still validates later blocks.
+        while (!crate::SESSION || self.max_matches != Some(self.matches))
+            && let Some(hit) = self.find(finder, buf)
+        {
             let end = memchr(b'\n', &buf[hit..]).map_or(buf.len(), |n| hit + n + 1);
             if matches!(mode, Mode::Number | Mode::Index) {
                 self.index += memchr_iter(b'\n', &buf[..hit]).count() as u64 + 1;
