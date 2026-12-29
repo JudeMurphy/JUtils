@@ -17,6 +17,25 @@ def range_row(line):
     return f"{line % 256:03} ".encode() + b"x" * 59 + b"\n"
 
 
+def launch(cmd, env, files, cut):
+    if not cut:
+        pid = os.posix_spawn(cmd[0], cmd, env, file_actions=files)
+        return [os.wait4(pid, 0)]
+    # Start both programs directly and check both statuses, even if the filter succeeds.
+    read, write = os.pipe()
+    children = []
+    try:
+        source = files + [(os.POSIX_SPAWN_DUP2, write, 1)]
+        sink = files + [(os.POSIX_SPAWN_DUP2, read, 0)]
+        children.append(os.posix_spawn(cmd[0], cmd, env, file_actions=source))
+        children.append(os.posix_spawn(cut, [cut, "-c1-200"], env, file_actions=sink))
+    finally:
+        os.close(read)
+        os.close(write)
+        results = [os.wait4(pid, 0) for pid in children]
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
@@ -24,12 +43,17 @@ def main():
     parser.add_argument("--jutils", action="store_true", help="run JUtils batch instead of JBash")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
+    search.add_argument("--rg-cut", choices=("all", "cut-head", "head-cut"),
+                        help="clip numbered hits to 200 columns, optionally keeping the first five")
+    parser.add_argument("--row-bytes", type=int, choices=(64, 512, 4096, 32768, 1048576, 4194304), default=512,
+                        help="line length including LF for --rg-cut")
+    parser.add_argument("--unicode", action="store_true", help="mix accented text and emoji into --rg-cut rows")
     search.add_argument("--rg-count", choices=["hits", "inverse", "log", "sparse"],
                         help="count selected lines in JUtils rg")
     search.add_argument("--sed-ranges", action="store_true", help="nine lines from three parts of a log")
-    parser.add_argument("--cold", action="store_true", help="evict and verify only the 4 MiB tail or --rg-head fixture")
-    parser.add_argument("--late", action="store_true", help="put the five --rg-head hits at EOF")
-    parser.add_argument("--alternatives", action="store_true", help="use needle|other for --rg-head")
+    parser.add_argument("--cold", action="store_true", help="evict and verify only the 4 MiB tail or search fixture")
+    parser.add_argument("--late", action="store_true", help="put the five search hits at EOF")
+    parser.add_argument("--alternatives", action="store_true", help="use needle|other for search previews")
     parser.add_argument("--native", action="store_true", help="include native commands for the chosen task")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
@@ -38,22 +62,36 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or any(not 1 <= n <= 30 for n in args.clients):
         parser.error("use positive rounds and 1 to 30 clients")
-    if (args.late or args.alternatives) and not args.rg_head:
-        parser.error("--late and --alternatives need --rg-head")
+    if (args.late or args.alternatives) and not (args.rg_head or args.rg_cut):
+        parser.error("--late and --alternatives need --rg-head or --rg-cut")
+    if args.unicode and not args.rg_cut:
+        parser.error("--unicode needs --rg-cut")
     if args.cold and (args.rg_count or args.sed_ranges):
-        parser.error("--cold needs the tail or --rg-head fixture")
+        parser.error("--cold needs the tail or search fixture")
     if args.cold:
         import mmap
         from cold_ranges import check_pages
     rng = random.Random(args.seed)
     binaries = {"before": str(args.before.resolve()), "after": str(args.after.resolve())}
-    searching = args.rg_head or args.rg_count
+    searching = args.rg_head or args.rg_count or args.rg_cut
     pipelines = {}
+    cuts = {}
     if args.native and searching:
         rg = shutil.which("rg")
         if not rg:
             parser.error("native search comparisons need ripgrep")
         binaries.update(grep="/usr/bin/grep", rg=str(Path(rg).resolve()))
+        if args.rg_cut:
+            cuts.update(grep="/usr/bin/cut", rg="/usr/bin/cut")
+            for name, tool in (("rg_gnu", "gcut"), ("rg_uutils", "uu-cut")):
+                if path := shutil.which(tool):
+                    binaries[name] = binaries["rg"]
+                    cuts[name] = str(Path(path).absolute())
+            # Both installed awks take byte positions even in a UTF-8 locale.
+            if not args.unicode or args.locale == "C":
+                binaries["awk"] = "/usr/bin/awk"
+                if mawk := shutil.which("mawk"):
+                    binaries["mawk"] = str(Path(mawk).resolve())
         if args.rg_count:
             binaries["jgrep"] = binaries["after"]
             if ggrep := shutil.which("ggrep"):
@@ -79,12 +117,15 @@ def main():
         if searching and args.native:
             # The old CLI can delegate under contention. Time that fallback too.
             env["PATH"] = str(Path(binaries["rg"]).parent) + ":" + env["PATH"]
-        match = b"needle " + b"x" * 56 + b"\n"
+        length = args.row_bytes if args.rg_cut else 64
+        token = "é猫🍇".encode() if args.unicode else b"x"
+        pad = (token * ((length - 8) // len(token))).ljust(length - 8, b"x")
+        match = b"needle " + pad + b"\n"
         log = args.rg_count in ("log", "sparse")
-        sizes = (4096, 48 << 20 if log else 4 << 20)
+        sizes = (max(4096, 8 * length), 48 << 20 if log else 4 << 20)
         if args.sed_ranges:
             sizes = (4096, 16 << 20, 48 << 20)
-        elif args.cold:
+        elif args.cold or length >= 1 << 20:
             sizes = (4 << 20,)
         for size in sizes:
             if args.sed_ranges:
@@ -96,9 +137,10 @@ def main():
             elif args.rg_count:
                 row = b"x\n" if args.rg_count == "hits" else b"y\n"
             else:
-                row = match if args.rg_head else b"text " + b"." * ((size // 4) - 6) + b"\n"
+                row = match if args.rg_head or args.rg_cut else b"text " + b"." * ((size // 4) - 6) + b"\n"
             if args.late:
-                data = row.replace(b"needle", b"normal") * (size // len(row) - 5) + row * 5
+                n = size // len(row)
+                data = row.replace(b"needle", b"normal") * max(0, n - 5) + row * min(5, n)
             else:
                 data = row * (size // len(row))
             Path(tmp, str(size)).write_bytes(data)
@@ -122,14 +164,20 @@ def main():
                 if name in ("before", "after", "jgrep"):
                     cmd.append("grep" if name == "jgrep" else "rg")
                 cmd.extend([flags, "needle" if log else "x", path])
-            elif args.rg_head:
+            elif args.rg_head or args.rg_cut:
                 flags, pattern = "-nF", "needle"
                 if args.alternatives:
                     flags, pattern = ("-En" if name == "grep" else "-n"), "needle|other"
                 if name in ("before", "after"):
-                    cmd = [binaries[name], "batch", "rg", flags, pattern, path, "::", "head", "-5"]
+                    cmd = [binaries[name], "batch", "rg", flags, pattern, path]
+                    head, cut = ["::", "head", "-5"], ["::", "cut", "-c1-200"]
+                    cmd += {None: head, "all": cut, "cut-head": cut + head, "head-cut": head + cut}[args.rg_cut]
+                elif name in ("awk", "mawk"):
+                    stop = "" if args.rg_cut == "all" else "; if (++hits == 5) exit"
+                    cmd = [binaries[name], f'/{pattern}/{{print substr(NR ":" $0,1,200){stop}}}', path]
                 else:
-                    cmd = [binaries[name], flags, "-m", "5", pattern, path]
+                    limit = [] if args.rg_cut == "all" else ["-m", "5"]
+                    cmd = [binaries[name], flags, *limit, pattern, path]
             elif args.jutils and name in ("before", "after"):
                 cmd = [binaries[name], "batch", *(((one + [":::"]) * repeats)[:-1])]
             elif name == "mawk":
@@ -146,16 +194,18 @@ def main():
                          for i, fd in enumerate([stdin, out, err])]
                 ready.wait(timeout=30)
                 start = time.perf_counter_ns()
-                pid = os.posix_spawn(cmd[0], cmd, env, file_actions=files)
-                _, status, usage = os.wait4(pid, 0)
+                results = launch(cmd, env, files, cuts.get(name))
                 end = time.perf_counter_ns()
                 out.seek(0)
-                if status or err.tell() or out.read() != expected:
+                codes = [os.waitstatus_to_exitcode(status) for _, status, _ in results]
+                if any(codes) or err.tell() or out.read() != expected:
                     err.seek(0)
-                    code = os.waitstatus_to_exitcode(status)
-                    raise RuntimeError(f"{name} failed validation on {size} bytes, exit {code}, "
+                    raise RuntimeError(f"{name} failed validation on {size} bytes, exits {codes}, "
                                        f"stderr {err.read(512)!r}")
-                return start, end, usage
+                usage = [r for _, _, r in results]
+                return (start, end, sum(r.ru_utime + r.ru_stime for r in usage),
+                        max(r.ru_maxrss for r in usage), sum(r.ru_minflt for r in usage),
+                        sum(r.ru_inblock + r.ru_oublock for r in usage))
 
         os.chdir(tmp)
         try:
@@ -168,9 +218,15 @@ def main():
                         elif args.rg_count:
                             per_hit = {"log": 64, "sparse": 4096}.get(args.rg_count, 2)
                             expected = f"{size // per_hit}\n".encode()
-                        elif args.rg_head:
-                            first = size // len(match) - 4 if args.late else 1
-                            expected = b"".join(f"{i}:".encode() + match for i in range(first, first + 5))
+                        elif args.rg_head or args.rg_cut:
+                            count = size // len(match)
+                            first = max(1, count - 4) if args.late else 1
+                            end = count + 1 if args.rg_cut == "all" else min(count + 1, first + 5)
+                            hits = (f"{i}:".encode() + match for i in range(first, end))
+                            if args.unicode and args.locale != "C":
+                                expected = b"".join(hit[:-1].decode()[:200].encode() + b"\n" for hit in hits)
+                            else:
+                                expected = b"".join(hit[:-1][:200] + b"\n" if args.rg_cut else hit for hit in hits)
                         else:
                             expected = (b"text " + b"." * 195 + b"\n") * (4 * repeats)
                         for trial in range(args.rounds):
@@ -181,15 +237,16 @@ def main():
                                 ready = Barrier(clients)
                                 jobs = [pool.submit(measure, name, size, repeats, expected, ready)
                                         for _ in range(clients)]
-                                start, end, usage = zip(*(job.result() for job in jobs))
+                                start, end, cpu, rss, faults, blocks = zip(*(job.result() for job in jobs))
                                 print(json.dumps(dict(
                                     case=f"{size}x{repeats}", width=clients, trial=trial, which=name,
                                     cold=args.cold, late=args.late, alternatives=args.alternatives,
+                                    rg_cut=args.rg_cut, row_bytes=length if args.rg_cut else None,
+                                    unicode=args.unicode, locale=args.locale,
                                     wall=(max(end) - min(start)) / 1e6,
-                                    cpu=statistics.mean(r.ru_utime + r.ru_stime for r in usage) * 1000,
-                                    rss=statistics.median(r.ru_maxrss for r in usage) / (1 << 20),
-                                    faults=statistics.mean(r.ru_minflt for r in usage),
-                                    blocks=sum(r.ru_inblock + r.ru_oublock for r in usage),
+                                    cpu=statistics.mean(cpu) * 1000,
+                                    rss=statistics.median(rss) / (1 << 20),
+                                    faults=statistics.mean(faults), blocks=sum(blocks),
                                 )), flush=True)
         finally:
             os.chdir(original)

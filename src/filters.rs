@@ -63,6 +63,28 @@ pub(crate) fn preview(source: &[&str], filter: &[&str], c: bool) -> Option<Vec<u
     Some(out.0)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn rg_columns(
+    query: &[&str],
+    path: &str,
+    stages: &[&str],
+    c: bool,
+    out: &mut Buffer,
+) -> Option<u8> {
+    let (range, limit) = match stages {
+        ["cut", range] => (range, usize::MAX),
+        ["head", args @ .., "::", "cut", range] => (range, head_count(args)?),
+        ["cut", range, "::", "head", args @ ..] => (range, head_count(args)?),
+        _ => return None,
+    };
+    let cut = records::RgCut {
+        width: files::number(range.strip_prefix("-c1-")?)?,
+        bytes: c,
+        check_rest: stages[0] == "cut" && limit != usize::MAX,
+    };
+    records::rg_preview(query, path, limit, Some(cut), out)?.ok()
+}
+
 /// Only for a batch. A shell pipe can terminate its writer early.
 pub(crate) fn head_count(args: &[&str]) -> Option<usize> {
     let count = match args {

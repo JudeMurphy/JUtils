@@ -290,6 +290,14 @@ On a cached 4 MiB text file where every line matched, one fresh client took **2.
 
 With 30 clients the median fell from 13.31 to 10.17 ms. Direct macOS grep and ripgrep could stop at five matches on this input and finished in 8.88 and 8.90 ms. See [all three client counts and the commands](bench/README.md#first-five-matches) for the 31 shuffled CLI rounds on an Apple M3 Ultra with macOS 27.0.1 and `en_US.UTF-8`.
 
+### Clip numbered hits while searching
+
+Use `LC_ALL=C jutils batch rg -n 'error|warning' log :: cut -c1-200 :: head -5` to see up to 200 bytes from the first five hits. In `jutils_read` or JCore use `["preview","rg","200","-n","-m","5","error|warning","log"]`. The number and colon count toward the limit. Omit `"-m","5"` to get every hit. A split UTF-8 character can return `out_hex`.
+
+On a warm 4 MiB log with matches on every line, one client took **2.60 ms**, down from 4.17 ms. Peak RSS fell from **17.20 to 3.27 MiB**. macOS awk exited after five hits in 1.76 ms. JUtils still checks through EOF. With 30 readers and the only five hits at the end of a cold file, JUtils took **10.74 ms**, down from 12.59 ms. The fastest external command was mawk at 11.60 ms.
+
+For every numbered match on a 4 MiB multilingual log, keeping 200 characters in a UTF-8 locale took 4.37 ms, down from 11.48 ms. With 30 clients it took 13.73 ms, down from 26.88 ms. [Reproduce the CLI and MCP runs](bench/README.md#clipping-numbered-hits).
+
 ### Grep previews in JBash
 
 The embedded reader now checks the shell's output limit after each block of matches. For `grep -n entry log | head -5 | cut -c1-20` on a cached 8 MiB file with every line matching, ten shells running four previews each finished in **17.51 ms**, down from 35.14 ms. At 30 shells, median peak memory per shell fell from **44.42 to 6.62 MiB**. Sparse searches showed no consistent speedup.

@@ -98,39 +98,26 @@ fn clipped(
     out: &mut Buffer,
 ) -> Option<()> {
     use std::io::Write;
+    #[cfg(target_os = "macos")]
+    if let ["rg", query @ .., name] = source
+        && tree::rg_path(name)
+        && std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
+    {
+        let path = input(cwd, name)?;
+        let path = path.to_str()?;
+        let code = match filter {
+            ["head", args @ ..] if !args.contains(&"::") => {
+                let n = filters::head_count(args)?;
+                records::rg_preview(query, path, n, None, out)?.ok()?
+            }
+            _ => filters::rg_columns(query, path, filter, c, out)?,
+        };
+        return (code == 0).then_some(());
+    }
     if filter.first() == Some(&"cut") {
         return out.write_all(&preview(cwd, source, filter, c)?).ok();
     }
     let mut text = Buffer::default();
-    #[cfg(target_os = "macos")]
-    if let ["rg", query @ .., name] = source
-        && let ["head", args @ ..] = filter
-        && tree::rg_path(name)
-        && std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
-    {
-        let mut parts = args.split(|s| *s == "::");
-        let count = filters::head_count(parts.next()?)?;
-        let cut = match parts.next() {
-            None => None,
-            Some(stage @ ["cut", range]) if parts.next().is_none() => {
-                files::number(range.strip_prefix("-c1-")?)?;
-                Some(stage)
-            }
-            _ => return None,
-        };
-        let path = input(cwd, name)?;
-        let dest = if cut.is_some() { &mut text } else { &mut *out };
-        if records::rg_preview(query, path.to_str()?, count, dest)?.ok()? != 0 {
-            return None;
-        }
-        if let Some(stage) = cut {
-            let (0, clipped) = filters::run(stage, &text.0, c)? else {
-                return None;
-            };
-            out.write_all(&clipped).ok()?;
-        }
-        return Some(());
-    }
     if !matches!(filter.first(), Some(&"head" | &"tail")) || filter.contains(&"::") {
         return None;
     }
@@ -308,6 +295,28 @@ fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
     assert_eq!(preview(hits, true, 10), Some((0, "2:é\n3:fi\n".into())));
     assert_eq!(preview(hits, false, 11), Some((0, "2:éc\n3:fi\n".into())));
     assert_eq!(preview(hits, false, 10), None);
+    let all = "jutils batch rg -n clair|final log :: cut -c1-4";
+    assert_eq!(preview(all, true, 10), Some((0, "2:é\n3:fi\n".into())));
+    assert_eq!(preview(all, false, 11), Some((0, "2:éc\n3:fi\n".into())));
+    assert_eq!(preview(all, false, 10), None);
+    let first = "jutils batch rg -n clair|final log :: cut -c1-3 :: head -n1";
+    assert_eq!(preview(first, true, 4), Some((0, b"2:\xc3\n".to_vec())));
+    assert_eq!(preview(first, false, 5), Some((0, "2:é\n".into())));
+    let mut late_text = b"ok\n".to_vec();
+    late_text.resize(132 << 10, b'x');
+    late_text.extend_from_slice(b"ok\xff\n");
+    fs::write(dir.path().join("bad"), late_text).unwrap();
+    let invalid = "jutils batch rg -nF ok bad :: cut -c1-3 :: head -1";
+    assert_eq!(preview(invalid, false, 4), None);
+    assert_eq!(preview(invalid, true, 4), Some((0, b"1:o\n".to_vec())));
+    let index = "jutils batch rg -nF clair log :: cut -c1-1 ::: head -1 log";
+    assert_eq!(preview(index, true, 7), Some((0, b"2\nskip\n".to_vec())));
+    let mut late = vec![b'x'; 132 << 10];
+    late[..4].copy_from_slice(b"ok!\n");
+    late.push(0);
+    fs::write(dir.path().join("binary"), late).unwrap();
+    let binary = "jutils batch rg -nF ok binary :: cut -c1-2 :: head -1";
+    assert_eq!(preview(binary, true, 3), None);
     let wide = format!("{}\na\n\nbc", "x".repeat(8191));
     fs::write(dir.path().join("wide"), wide).unwrap();
     for tool in ["head", "tail"] {
@@ -328,6 +337,12 @@ fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
         "rg -n skip .//log :: head -1",
         "rg -n skip log :: head -1 :: cut -c1-0",
         "rg -n skip log :: head -1 :: cut -c1-2 ::",
+        "rg -n skip log :: cut -c1-2 :: head -1 ::",
+        "rg -n skip log :: cut -c1-2 :: head -0",
+        "rg -n skip log :: cut -c1-2 log",
+        "rg -n skip .//log :: cut -c1-2",
+        "rg -n skip ././log :: cut -c1-2 :: head -1",
+        "rg -n miss log :: cut -c1-2 ::: head -1 log",
     ] {
         assert_eq!(
             preview(&format!("jutils batch {stage}"), true, 64),

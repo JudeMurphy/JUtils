@@ -41,7 +41,7 @@ pub(crate) fn run_retaining_grep(
             if crate::SESSION
                 && let [flag, "-m", n] = flags
             {
-                return rg_preview(&[flag, needle], path, number(n)?, out);
+                return rg_preview(&[flag, needle], path, number(n)?, None, out);
             }
             let mut search = Search {
                 first: discard,
@@ -754,9 +754,14 @@ fn chunks(input: impl Read, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io
 pub(crate) fn scan_chunks(
     input: impl Read,
     check: bool,
-    emit: impl FnMut(&[u8]) -> io::Result<bool>,
+    mut emit: impl FnMut(&[u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
-    scan_selected(input, check, |_| true, emit)
+    scan_selected(input, check, |_| true, append_row, |bytes, _| emit(bytes))
+}
+
+fn append_row(row: &mut Vec<u8>, bytes: &[u8], _: Option<bool>) -> Option<bool> {
+    row.extend_from_slice(bytes);
+    None
 }
 
 // A preview can finish selecting rows before validation reaches EOF.
@@ -764,9 +769,11 @@ fn scan_selected(
     input: impl Read,
     check: bool,
     mut selecting: impl FnMut(usize) -> bool,
-    mut emit: impl FnMut(&[u8]) -> io::Result<bool>,
+    mut append: impl FnMut(&mut Vec<u8>, &[u8], Option<bool>) -> Option<bool>,
+    mut emit: impl FnMut(&[u8], Option<bool>) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let mut pending = Vec::new();
+    let mut hit = None;
     let valid = checked_blocks(input, check, |buf| {
         if !selecting(buf.len()) {
             pending.clear();
@@ -780,27 +787,29 @@ fn scan_selected(
                     "input record exceeds the worker's 32 MiB limit",
                 ));
             }
-            pending.extend_from_slice(&rest[..n]);
-            if !pending.ends_with(b"\n") {
+            hit = append(&mut pending, &rest[..n], hit);
+            if rest[n - 1] != b'\n' {
                 return Ok(true);
             }
-            if !emit(&pending)? {
+            if !emit(&pending, hit)? {
                 return Ok(false);
             }
             pending.clear();
             rest = &rest[n..];
         }
         if let Some(end) = memrchr(b'\n', rest) {
-            if !emit(&rest[..=end])? {
+            if !emit(&rest[..=end], None)? {
                 return Ok(false);
             }
             rest = &rest[end + 1..];
         }
-        pending.extend_from_slice(rest);
+        if !rest.is_empty() {
+            hit = append(&mut pending, rest, None);
+        }
         Ok(true)
     })?;
     if valid && !pending.is_empty() {
-        return emit(&pending);
+        return emit(&pending, hit);
     }
     Ok(valid)
 }
@@ -854,6 +863,40 @@ fn places(range: &str) -> Option<(usize, usize, bool)> {
     let first = number(lo)?;
     let last = if hi.is_empty() { first } else { number(hi)? };
     (first <= last).then_some((first, last, hi.is_empty()))
+}
+
+pub(crate) fn character_prefix(text: &str, mut columns: usize) -> usize {
+    if columns >= text.len() {
+        return text.len();
+    }
+    let mut at = 0;
+    for block in text.as_bytes().as_chunks::<64>().0 {
+        // Only 10xxxxxx bytes continue a character. Count its start in the first block.
+        let starts: u8 = block.iter().map(|&b| u8::from(b as i8 >= -64)).sum();
+        if columns < starts as usize {
+            break;
+        }
+        columns -= starts as usize;
+        at += 64;
+    }
+    let at = text.ceil_char_boundary(at);
+    text[at..]
+        .char_indices()
+        .nth(columns)
+        .map_or(text.len(), |(i, _)| at + i)
+}
+
+#[test]
+fn character_prefix_spans_all_utf8_boundaries() {
+    for offset in 0..4 {
+        let text = "x".repeat(offset) + &"💧αç中e\u{301}abc".repeat(75);
+        for (n, (end, _)) in text.char_indices().enumerate() {
+            assert_eq!(character_prefix(&text, n), end, "{offset} + {n}");
+        }
+        for n in [text.chars().count(), text.len(), usize::MAX] {
+            assert_eq!(character_prefix(&text, n), text.len());
+        }
+    }
 }
 
 /// `cut` in a UTF-8 locale, where `-c` counts characters.
@@ -954,9 +997,83 @@ pub(crate) fn grep_flag<'a>(options: &[&'a str]) -> Option<&'a str> {
     })
 }
 
+// Only for unanchored literals. A future match can cross a read boundary by
+// at most the longest needle minus one byte. Keep the BOM visible even at width 1.
+#[cfg(target_os = "macos")]
+fn keep_prefix(
+    row: &mut Vec<u8>,
+    part: &[u8],
+    hit: Option<bool>,
+    width: usize,
+    matcher: &crate::tree::Matcher<'_>,
+) -> Option<bool> {
+    if hit == Some(true) {
+        return hit;
+    }
+    if hit.is_none() && row.len() + part.len() <= 4096 {
+        row.extend_from_slice(part);
+        return None;
+    }
+    let width = width.max(3);
+    let overlap = matcher.longest().unwrap() - 1;
+    let start = if hit.is_some() { width } else { 0 };
+    let take = overlap.max(width.saturating_sub(row.len())).min(part.len());
+    row.extend_from_slice(&part[..take]);
+    let found = !matcher.absent(&row[start..]) || !matcher.absent(part);
+    if found {
+        row.truncate(width);
+    } else if part.len() >= overlap {
+        row.truncate(width);
+        row.extend_from_slice(&part[part.len() - overlap..]);
+    } else {
+        let tail = row.len() - overlap;
+        row.copy_within(tail.., width);
+        row.truncate(width + overlap);
+    }
+    Some(found)
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn long_literal_rows_keep_only_the_prefix_and_overlap() {
+    use crate::tree::Matcher;
+    let matcher = Matcher::Choices(aho_corasick::AhoCorasick::new(["error", "warning"]).unwrap());
+    for text in ["warning", "error", "absent"] {
+        for cut in 1..text.len() {
+            let mut row = Vec::new();
+            let mut hit = None;
+            for chunk in [
+                &[b'x'; 8192][..],
+                &text.as_bytes()[..cut],
+                &text.as_bytes()[cut..],
+                &[b'z'; 8192][..],
+            ] {
+                hit = keep_prefix(&mut row, chunk, hit, 3, &matcher);
+                assert!(row.len() <= 3 + 6, "kept {} bytes", row.len());
+            }
+            assert_eq!(&row[..3], b"xxx");
+            assert_eq!(hit, Some(text != "absent"), "{text} at {cut}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) struct RgCut {
+    pub width: usize,
+    pub bytes: bool,
+    pub check_rest: bool,
+}
+
 /// A single-file preview. Callers discard their private buffer on any decline.
 #[cfg(target_os = "macos")]
-pub(crate) fn rg_preview(args: &[&str], path: &str, limit: usize, out: &mut impl Write) -> Outcome {
+pub(crate) fn rg_preview(
+    args: &[&str],
+    path: &str,
+    limit: usize,
+    cut: Option<RgCut>,
+    out: &mut impl Write,
+) -> Outcome {
     use crate::lines::{Bounds, Syntax};
     use crate::tree::{Matcher, Request};
 
@@ -985,13 +1102,43 @@ pub(crate) fn rg_preview(args: &[&str], path: &str, limit: usize, out: &mut impl
     let mut input = (&file).take(meta.len());
     let mut first = true;
     let mut index = 0;
+    let check_utf8 = cut.is_some_and(|c| c.check_rest && !c.bytes);
+    let prefix = cut.filter(|c| c.bytes).map(|c| c.width);
     let remaining = std::cell::Cell::new(limit);
     let mut advance_io = crate::files::file_read_ahead(&file, meta.len());
     let selecting = |bytes| {
         advance_io(bytes);
-        remaining.get() != 0
+        check_utf8 || remaining.get() != 0
     };
-    let valid = scan_selected(&mut input, true, selecting, |mut rows| {
+    let append = |row: &mut Vec<u8>, part: &[u8], hit| match (prefix, &matcher) {
+        (Some(width @ 1..=1024), Matcher::Text(_, false) | Matcher::Choices(_)) => {
+            keep_prefix(row, part, hit, width, &matcher)
+        }
+        _ => append_row(row, part, hit),
+    };
+    // The matcher already located the newline. Avoid splitting each hit again.
+    let mut write_hit = |row: &[u8], index| {
+        let Some(cut) = cut else {
+            return mode.emit(|| row, index, out);
+        };
+        let mut left = cut.width;
+        if matches!(mode, Mode::Number) {
+            let (digits, start) = decimal(index, 0, b':');
+            let n = left.min(digits.len() - start);
+            out.write_all(&digits[start..start + n])?;
+            left -= n;
+        }
+        if !cut.bytes && !row.is_ascii() {
+            let text = simdutf8::basic::from_utf8(row).map_err(io::Error::other)?;
+            left = character_prefix(text, left);
+        }
+        if row.len() <= left && row.ends_with(b"\n") {
+            return out.write_all(row);
+        }
+        out.write_all(&row[..left.min(row.len())])?;
+        out.write_all(b"\n")
+    };
+    let emit = |mut rows: &[u8], hit: Option<bool>| {
         let mut left = remaining.get();
         if first {
             first = false;
@@ -1002,13 +1149,25 @@ pub(crate) fn rg_preview(args: &[&str], path: &str, limit: usize, out: &mut impl
                 return Ok(false);
             }
         }
+        // When cut precedes head it can still fail on malformed characters after the last hit.
+        if check_utf8 && simdutf8::basic::from_utf8(rows).is_err() {
+            return Ok(false);
+        }
         // Keep checking for binary data through EOF, even after the last hit.
         if left == 0 {
             return Ok(true);
         }
+        if let Some(found) = hit {
+            index += 1;
+            if found {
+                write_hit(rows, index)?;
+                remaining.set(left - 1);
+            }
+            return Ok(true);
+        }
         if matches!(matcher, Matcher::Lines(_))
             && !rows.is_ascii()
-            && (matcher.only_ascii() || std::str::from_utf8(rows).is_err())
+            && (matcher.only_ascii() || !check_utf8 && simdutf8::basic::from_utf8(rows).is_err())
         {
             return Ok(false);
         }
@@ -1018,7 +1177,7 @@ pub(crate) fn rg_preview(args: &[&str], path: &str, limit: usize, out: &mut impl
             let end = memchr(b'\n', &rows[hit..]).map_or(rows.len(), |n| hit + n + 1);
             index += memchr_iter(b'\n', &rows[..hit]).count() as u64 + 1;
             let start = memrchr(b'\n', &rows[..hit]).map_or(0, |n| n + 1);
-            mode.emit(|| &rows[start..end], index, out)?;
+            write_hit(&rows[start..end], index)?;
             left -= 1;
             rows = &rows[end..];
         }
@@ -1027,8 +1186,8 @@ pub(crate) fn rg_preview(args: &[&str], path: &str, limit: usize, out: &mut impl
             index += records_in_chunk(rows);
         }
         Ok(true)
-    });
-    match valid {
+    };
+    match scan_selected(&mut input, true, selecting, append, emit) {
         Err(e) => Some(Err(e)),
         Ok(true) if input.limit() == 0 && crate::diff::unchanged(&file, &meta) => {
             Some(Ok(u8::from(limit == remaining.get())))

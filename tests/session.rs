@@ -118,6 +118,13 @@ fn private_entries_never_produce_a_partial_ls() {
     }
 }
 
+fn assert_refused_without_output(rows: &[Value]) {
+    for row in rows {
+        assert_eq!(row["status"], 2, "{row}");
+        assert!(row.get("out").is_none() && row.get("out_hex").is_none());
+    }
+}
+
 #[test]
 fn preview_bounds_each_line_before_the_worker_reply_limit() {
     let dir = fixture();
@@ -150,10 +157,41 @@ fn preview_bounds_each_line_before_the_worker_reply_limit() {
     assert_eq!(rows[1], json!({"status":0,"out":"las\nok"}));
     assert_eq!(rows[2], json!({"status":0,"out":"ok\n"}));
     assert_eq!(rows[3], json!({"status":0,"out_hex":"c30a"}));
-    for row in &rows[4..] {
-        assert_eq!(row["status"], 2, "{row}");
-        assert!(row.get("out").is_none() && row.get("out_hex").is_none());
-    }
+    assert_refused_without_output(&rows[4..]);
+}
+
+#[test]
+fn search_preview_counts_the_line_number_and_checks_past_the_last_hit() {
+    let dir = fixture();
+    let root = dir.path();
+    let mut log = vec![b'x'; 262145];
+    log.extend_from_slice(b"match\n\nlast\nmatch");
+    fs::write(root.join("wide"), &log).unwrap();
+    log.push(0);
+    fs::write(root.join("binary"), log).unwrap();
+    fs::write(root.join(".env"), "match").unwrap();
+    symlink("wide", root.join("alias")).unwrap();
+    let rows = Client::new(root, &[]).read(json!([
+        ["preview", "rg", "4", "-n", "match|last", "wide"],
+        ["preview", "rg", "1", "-nF", "-m", "2", "match", "wide"],
+        ["preview", "rg", "4", "-F", "-m", "1", "match", "wide"],
+        ["preview", "rg", "4", "-n", "absent", "wide"],
+        ["preview", "rg", "4", "-n", "-m", "1", "match", "binary"],
+        ["preview", "rg", "4", "-n", "match", ".env"],
+        ["preview", "rg", "4", "-n", "match", "alias"],
+        ["preview", "rg", "4", "-n", "match", "../wide"],
+        ["preview", "rg", "0", "-n", "match", "wide"],
+        ["preview", "rg", "4", "-n", "-m", "0", "match", "wide"],
+        ["preview", "rg", "4", "-n", "match", "wide", "extra"],
+        ["preview", "rg", "4", "-c", "match", "wide"]
+    ]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0], json!({"status":0,"out":"1:xx\n3:la\n4:ma\n"}));
+    assert_eq!(rows[1], json!({"status":0,"out":"1\n4\n"}));
+    assert_eq!(rows[2], json!({"status":0,"out":"xxxx\n"}));
+    assert_eq!(rows[3], json!({"status":1,"out":""}));
+    assert_refused_without_output(&rows[4..]);
 }
 
 #[test]
@@ -425,8 +463,13 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                 "jutils_read" => {
                     assert!(description.contains("queued"));
                     assert!(description.contains(":: filters are CLI-only"));
-                    assert!(description.contains("['preview','tail','5','200','log']"));
-                    assert!(skill.contains(r#"["preview","tail","5","200","log"]"#));
+                    for preview in [
+                        r#"["preview","tail","5","200","log"]"#,
+                        r#"["preview","rg","200","-n","-m","5","error|warning","log"]"#,
+                    ] {
+                        assert!(description.contains(&preview.replace('"', "'")));
+                        assert!(skill.contains(preview));
+                    }
                     assert!(description.contains("rg -nF TEXT FILE :: head -5"));
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));

@@ -970,10 +970,7 @@ impl<W: Write> Write for Prefix<'_, W> {
             } else {
                 // A multibyte character crossing a block boundary needs the regular reader.
                 let text = std::str::from_utf8(line).map_err(io::Error::other)?;
-                let end = text
-                    .char_indices()
-                    .nth(self.left)
-                    .map_or(line.len(), |(i, _)| i);
+                let end = records::character_prefix(text, self.left);
                 (end, text[..end].chars().count())
             };
             self.out.write_all(&line[..take])?;

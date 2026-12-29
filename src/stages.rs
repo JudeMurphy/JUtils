@@ -567,7 +567,7 @@ fn read(
             if let Some(n) = head
                 && let Some((&path, query)) = args.split_last()
                 && tree::rg_path(path)
-                && let Some(status) = records::rg_preview(query, path, n, &mut out)
+                && let Some(status) = records::rg_preview(query, path, n, None, &mut out)
             {
                 return Some((status.ok()?, out.0));
             }
@@ -638,6 +638,19 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         && let Some(bytes) = filters::preview(source, filter, c)
     {
         return Some(out.write_all(&bytes).map(|()| 0));
+    }
+    if known
+        && let [["rg", query @ .., path], ..] = parts.as_slice()
+        && tree::rg_path(path)
+        && let Some(stages) = stage.get(parts[0].len() + 1..)
+    {
+        let mut buf = Buffer::default();
+        if let Some(code) = filters::rg_columns(query, path, stages, c, &mut buf) {
+            if code != 0 {
+                eprintln!("jutils: rg before :: returned {code}");
+            }
+            return Some(out.write_all(&buf.0).map(|()| code));
+        }
     }
     let head = match parts.as_slice() {
         [["rg", ..], ["head", args @ ..], ..] => filters::head_count(args),

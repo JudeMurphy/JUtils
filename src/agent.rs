@@ -159,6 +159,26 @@ impl Session {
                         files::preview(*end == "tail", &["-n", lines, path], width, true, out)
                     })
                 }
+                #[cfg(target_os = "macos")]
+                ["rg", bytes, flag, count @ .., needle, path]
+                    if !bytes.starts_with('0')
+                        && tree::rg_path(path)
+                        && env::var_os("RIPGREP_CONFIG_PATH").is_none() =>
+                {
+                    let limit = match count {
+                        [] => Some(usize::MAX),
+                        ["-m", n] if !n.starts_with('0') => files::number(n),
+                        _ => None,
+                    };
+                    files::number(bytes).zip(limit).and_then(|(width, limit)| {
+                        let cut = records::RgCut {
+                            width,
+                            bytes: true,
+                            check_rest: false,
+                        };
+                        records::rg_preview(&[flag, needle], path, limit, Some(cut), out)
+                    })
+                }
                 _ => None,
             },
             "wc" if args == ["-l"] => None, // stdin belongs exclusively to the protocol

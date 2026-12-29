@@ -33,6 +33,9 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+simdutf8 = "0.1.5"
+
 [dev-dependencies]
 rand_mt = { version = "6.1", default-features = false }
 wait-timeout = "0.2"

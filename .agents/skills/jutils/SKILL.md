@@ -72,7 +72,9 @@ For several sections in one approved text file use `["sed","-n","1,3p;20,22p","b
 
 For the first five hits in one approved text file, send `["rg","-n","-m","5","error|warning","file"]` in `jutils_read`. For a literal use `["rg","-nF","-m","5","TEXT","file"]`. Use `-F` to omit line numbers. The worker checks through EOF even with a positive limit. A miss returns 1. Status 2 means the pattern, file or size needs review. Omit the limit when every match matters.
 
-In the CLI use `jutils batch rg -nF TEXT FILE :: head -5`. For a short pattern preview use `jutils batch rg -n 'error|warning' FILE :: head -5 :: cut -c1-200`. A paired JBash can handle these reads in the shell. Use `rg -c` for a full match count. A no-match batch returns a nonzero status and names the failed stage.
+For wide hits send `["preview","rg","200","-n","-m","5","error|warning","log"]`. The 200 bytes include the line number and colon. Omit `"-m","5"` for every hit. A split UTF-8 character can produce `out_hex`. Use the CLI if the connected tool lacks this form.
+
+Use `LC_ALL=C jutils batch rg -n 'error|warning' FILE :: cut -c1-200` for 200 bytes per matching line. For the first five, add `:: head -5` before or after the cut. In a UTF-8 locale `-c` counts characters. A matching JBash can run these batches in the shell. Use `jutils batch rg -nF TEXT FILE :: head -5` for full literal hits or `rg -c` for a count. A miss names the failed stage and returns nonzero.
 
 - Use relative physical paths. No absolute operands, `..`, symlink traversal, shell, writes, stdin data or native fallback. `jutils_read` cannot run Git.
 - Index searches include hidden and ignored files and skip symlinks and private paths. Project searches skip private directories before reading ignore rules. Worker and MCP file reads reject private components such as `.git`, `.ssh`, `keys`, `.env*` and `*.pem` regardless of case. A worker listing that would show private entries returns status 2 without a partial list. The optional final path filter is a case-sensitive substring. `index lines` skips NUL-bearing files. Narrow the directory or filter first. Use a second call for ranges that depend on the hits.

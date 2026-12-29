@@ -21,6 +21,48 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Clipping numbered hits
+
+Keep signed `jutils` and `jutils-agent` from `081c3e6` in `$OLD` and build this revision with `cargo build --release --locked`. Put ripgrep on PATH. The comparisons here used ripgrep 16, macOS grep, cut and awk, plus GNU `gcut` 9.13, `uu-cut` 0.13.0 and mawk 1.3.4 (20261228). The harness includes the last three if available.
+
+```sh
+python3 -I bench/columns.py "$OLD/jutils" "target/release/jutils" --rounds 19 --seed 293180 --rg-cut cut-head --alternatives --native
+python3 -I bench/columns.py "$OLD/jutils" "target/release/jutils" --rounds 9 --seed 293181 --rg-cut all --row-bytes 4194304 --alternatives --native
+python3 -I bench/columns.py "$OLD/jutils" "target/release/jutils" --rounds 9 --seed 293182 --rg-cut all --alternatives --native --unicode --locale en_US.UTF-8
+python3 bench/columns.py "$OLD/jutils" "target/release/jutils" --rounds 13 --seed 293183 --rg-cut cut-head --alternatives --native --cold --late
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" "target/release/jutils-agent" --rounds 31 --seed 293184 --search-columns
+python3 -I bench/columns.py "$OLD/jutils" "target/release/jutils" --rounds 23 --seed 293187 --rg-cut head-cut --alternatives
+python3 -I bench/columns.py "$OLD/jutils" "target/release/jutils" --rounds 9 --seed 293188 --rg-cut all --alternatives --native
+```
+
+The CLI searches one file for `needle|other`, numbers the hits and keeps up to 200 positions per line, including the number and colon. `cut-head` limits the columns before selecting five lines. `head-cut` selects five lines first. `all` returns every hit. Each client starts a fresh process in a shuffled group. The runner checks every exit code, stderr and the expected bytes including the line breaks. For native pipelines it launches both stages directly and checks both statuses.
+
+On the same Apple M3 Ultra with other work running, macOS 27.0.1, these are group medians in milliseconds. Each file is 4 MiB. Standard rows are 512 bytes. The first five rows match in the warm preview test. In the cold test only the last five match. The harness evicts the fixture and verifies page residency before each group. In the other tests every row matches. UTF-8 uses `en_US.UTF-8` and counts characters. The other runs use the C locale and count bytes.
+
+| Workload | Clients | Previous | New | Previous → new peak MiB | Fastest external command | External ms | Wins vs previous |
+|---|---:|---:|---:|---:|---|---:|---:|
+| First five | 1 | 4.166 | 2.605 | 17.20 → 3.27 | macOS awk | 1.757 | 19/19 |
+| First five | 10 | 6.514 | 4.130 | 17.34 → 3.27 | macOS awk | 3.309 | 19/19 |
+| First five | 30 | 13.685 | 10.445 | 17.33 → 3.27 | macOS awk | 8.364 | 19/19 |
+| Last five, cold | 1 | 3.903 | 3.732 | 7.44 → 3.27 | mawk | 4.474 | 8/13 |
+| Last five, cold | 10 | 5.734 | 4.890 | 7.44 → 3.27 | mawk | 6.582 | 12/13 |
+| Last five, cold | 30 | 12.587 | 10.738 | 7.44 → 3.27 | mawk | 11.602 | 12/13 |
+| One 4 MiB line | 1 | 3.317 | 2.590 | 15.50 → 3.27 | mawk | 4.056 | 8/9 |
+| One 4 MiB line | 10 | 5.978 | 4.301 | 15.50 → 3.27 | mawk | 6.658 | 9/9 |
+| One 4 MiB line | 30 | 13.095 | 10.599 | 15.50 → 3.27 | mawk | 15.166 | 9/9 |
+| All, ASCII | 1 | 4.116 | 3.269 | 17.20 → 6.48 | rg + GNU cut | 6.667 | 9/9 |
+| All, ASCII | 10 | 7.349 | 5.623 | 17.42 → 6.50 | rg + uutils cut | 38.753 | 9/9 |
+| All, ASCII | 30 | 15.475 | 12.452 | 17.33 → 6.50 | rg + uutils cut | 282.617 | 9/9 |
+| All, UTF-8 | 1 | 11.476 | 4.366 | 16.95 → 8.58 | rg + uutils cut | 21.407 | 9/9 |
+| All, UTF-8 | 10 | 14.657 | 6.745 | 17.08 → 8.59 | rg + uutils cut | 84.928 | 9/9 |
+| All, UTF-8 | 30 | 26.880 | 13.734 | 17.89 → 8.58 | rg + uutils cut | 650.503 | 9/9 |
+
+Peak RSS is the median across clients and then across rounds. Wins count rounds where this release finished sooner. Large outputs go to separate temporary files. Timings include writes, process launches and competition for resources on this Mac. The large group times for external commands on dense files include that contention.
+
+For early hits the external commands can stop after line five. JUtils still checks the rest of the input for binary data. On 4 KiB, the single-client five-hit median was 2.323 → 2.284 ms, with 11 wins in 19 pairs. At ten clients it rose from 3.835 to 4.052 ms. macOS awk finished in 1.723 and 3.196 ms respectively. Repeating just the two JUtils builds with `--clients 10 --rounds 101 --seed 293192` in place of `--native --rounds 19 --seed 293180` gave 4.264 → 4.307 ms on 4 KiB and 49 wins in 101 pairs. That is no clear speedup. The same repeat on 4 MiB gave 6.801 → 4.583 ms with 101 wins. Neither installed awk counted multibyte characters correctly for this UTF-8 task, so the UTF-8 comparison includes only commands with matching output. Selecting five hits before cutting already had a fast path. On 4 MiB that order changed from 2.367 to 2.259 ms at one client, with 14 wins in 23 pairs.
+
+The MCP run shuffles 31 rounds on warm connections after one warm-up. It asks for five numbered hits on 4 MiB of 32 KiB lines. At 30 clients the previous and new full replies took 4.502 and 4.483 ms. Each reply used 163,981 bytes on the wire at the median. Requesting 200 bytes per hit took 3.649 ms and used 1,136 bytes. That request returns less text. Use it only when the remaining columns are unnecessary.
+
 ## Byte previews of long lines
 
 Use `d8d9c93` as the baseline. Set `OLD` to the directory containing its signed `jutils` and `jutils-agent`. Build this revision with `cargo build --release --locked`. Run each comparison on the same Mac.

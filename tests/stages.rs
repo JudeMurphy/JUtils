@@ -627,6 +627,37 @@ fn a_tree_search_keeps_its_place_in_a_file() {
 }
 
 #[test]
+fn five_clipped_hits_in_an_eight_mib_log_do_not_report_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let row = "log entry with enough text for a preview.......................\n";
+    assert_eq!(row.len(), 64);
+    fs::write(root.join("log"), row.repeat(1 << 17)).unwrap();
+    let wanted: String = (1..=5).map(|i| format!("{i}:{}\n", &row[..18])).collect();
+    // The numbered matches cross 8 MiB. Model rg returning 1 on an early pipe close.
+    let bin = root.join("rg");
+    fs::write(&bin, format!("#!/bin/sh\nprintf '%s' '{wanted}'\nexit 1\n")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let args = "rg -n entry|warning log :: cut -c1-20 :: head -5";
+    for locale in ["C", "en_US.UTF-8"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(root)
+            .env_clear()
+            .env("LC_ALL", locale)
+            .env("PATH", root)
+            .arg("batch")
+            .args(args.split(' '))
+            .output()
+            .unwrap();
+        assert_eq!(result.stdout, wanted.as_bytes());
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{locale} {result:?}"
+        );
+    }
+}
+
+#[test]
 fn rg_preview_keeps_ripgrep_status_on_large_and_unusual_paths() {
     use std::io::Write;
 
