@@ -1,10 +1,10 @@
 ![JUtils, fast file tools for macOS by Jude Murphy](docs/images/jutils.jpg)
 
-**The fastest tool in our 64 MiB log search.** JUtils beat ripgrep with GNU tail by skipping the work of formatting a million unwanted matches.
+**Fastest in our 128 MiB log search.** JUtils returned the last five hits without formatting the other two million matches.
 
 | Agent task | JUtils | Speedup |
 |---|---:|---:|
-| [Last 5 hits](bench/README.md#last-matching-lines) | 8.68 ms | **11×** vs rg + tail |
+| [Last 5 hits](bench/README.md#last-five-hits-in-large-logs) | 14.73 ms | **152×** vs the previous JUtils |
 | [21 numbered lines](bench/results.md#how-it-compares) | 9.1 ms | **121×** vs macOS |
 | [Batch 7 reads](docs/benchmarks.md#agent-workflows) | 2.2 ms | **22×** vs macOS |
 

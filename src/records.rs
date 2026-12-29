@@ -1151,6 +1151,73 @@ impl LastHits {
         }
     }
 }
+
+// A complete set of hits near EOF makes earlier matches irrelevant. Probe
+// whole lines only. The forward scan still validates and numbers the file.
+#[cfg(target_os = "macos")]
+fn tail_start(
+    file: &File,
+    size: u64,
+    matcher: &crate::tree::Matcher<'_>,
+    mut need: usize,
+) -> Option<u64> {
+    use crate::tree::Matcher;
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = 128 * 1024;
+    // The CLI can leave a costly full scan to ripgrep. Give slow expressions
+    // one block to find dense hits, more if they can skip the rest of a row.
+    let large = !crate::SESSION && size > crate::tree::RG_FILE_LIMIT as u64;
+    let cheap = match matcher {
+        Matcher::Text(..) => true,
+        Matcher::Choices(ac) => ac.patterns_len() <= 4,
+        Matcher::Lines(lines) => lines.texts().is_some_and(|ac| ac.patterns_len() <= 4),
+    };
+    let (width, blocks) = if cheap || matches!(matcher, Matcher::Lines(lines) if lines.skips_rows())
+    {
+        (BLOCK, (size / 32 / BLOCK as u64).min(64))
+    } else {
+        (8192, 1)
+    };
+    let chunk = &mut [0; BLOCK][..width];
+    let mut end = size;
+    for _ in 0..blocks {
+        let offset = end - width as u64;
+        if file.read_exact_at(chunk, offset).is_err() {
+            break;
+        }
+        let Some(start) = memchr(b'\n', chunk) else {
+            break;
+        };
+        let mut rows = &chunk[start + 1..];
+        if rows.is_empty() {
+            break;
+        }
+        // Revisit the partial first row as the last row of the preceding block.
+        end = offset + start as u64 + 1;
+        let wanted = need;
+        while !rows.is_empty()
+            && let Some(at) = matcher.find(rows)
+            && let Some(end) = memchr(b'\n', &rows[at..])
+        {
+            need -= 1;
+            if need == 0 {
+                return Some(offset);
+            }
+            rows = &rows[at + end + 1..];
+        }
+        if large
+            && cheap
+            && need == wanted
+            && matches!(matcher, Matcher::Text(_, true) | Matcher::Lines(_))
+            && !matcher.absent(rows)
+        {
+            // Required literals are present but the expression keeps rejecting them.
+            return None;
+        }
+    }
+    (!large || cheap).then_some(0)
+}
+
 /// A single-file preview. Callers discard their private buffer on any decline.
 #[cfg(target_os = "macos")]
 pub(crate) fn rg_preview(
@@ -1189,8 +1256,26 @@ pub(crate) fn rg_preview(
     };
     let matcher = Request::matcher(&[needle], syntax, false, Bounds::Open, false)?;
     let (file, meta) = crate::files::regular_info(path)?;
-    if !crate::SESSION && meta.len() > crate::tree::RG_FILE_LIMIT as u64 {
-        return None;
+    let start = if tail && meta.len() >= 16 << 20 {
+        tail_start(&file, meta.len(), &matcher, limit)?
+    } else {
+        // A prefix can close the search pipe early and change the exit status.
+        if !crate::SESSION && meta.len() > crate::tree::RG_FILE_LIMIT as u64 {
+            return None;
+        }
+        0
+    };
+    // For a few alternatives, separate vector searches rule out whole blocks.
+    // Only split confirmed literal choices. Regex literals come from the parser.
+    let mut literals = Vec::new();
+    if tail && start == 0 && meta.len() >= 1 << 20 {
+        match &matcher {
+            Matcher::Choices(ac) if ac.patterns_len() <= 4 && ac.min_pattern_len() >= 2 => {
+                literals.extend(needle.split('|').map(Finder::new));
+            }
+            Matcher::Lines(lines) => literals.extend(lines.required.iter().map(Finder::new)),
+            _ => {}
+        }
     }
     let mut last = LastHits::default();
     let mut input = (&file).take(meta.len());
@@ -1200,8 +1285,12 @@ pub(crate) fn rg_preview(
     let prefix = cut.filter(|c| c.bytes).map(|c| c.width);
     let remaining = std::cell::Cell::new(limit);
     let mut advance_io = crate::files::file_read_ahead(&file, meta.len());
+    let skip = std::cell::Cell::new(start);
     let selecting = |bytes| {
         advance_io(bytes);
+        if start != 0 {
+            skip.set(skip.get().saturating_sub(bytes as u64));
+        }
         check_utf8 || remaining.get() != 0
     };
     let append = |row: &mut Vec<u8>, part: &[u8], hit| match (prefix, &matcher) {
@@ -1261,6 +1350,19 @@ pub(crate) fn rg_preview(
             if matches!(mode, Mode::Number) {
                 index += records_in_chunk(rows);
             }
+            if skip.get() != 0 {
+                return Ok(true);
+            }
+            if hit.is_none() && rows.len() >= 4096 {
+                let absent = if literals.is_empty() {
+                    matcher.absent(rows)
+                } else {
+                    literals.iter().all(|f| f.find(rows).is_none())
+                };
+                if absent {
+                    return Ok(true);
+                }
+            }
             last.retain(rows, index, hit, &matcher, limit, prefix);
             return Ok(true);
         }
@@ -1291,7 +1393,7 @@ pub(crate) fn rg_preview(
             if !tail {
                 return Some(Ok(u8::from(limit == remaining.get())));
             }
-            if last.rows.len() != last.needed {
+            if last.rows.len() != last.needed || start != 0 && last.needed < limit {
                 return None;
             }
             let status = u8::from(last.rows.is_empty());

@@ -21,6 +21,59 @@ work=$(mktemp -d) && cd "$work" && python3 -I "$script" \
 
 The Before column uses the same commands with only the JUtils executable changed. Both versions participate in every randomized round. Omit `--before` to run without a baseline.
 
+## Last five hits in large logs
+
+On an Apple M3 Ultra with macOS 27.0.1, a fresh process took **14.73 ms** to return five numbered hits from a warm 128 MiB log with 2,097,152 matches. The fastest external pipeline took **185.72 ms**. The previous JUtils release used a pipe above 64 MiB. Median CPU time fell from 2,446 to 13.96 ms. The release check used seven shuffled rounds with seed 297521. The earlier seven rounds with seed 297082 measured 2,267.95 and 14.46 ms.
+
+Use `LC_ALL=C jutils batch rg -n 'needle|other' log :: tail -5`. JUtils checks every byte. When the suffix already contains five hits, it can count preceding lines without matching them. Each row below is a median in milliseconds from shuffled rounds on this shared Mac, including process startup. All commands had to return exactly the expected bytes, a successful status at each stage and no errors.
+
+| File | Distribution | f1c206d | New | Wins vs f1c206d | Fastest rival | Rival ms |
+|---|---|---:|---:|---:|---|---:|
+| 4 KiB | First line | 1.78 | 1.75 | 16/25 | macOS awk | 1.37 |
+| 4 MiB | First line | 2.94 | 2.46 | 24/25 | rg + macOS tail | 3.49 |
+| 64 MiB | Sparse | 20.07 | 9.24 | 9/9 | rg + macOS tail | 16.42 |
+| 65 MiB | All | 1,137.74 | 8.36 | 7/7 | rg + GNU tail | 85.70 |
+| 65 MiB cold | Sparse | 23.61 | 15.57 | 9/9 | rg + GNU tail | 20.90 |
+| 128 MiB | All | 2,245.15 | 14.73 | 7/7 | rg + uutils tail | 185.72 |
+| 128 MiB | Sparse | 31.45 | 14.79 | 11/11 | rg + macOS tail | 28.67 |
+| 128 MiB | First line | 31.41 | 22.42 | 11/11 | rg + macOS tail | 29.05 |
+
+The input uses 64-byte rows. Sparse means one match in every 4,096 rows, starting with row one. First line means exactly one match. Only the cold case requires zero resident fixture pages before every trial. Times on 4 KiB files are tied with the previous version and macOS awk still leads. With a warm sparse 1 GiB file, JUtils went from 209.31 to 99.03 ms in nine pairs. That run compared JUtils versions only.
+
+For the same 128 MiB file, each CLI client starts a fresh process. Each MCP client reuses one open connection and calls `jutils_read` with `["preview","rg","200","-n","tail","5","needle|other","log"]`. Group medians in milliseconds over 13 pairs per size. Wins compare the new version with `f1c206d`.
+
+| Mode | Distribution | 1 client | 10 clients | 30 clients | Wins 1/10/30 | Reply bytes per client |
+|---|---|---:|---:|---:|---|---:|
+| CLI | Sparse | 29.67 → 13.91 | 37.44 → 18.71 | 100.58 → 53.26 | 13/13/13 | Text |
+| MCP | Sparse | 32.75 → 11.61 | 35.37 → 15.40 | 52.40 → 53.23 | 13/13/4 | 490 |
+| MCP | First line | 32.61 → 18.83 | 35.38 → 21.99 | 53.07 → 54.70 | 13/13/2 | 188 |
+| MCP | All | 11.72 → 10.94 | 16.34 → 16.52 | 52.48 → 53.53 | 13/8/4 | 490 |
+
+All three 30-client MCP medians were slightly slower. Every reader still has to check the full 128 MiB. Across 30 clients that is 3.75 GiB per request group.
+
+<details>
+<summary>Reproduce the large log runs</summary>
+
+Use native release builds from `f1c206d` in `$OLD` and this revision in `target/release`. For a separate UTF-8 control on 65 MiB with 4,096-byte rows, clipping to 200 characters before selecting five hits took 13.87 ms versus 571.77 ms. All seven pairs favored the new reader. The 32 KiB control took 1.99 versus 1.92 ms. The external tools and versions are listed under [Last matching lines](#last-matching-lines).
+
+```sh
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 65 --alternatives --native --clients 1 --seed 297081 --rounds 7
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 128 --alternatives --native --clients 1 --seed 297521 --rounds 7
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 128 --sparse --alternatives --native --clients 1 --seed 297083 --rounds 11
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 128 --early --alternatives --native --clients 1 --seed 297084 --rounds 11
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 65 --sparse --alternatives --native --clients 1 --cold --seed 297085 --rounds 9
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 64 --sparse --alternatives --native --clients 1 --seed 297086 --rounds 9
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 1024 --sparse --alternatives --clients 1 --seed 297087 --rounds 9
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" target/release/jutils-agent --large-tail sparse --clients 1 10 30 --seed 297088 --rounds 13
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" target/release/jutils-agent --large-tail early --clients 1 10 30 --seed 297089 --rounds 13
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" target/release/jutils-agent --large-tail dense --clients 1 10 30 --seed 297090 --rounds 13
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 128 --sparse --alternatives --clients 1 10 30 --seed 297091 --rounds 13
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut cut-tail --large-mib 65 --row-bytes 4096 --locale en_US.UTF-8 --unicode --clients 1 --seed 297095 --rounds 7
+python3 -I bench/columns.py "$OLD/jutils" target/release/jutils --rg-tail --large-mib 4 --alternatives --early --native --clients 1 --seed 297098 --rounds 25
+```
+
+</details>
+
 ## Last matching lines
 
 Compare with the native JUtils executables from `6e3ce3a` in `$OLD`. Build this revision with `cargo build --release --locked`. Put ripgrep on PATH. The run used ripgrep 16, macOS grep, tail, cut and awk, plus mawk 1.3.4 (20261228), GNU coreutils 9.13 and uutils coreutils 0.13.0. Put `mawk`, `gtail`, `gcut`, `uu-tail` and `uu-cut` on PATH to include them.
@@ -67,7 +120,7 @@ Median milliseconds for the whole group on an Apple M3 Ultra, macOS 27.0.1, unde
 | 8 MiB | 1 | 150.722 | 3.370 | 21/21 | ripgrep + GNU tail | 14.943 |
 | 64 MiB | 1 | 1178.013 | 8.684 | 7/7 | ripgrep + GNU tail | 95.266 |
 
-The 64 MiB file has 1,048,576 matching rows. Formatting every hit used to exceed the 8 MiB intermediate limit, sending the search through a pipe. The new filter scans through EOF and formats only the requested rows. Median CPU time fell from 1,280.43 to 8.01 ms and peak RSS from 156.44 to 3.38 MiB. For each pipeline we sum CPU time and report the largest process RSS from `wait4`. Ripgrep took 1,124.21 ms with macOS tail, 95.27 ms with GNU tail and 98.35 ms with uutils tail. The five-row mawk program took 113.13 ms. The CLI uses this optimized search through 64 MiB. Larger files can use an external pipeline.
+The 64 MiB file has 1,048,576 matching rows. Formatting every hit used to exceed the 8 MiB intermediate limit, sending the search through a pipe. The new filter scans through EOF and formats only the requested rows. Median CPU time fell from 1,280.43 to 8.01 ms and peak RSS from 156.44 to 3.38 MiB. For each pipeline we sum CPU time and report the largest process RSS from `wait4`. Ripgrep took 1,124.21 ms with macOS tail, 95.27 ms with GNU tail and 98.35 ms with uutils tail. The five-row mawk program took 113.13 ms. That release used the optimized search through 64 MiB. See [larger files](#last-five-hits-in-large-logs) for the current results.
 
 On the 4 MiB file, both JUtils builds stayed in process. Peak RSS with one reader fell from 18.16 to 3.38 MiB. In the separate 57-round comparison, the new build won 57, 57 and 56 trials for 1, 10 and 30 readers. At 4 KiB it won 30, 31 and 30 trials, too close to call. The macOS awk command won all 17 single-reader comparisons on 4 KiB against the new CLI.
 

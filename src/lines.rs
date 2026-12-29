@@ -7,6 +7,7 @@ use memchr::{memchr, memrchr};
 /// Bytes of a class.
 type Set = [u64; 4];
 const HIT: u16 = 0;
+const SKIP: u16 = u16::MAX;
 const START: u16 = 1;
 /// Larger patterns cost more to prepare than they save.
 const NODES: usize = 4000;
@@ -63,6 +64,8 @@ pub(crate) struct Lines {
     end: Vec<bool>,
     /// Finds texts of which every matching line has at least one.
     texts: Option<AhoCorasick>,
+    /// Small sets of required literals for case-sensitive ripgrep block checks.
+    pub(crate) required: Vec<Vec<u8>>,
     /// The locale or ripgrep can answer otherwise where a character has several bytes.
     pub(crate) only_ascii: bool,
 }
@@ -522,16 +525,22 @@ impl Lines {
         only_ascii |= bounds == Bounds::Word;
         let mut nodes = vec![Node::Match];
         let first = compile(&ast, 0, &mut nodes)?;
+        let mut required = Vec::new();
         let texts = texts(&ast, fold)
             .filter(|all| all.len() <= 64 && all.iter().all(|text| text.len() > 2))
             .and_then(|all| {
-                AhoCorasick::builder()
+                let ac = AhoCorasick::builder()
                     .ascii_case_insensitive(fold)
-                    .build(all)
-                    .ok()
+                    .build(&all)
+                    .ok()?;
+                if ripgrep && !fold && (2..=4).contains(&all.len()) {
+                    required = all;
+                }
+                Some(ac)
             });
         Some(Self {
             texts,
+            required,
             only_ascii,
             ..Self::table(&nodes, first, ripgrep)?
         })
@@ -654,6 +663,10 @@ impl Lines {
             if states.len() > STATES {
                 return None;
             }
+            // Once an anchored match has failed, only a newline can restart it.
+            if !at_end && row.iter().all(|&target| target as usize == at) {
+                row.fill(SKIP);
+            }
             next.extend(column.iter().map(|&c| row[c]));
             next[at * 256 + usize::from(b'\n')] = if at_end { HIT } else { START };
             at += 1;
@@ -662,8 +675,14 @@ impl Lines {
             next,
             end,
             texts: None,
+            required: Vec::new(),
             only_ascii: false,
         })
+    }
+
+    /// The table can skip the rest of a failed line.
+    pub(crate) fn skips_rows(&self) -> bool {
+        self.next.contains(&SKIP)
     }
 
     /// Texts of which every match contains one.
@@ -716,15 +735,24 @@ impl Lines {
     }
 
     fn scan(&self, data: &[u8]) -> Option<usize> {
-        let mut state = START;
-        for (i, &b) in data.iter().enumerate() {
-            state = self.next[usize::from(state) * 256 + usize::from(b)];
-            if state == HIT {
-                return Some(i);
+        let mut start = 0;
+        'line: loop {
+            let mut state = START;
+            for (i, &b) in data[start..].iter().enumerate() {
+                state = self.next[usize::from(state) * 256 + usize::from(b)];
+                match state {
+                    HIT => return Some(start + i),
+                    SKIP => {
+                        start += i + 1;
+                        start += memchr(b'\n', &data[start..])? + 1;
+                        continue 'line;
+                    }
+                    _ => {}
+                }
             }
+            let open = data.last().is_some_and(|&b| b != b'\n');
+            return (open && self.end[usize::from(state)]).then_some(data.len());
         }
-        let open = data.last().is_some_and(|&b| b != b'\n');
-        (open && self.end[usize::from(state)]).then_some(data.len())
     }
 }
 
@@ -734,6 +762,17 @@ fn lines_match_like_macos_grep() {
     // The first letter of a class alone must not pick the lines to look at.
     let lines = Lines::new(&["[Aa]foo"], Syntax::Extended, false, Bounds::Open, false).unwrap();
     assert_eq!(lines.find(b"x\nafoo\n"), Some(5));
+    let anchor = Lines::new(
+        &["^n[ae]x$|^q."],
+        Syntax::Ripgrep,
+        false,
+        Bounds::Open,
+        false,
+    )
+    .unwrap();
+    assert_eq!(anchor.find(b"none qx\n\nno\nnex"), Some(15));
+    assert_eq!(anchor.find(b"nexx\nq!\n"), Some(6));
+    assert_eq!(anchor.find(b"other\nno nex"), None);
     // JUTILS_CASES=20000 for the long comparison.
     let cases: usize = std::env::var("JUTILS_CASES").map_or(150, |v| v.parse().unwrap());
     let mut seed = std::env::var("JUTILS_SEED").map_or(7u64, |v| v.parse().unwrap());

@@ -681,7 +681,7 @@ fn five_clipped_hits_in_an_eight_mib_log_do_not_report_a_miss() {
 }
 
 #[test]
-fn rg_preview_keeps_ripgrep_status_on_large_and_unusual_paths() {
+fn rg_large_tail_reads_through_eof_while_head_and_unusual_paths_keep_pipe_status() {
     use std::io::Write;
 
     let dir = tempfile::tempdir().unwrap();
@@ -691,27 +691,47 @@ fn rg_preview_keeps_ripgrep_status_on_large_and_unusual_paths() {
     fs::write(&bin, "#!/bin/sh\nprintf '1:foo\\n2:foo\\n3:foo\\n'\nexit 1\n").unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     let mut log = fs::File::create(root.join("log")).unwrap();
-    let block = b"foo\n".repeat(1 << 18);
+    let mut block = b"foo\n".repeat(1 << 18);
+    // All sparse hits start on a 128 KiB read boundary.
+    for part in block.chunks_exact_mut(256 << 10) {
+        part[..3].copy_from_slice(b"bar");
+    }
     for _ in 0..65 {
         log.write_all(&block).unwrap();
     }
-    let check = |path: &str| {
-        let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+    let run = |path: &str, filter: &str, query: &str| {
+        Command::new(env!("CARGO_BIN_EXE_jutils"))
             .current_dir(root)
             .env_clear()
             .env("PATH", root)
             .env("LC_ALL", "C")
-            .args(["batch", "rg", "-n", "foo|bar", path, "::", "head", "-3"])
+            .args(["batch", "rg", "-n", query, path, "::", filter, "-3"])
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let delegated = |path, filter| {
+        let r = run(path, filter, "foo|bar");
         assert_eq!(r.stdout, b"1:foo\n2:foo\n3:foo\n");
         assert_eq!(r.status.code(), Some(1), "{path}: {r:?}");
         assert!(String::from_utf8_lossy(&r.stderr).contains("rg before :: returned 1"));
     };
-    check("log");
+    delegated("log", "head");
+    for (query, expected) in [
+        ("foo|bar", "17039358:foo\n17039359:foo\n17039360:foo\n"),
+        ("bar|baz", "16842753:bar\n16908289:bar\n16973825:bar\n"),
+    ] {
+        let r = run("log", "tail", query);
+        assert_eq!(r.stdout, expected.as_bytes(), "{query}");
+        assert!(r.status.success() && r.stderr.is_empty(), "{r:?}");
+    }
+    // Even after 64 MiB, a NUL must hand the entire result back to ripgrep.
+    log.write_all(b"\0").unwrap();
+    delegated("log", "tail");
     log.set_len(4096).unwrap();
-    check("././log");
-    check(".//log");
+    for path in ["././log", ".//log"] {
+        delegated(path, "head");
+        delegated(path, "tail");
+    }
 }
 
 #[test]

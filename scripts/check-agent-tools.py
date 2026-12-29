@@ -73,14 +73,16 @@ def check_mcp():
     tail = request(4, "tools/call", name="jutils_read",
                    arguments={"reads": [["tail", "-1", "one.py"], ["preview", "head", "1", "3", "one.py"],
                                         ["preview", "rg", "5", "-n", "-m", "1", "def|return", "one.py"],
-                                        ["preview", "rg", "8", "-n", "tail", "1", "def|return", "one.py"]]})
+                                        ["preview", "rg", "8", "-n", "tail", "1", "def|return", "one.py"],
+                                        ["preview", "rg", "8", "-n", "tail", "2", "^[dD]e|^ +[rR]", "one.py"]]})
     hello, reply = frames("jterm-exec", str(bin_dir / "jutils-agent"), "--mcp", "--root",
                           str(Path.cwd()), requests=[*messages[:2], tail])
     result = reply.get("result", {})
     require(hello.get("id") == 1 and reply.get("id") == 4 and result and not result.get("isError")
             and json.loads(result["content"][0]["text"]) == [
                 {"status": 0, "out": "    return 1\n"}, {"status": 0, "out": "def\n"},
-                {"status": 0, "out": "1:def\n"}, {"status": 0, "out": "2:    re\n"}],
+                {"status": 0, "out": "1:def\n"}, {"status": 0, "out": "2:    re\n"},
+                {"status": 0, "out": "1:def pr\n2:    re\n"}],
             "JTerm MCP tail or preview read failed. Check jutils-agent.")
     index = context["index"]
     require(index["reused"] == 2 and index["rescanned"] == index["parsed"] == 0,

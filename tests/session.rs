@@ -207,6 +207,37 @@ fn last_matches_preview_validates_the_entire_file_before_replying() {
 }
 
 #[test]
+fn large_last_matches_number_rows_and_validate_the_skipped_prefix() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = fixture();
+    let root = dir.path();
+    let mut file = fs::File::create(root.join("log")).unwrap();
+    file.write_all(b"error 9\n").unwrap();
+    let block = b"normal row here\n".repeat(1 << 16);
+    for _ in 0..16 {
+        file.write_all(&block).unwrap();
+    }
+    file.write_all(b"W12: first\nE03: second\nW95: last")
+        .unwrap();
+    let mut client = Client::new(root, &[]);
+    let preview = |flag, n, term| json!(["preview", "rg", "24", flag, "tail", n, term, "log"]);
+    let codes = preview("-n", "2", "^[EW][0-9]+:");
+    let early = preview("-n", "3", "^(error|warning) [0-9]+");
+    let rows = client.read(json!([codes, early]));
+    assert_eq!(
+        rows[0],
+        json!({"status":0,"out":"1048579:E03: second\n1048580:W95: last\n"})
+    );
+    assert_eq!(rows[1], json!({"status":0,"out":"1:error 9\n"}));
+    file.write_all_at(&[0xff], 0).unwrap();
+    assert_refused_without_output(client.read(json!([codes])).as_array().unwrap());
+    file.write_all_at(&[0], 0).unwrap();
+    let fixed = preview("-nF", "2", ":");
+    assert_refused_without_output(client.read(json!([fixed])).as_array().unwrap());
+}
+
+#[test]
 fn search_preview_counts_the_line_number_and_checks_past_the_last_hit() {
     let dir = fixture();
     let root = dir.path();
@@ -520,6 +551,7 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains("rg -nF TEXT FILE :: head -5"));
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));
+                    assert!(description.contains("large logs") && skill.contains("large logs"));
                     assert!(description.contains("'-nF','-m','5'"));
                     assert!(description.contains("'-n','-m','5','error|warning'"));
                     assert!(skill.contains(r#"["rg","-n","-m","5","error|warning","file"]"#));

@@ -17,6 +17,16 @@ def range_row(line):
     return f"{line % 256:03} ".encode() + b"x" * 59 + b"\n"
 
 
+def emit_rows(file, row, count):
+    # Keep fixture generation bounded even for a GiB of dense matches.
+    batch = min(count, max(1, (1 << 20) // len(row)))
+    if batch:
+        block = row * batch
+        for _ in range(count // batch):
+            file.write(block)
+        file.write(row * (count % batch))
+
+
 def launch(cmd, env, files, filters):
     if not filters:
         pid = os.posix_spawn(cmd[0], cmd, env, file_actions=files)
@@ -50,16 +60,19 @@ def main():
     search.add_argument("--rg-tail", action="store_true", help="last five matching lines in JUtils batch")
     search.add_argument("--rg-cut", choices=("all", "cut-head", "head-cut", "cut-tail", "tail-cut"),
                         help="clip numbered hits to 200 columns, optionally keeping the first or last five")
-    parser.add_argument("--large-mib", type=int, choices=(4, 8, 32, 64), default=4,
-                        help="size of the larger warm search preview fixture")
+    parser.add_argument("--large-mib", type=int, choices=(4, 8, 32, 64, 65, 128, 512, 1024), default=4,
+                        help="size of the larger search preview fixture")
+    distribution = parser.add_mutually_exclusive_group()
+    distribution.add_argument("--sparse", action="store_true", help="match every 4096th row starting at row one")
+    distribution.add_argument("--early", action="store_true", help="match only the first row")
+    distribution.add_argument("--late", action="store_true", help="put the five search hits at EOF")
     parser.add_argument("--row-bytes", type=int, choices=(64, 512, 4096, 32768, 1048576, 4194304), default=512,
                         help="line length including LF for --rg-cut")
     parser.add_argument("--unicode", action="store_true", help="mix accented text and emoji into --rg-cut rows")
     search.add_argument("--rg-count", choices=["hits", "inverse", "log", "sparse"],
                         help="count selected lines in JUtils rg")
     search.add_argument("--sed-ranges", action="store_true", help="nine lines from three parts of a log")
-    parser.add_argument("--cold", action="store_true", help="evict and verify only the 4 MiB tail or search fixture")
-    parser.add_argument("--late", action="store_true", help="put the five search hits at EOF")
+    parser.add_argument("--cold", action="store_true", help="evict and verify only the larger tail or search fixture")
     parser.add_argument("--alternatives", action="store_true", help="use needle|other for search previews")
     parser.add_argument("--native", action="store_true", help="include native commands for the chosen task")
     parser.add_argument("--seed", type=int, default=2812)
@@ -73,8 +86,14 @@ def main():
     preview = args.rg_head or args.rg_tail or args.rg_cut
     if (args.late or args.alternatives) and not preview:
         parser.error("--late and --alternatives need a search preview")
-    if args.large_mib != 4 and (not preview or args.cold):
-        parser.error("--large-mib needs a warm search preview")
+    if args.large_mib != 4 and not preview:
+        parser.error("--large-mib needs a search preview")
+    if args.large_mib > 64 and not last:
+        parser.error("sizes over 64 MiB need a search ending in tail or tail then cut")
+    if args.rg_cut and (args.large_mib << 20) % args.row_bytes:
+        parser.error("the larger input must fit a whole number of rows")
+    if (args.sparse or args.early) and not args.rg_tail:
+        parser.error("--sparse and --early need --rg-tail")
     if args.unicode and not args.rg_cut:
         parser.error("--unicode needs --rg-cut")
     if args.cold and (args.rg_count or args.sed_ranges):
@@ -155,13 +174,20 @@ def main():
                 row = b"x\n" if args.rg_count == "hits" else b"y\n"
             else:
                 row = match if preview else b"text " + b"." * ((size // 4) - 6) + b"\n"
-            if args.late:
-                n = size // len(row)
-                data = row.replace(b"needle", b"normal") * max(0, n - 5) + row * min(5, n)
-            else:
-                data = row * (size // len(row))
-            Path(tmp, str(size)).write_bytes(data)
-            del data
+            count = size // len(row)
+            with Path(tmp, str(size)).open("wb") as fixture:
+                if args.early:
+                    fixture.write(row)
+                    emit_rows(fixture, row.replace(b"needle", b"normal"), count - 1)
+                elif args.sparse:
+                    group = row + row.replace(b"needle", b"normal") * 4095
+                    emit_rows(fixture, group, count // 4096)
+                    fixture.write(group[:(count % 4096) * len(row)])
+                elif args.late:
+                    emit_rows(fixture, row.replace(b"needle", b"normal"), max(0, count - 5))
+                    fixture.write(row * min(5, count))
+                else:
+                    emit_rows(fixture, row, count)
 
         def measure(name, size, repeats, expected, ready):
             path = str(size)
@@ -255,7 +281,12 @@ def main():
                             count = size // len(match)
                             first = max(1, count - 4) if args.late or last else 1
                             end = count + 1 if args.rg_cut == "all" else min(count + 1, first + 5)
-                            hits = (f"{i}:".encode() + match for i in range(first, end))
+                            numbers = range(first, end)
+                            if args.early:
+                                numbers = (1,)
+                            elif args.sparse:
+                                numbers = range(1, count + 1, 4096)[-5:]
+                            hits = (f"{i}:".encode() + match for i in numbers)
                             if args.unicode and args.locale != "C":
                                 expected = b"".join(hit[:-1].decode()[:200].encode() + b"\n" for hit in hits)
                             else:
@@ -273,7 +304,8 @@ def main():
                                 start, end, cpu, rss, faults, blocks = zip(*(job.result() for job in jobs))
                                 print(json.dumps(dict(
                                     case=f"{size}x{repeats}", width=clients, trial=trial, which=name,
-                                    cold=args.cold, late=args.late, alternatives=args.alternatives,
+                                    cold=args.cold, late=args.late, sparse=args.sparse, early=args.early,
+                                    alternatives=args.alternatives,
                                     rg_tail=last, rg_cut=args.rg_cut, row_bytes=length if args.rg_cut else None,
                                     unicode=args.unicode, locale=args.locale,
                                     wall=(max(end) - min(start)) / 1e6,

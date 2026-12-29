@@ -49,9 +49,20 @@ async def run(args, root):
                 agents[key] = [await stack.enter_async_context(connection(agent, root, env))
                                for _ in range(width)]
             request_id = 1
-            for lines in (64, 2048, 65536):
+            for lines in ((2 << 20,) if args.large_tail else (64, 2048, 65536)):
                 name = f"log-{lines}"
-                if args.columns or args.search_columns:
+                if args.large_tail:
+                    miss = row.replace(b"needle", b"normal")
+                    step = {"dense": 1, "sparse": 4096, "early": lines}[args.large_tail]
+                    block = row * 4096 if step == 1 else row + miss * 4095
+                    with Path(root, name).open("wb") as file:
+                        for i in range(0, lines, 4096):
+                            file.write(block)
+                            if not i and step == lines:
+                                block = miss * 4096
+                    wanted = b"".join(f"{i}:".encode() + row for i in range(1, lines + 1, step)[-5:])
+                    methods = ["before", "after"]
+                elif args.columns or args.search_columns:
                     # Same input sizes as the other modes, with wider lines.
                     length = {64: 256, 2048: 8192, 65536: 32768}[lines]
                     data = b"".join(str(i).encode().ljust(length - 1, b"x") + b"\n"
@@ -82,7 +93,10 @@ async def run(args, root):
                     for method in rng.sample(methods, len(methods)):
                         request_id += 1
                         limited = args.bounded or method == "preview"
-                        if args.search_columns:
+                        if args.large_tail:
+                            reads = [["preview", "rg", "200", "-n", "tail", "5", "needle|other", name]]
+                            expected = [dict(status=0, out=wanted.decode())]
+                        elif args.search_columns:
                             query = ["rg", "-n", "-m", "5", "x|other", name]
                             reads = [["preview", "rg", "200", *query[1:]]] if limited else [query]
                             expected = [dict(status=0, out=(clipped if limited else tail).decode())]
@@ -118,7 +132,7 @@ async def run(args, root):
                         if trial >= 0:
                             print(json.dumps(dict(lines=len(data) // length if args.columns or args.search_columns else lines,
                                                   input_bytes=lines * len(row), clients=width, trial=trial,
-                                                  method=method, ms=elapsed / 1e6,
+                                                  method=method, large_tail=args.large_tail, ms=elapsed / 1e6,
                                                   bytes=len(replies[0]))))
 
 
@@ -131,6 +145,8 @@ if __name__ == "__main__":
     mode.add_argument("--search-columns", action="store_true", help="compare five numbered hits and their prefixes")
     mode.add_argument("--ends", action="store_true", help="read the first and last five lines together")
     mode.add_argument("--rg-tail", action="store_true", help="compare all hits with the last five numbered hits")
+    mode.add_argument("--large-tail", choices=("dense", "sparse", "early"),
+                      help="same last-five query on 128 MiB with all, every 4096th or just the first row matching")
     mode.add_argument("--bounded", action="store_true", help="compare five hits with -nF and the new -n pattern")
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])

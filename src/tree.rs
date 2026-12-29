@@ -3,7 +3,7 @@ use crate::lines::{Bounds, Lines, Syntax};
 use memchr::memmem::Finder;
 use std::ffi::{CStr, CString};
 
-/// Larger single-file CLI searches stay with ripgrep, including its pipe status.
+/// Keep ripgrep's pipe status for large CLI searches that can stop early.
 pub(crate) const RG_FILE_LIMIT: usize = 64 << 20;
 
 // ripgrep compares these path spellings with ignore rules in its own way.
