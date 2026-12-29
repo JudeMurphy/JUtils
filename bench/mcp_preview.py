@@ -1,4 +1,4 @@
-"""Compare full and five-line literal searches over warm MCP pipes."""
+"""Compare literal searches or paired head and tail reads over warm MCP pipes."""
 import argparse
 import asyncio
 import json
@@ -51,33 +51,43 @@ async def run(args, root):
             request_id = 1
             for lines in (64, 2048, 65536):
                 name = f"log-{lines}"
-                Path(root, name).write_bytes(row * lines)
-                all_rows = b"".join(str(i + 1).encode() + b":" + row for i in range(lines))
-                wanted = b"".join(str(i + 1).encode() + b":" + row for i in range(5))
-                # An unbounded 4 MiB result exceeds the worker reply limit.
-                methods = ["preview"]
-                if len(all_rows) <= 256 << 10:
-                    methods.extend(("before", "after"))
+                if args.ends:
+                    last = b"last " + b"y" * 58 + b"\n"
+                    Path(root, name).write_bytes(row * (lines - 5) + last * 5)
+                    methods = ["before", "after", "short-before", "short-after"]
+                else:
+                    Path(root, name).write_bytes(row * lines)
+                    all_rows = b"".join(str(i + 1).encode() + b":" + row for i in range(lines))
+                    wanted = b"".join(str(i + 1).encode() + b":" + row for i in range(5))
+                    # An unbounded 4 MiB result exceeds the worker reply limit.
+                    methods = ["preview"]
+                    if len(all_rows) <= 256 << 10:
+                        methods.extend(("before", "after"))
                 for trial in range(-1, args.rounds):
                     for method in rng.sample(methods, len(methods)):
                         request_id += 1
                         limited = method == "preview"
-                        flags = ["-m", "5"] if limited else []
-                        reads = [["rg", "-nF", *flags, "needle", name]]
+                        if args.ends:
+                            flags = ["-5"] if method.startswith("short-") else ["-n", "5"]
+                            reads = [[tool, *flags, name] for tool in ("head", "tail")]
+                            expected = [dict(status=0, out=(part * 5).decode()) for part in (row, last)]
+                        else:
+                            flags = ["-m", "5"] if limited else []
+                            reads = [["rg", "-nF", *flags, "needle", name]]
+                            expected = [dict(status=0, out=(wanted if limited else all_rows).decode())]
                         wire = message("tools/call", dict(name="jutils_read",
                                        arguments=dict(reads=reads)), request_id)
-                        clients = agents["after" if limited else method]
+                        clients = agents["after" if limited else method.removeprefix("short-")]
                         start = time.perf_counter_ns()
                         for proc in clients:
                             proc.stdin.write(wire)
                         replies = await asyncio.gather(*(p.stdout.readline() for p in clients))
                         elapsed = time.perf_counter_ns() - start
-                        expected = (wanted if limited else all_rows).decode()
                         for reply in replies:
                             obj = json.loads(reply)
                             results = json.loads(obj["result"]["content"][0]["text"])
                             if (obj["id"] != request_id or obj["result"].get("isError")
-                                    or results != [dict(status=0, out=expected)]):
+                                    or results != expected):
                                 raise RuntimeError(f"wrong {method} result")
                         if trial >= 0:
                             print(json.dumps(dict(lines=lines, clients=width, trial=trial,
@@ -89,6 +99,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path, help="previous jutils-agent")
     parser.add_argument("after", type=Path, help="new jutils-agent")
+    parser.add_argument("--ends", action="store_true", help="read the first and last five lines together")
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
     parser.add_argument("--locale", choices=["C", "en_US.UTF-8"], default="en_US.UTF-8")

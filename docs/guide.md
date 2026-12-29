@@ -486,6 +486,39 @@ The [test](../tests/mac_suite.rs) opens a temporary copy of JTerm with isolated 
   <strong>JUtils</strong>
 </p>
 
+### Paired head and tail
+
+To inspect both ends of one log, send one read set. For example, the following returns the last five lines first.
+
+```json
+{"reads":[["tail","-5","build.log"],["head","-n","5","build.log"]]}
+```
+
+MCP and JCore can share a verified file handle for one head and one tail on the same path. Each count can be up to 128 lines. Short counts like `-5` also qualify for automatic grouping of queued reads. For files up to 32 KiB the reader uses a single snapshot. For larger inputs it starts with 8 KiB at each end and reads more as needed. It checks the file size and timestamps again before using the pair. Each read still has a separate result, status and 256 KiB output limit. No file data is reused on a later request.
+
+Use [the MCP preview benchmark](../bench/mcp_preview.py) with native workers from `3f75621` and this revision. It opens a connection per worker, checks both outputs in order and times from the first write until the last reply. Each file size has one warm-up per method followed by 61 shuffled rounds. The first and last five rows are different.
+
+```sh
+python3 -I bench/mcp_preview.py /path/old/jutils-agent /path/new/jutils-agent --ends --rounds 61 --seed 291846
+python3 -I bench/mcp_preview.py /path/old/jutils-agent /path/new/jutils-agent --ends --rounds 61 --seed 291847 --locale C
+```
+
+Median microseconds for the group on an M3 Ultra, macOS 27.0.1, UTF-8, cached files. The columns compare the same spelling before and after. Wins count faster pairs out of 61.
+
+| Input | Clients | `-5` before → after | Wins | `-n 5` before → after | Wins |
+|---|---:|---:|---:|---:|---:|
+| 4 KiB | 1 | 132 → 118 | 47 | 113 → 110 | 27 |
+| 4 KiB | 10 | 341 → 230 | 61 | 248 → 242 | 36 |
+| 4 KiB | 30 | 1373 → 783 | 61 | 773 → 794 | 32 |
+| 128 KiB | 1 | 112 → 93 | 56 | 101 → 93 | 40 |
+| 128 KiB | 10 | 383 → 268 | 61 | 314 → 282 | 46 |
+| 128 KiB | 30 | 1486 → 964 | 60 | 1072 → 943 | 52 |
+| 4 MiB | 1 | 112 → 102 | 44 | 124 → 104 | 50 |
+| 4 MiB | 10 | 393 → 283 | 59 | 498 → 288 | 61 |
+| 4 MiB | 30 | 1425 → 934 | 61 | 2106 → 951 | 60 |
+
+The 4 KiB `-n 5` case showed no consistent gain in either locale. These times exclude worker startup, model inference and display.
+
 ### Cold and warm range reads
 
 When scanning multiple numeric ranges in a regular file of at least 1 MiB, JUtils samples its own macOS disk read count before and after the first 128 KiB. A delay alone can come from other readers of a cached file. If the counter rises, JUtils asks macOS to read ahead up to 16 MiB. It requests the next section when 8 MiB or less remains in that window. The requests never overlap or extend past the original file size. A missing counter or a refused hint disables further requests. Other activity in the same process may affect the decision. The CLI and worker still read and validate the input through EOF before returning the selected lines.

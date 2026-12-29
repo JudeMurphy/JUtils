@@ -66,6 +66,8 @@ The MCP server only reads. It has these tools. If one is missing in the session,
 
 When only the count matters, use `jutils rg -cF TEXT FILE` in the CLI. It counts matching lines once each. A miss gives no count and exits 1. Use `-vcF` for lines without the text. For explicit regular files from 2 to 64 MiB, supported ASCII literal counts read blocks and keep any unfinished line. One very long line can still need a large buffer.
 
+To see both ends of one file, send `[["head","-5","build.log"],["tail","-5","build.log"]]` together in `jutils_read`. Either order works. Up to 128 lines per end can share one open file. Check both statuses.
+
 For several sections in one approved text file use `["sed","-n","1,3p;20,22p","build.log"]` in `jutils_read` or `LC_ALL=C jutils sed -n '1,3p;20,22p' build.log` in the CLI. Large logs are read once through EOF, including files over 32 MiB. For shared logs, request all the ranges together. JUtils checks its own disk reads on the first block before requesting read-ahead from macOS. Overlaps print repeatedly in file order. Keep replies within the worker limit.
 
 For the first five literal hits in one approved text file, send `["rg","-nF","-m","5","TEXT","file"]` in `jutils_read`. Use `-F` to omit line numbers. Give a positive limit after the fixed-string flag. This still checks the entire file. A miss returns status 1. Omit the limit when every match matters.

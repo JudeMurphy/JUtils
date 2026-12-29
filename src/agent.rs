@@ -250,7 +250,12 @@ impl Session {
             }
         }
         for (path, group) in files {
-            if group.len() >= 2
+            if let &[a, b] = group.as_slice()
+                && let Some((first, second)) = excerpts::ends(unique[a], unique[b], scratch)
+            {
+                rows[a] = first;
+                rows[b] = second;
+            } else if group.len() >= 2
                 && let Some(file) = excerpts::Snapshot::load(path)
             {
                 for i in group {
@@ -536,6 +541,13 @@ fn automatic_batches_stop_at_barriers_and_partial_frames() {
                 json!({"id":id,"reads":[cmd]})
             }
         };
+        let short = frame(1, json!(["tail", "-5", "file"]));
+        let other = frame(2, json!(["head", "-3", "file"]));
+        let pair = format!("{other}\n");
+        assert_eq!(
+            ready_reads(&short, pair.as_bytes(), protocol),
+            (vec![other], pair.len())
+        );
         let first = frame(1, json!(["head", "file"]));
         let next = frame(2, json!(["wc", "-l", "file"]));
         let valid = format!("{next}\n");

@@ -244,6 +244,10 @@ This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines
 
 [31 randomized rounds](bench/utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](bench/README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
 
+### Read the first and last lines together
+
+In `jutils_read`, send `[["head","-5","build.log"],["tail","-5","build.log"]]` as the `reads` array. With 30 persistent MCP clients reading one cached 4 MiB file, the median fell from **1.42 to 0.93 ms**. For the equivalent `-n 5` requests it fell from **2.11 to 0.95 ms**. On a 4 KiB file the short form improved, while `-n 5` was about even. [Reproduce the paired previews](docs/guide.md#paired-head-and-tail).
+
 ### Read several sections from one log
 
 Use `jutils sed -n '1,3p;20,22p' build.log` for two sections in one pass. Overlapping ranges repeat each matching line in file order. The reader checks through EOF before writing.

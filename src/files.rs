@@ -868,28 +868,34 @@ fn sed_range_reads_one_block_then_checks_eof() {
     }
 }
 
+pub(crate) fn excerpt_lines(tail: bool, flags: &[&str]) -> Option<usize> {
+    match flags {
+        [] => Some(10),
+        // BSD tail interprets a leading zero as octal.
+        ["-n", n] if !tail || !n.starts_with('0') => number(n),
+        [short] if !short.starts_with("-0") => number(short.strip_prefix('-')?),
+        _ => None,
+    }
+}
+
 pub(crate) fn excerpt(tail: bool, args: &[&str], out: &mut impl Write) -> Outcome {
     let (&path, flags) = args.split_last()?;
-    let end = match flags {
-        [] => 10,
-        // BSD tail interprets a leading zero as octal.
-        ["-n" | "-c", n] if tail && n.starts_with('0') => return None,
-        ["-c", n] => {
-            let bytes = number(n)? as u64;
-            let mut f = regular(path)?;
-            let copied = if tail {
-                f.seek(SeekFrom::End(0))
-                    .and_then(|len| f.seek(SeekFrom::Start(len.saturating_sub(bytes))))
-                    .and_then(|_| io::copy(&mut f, out))
-            } else {
-                io::copy(&mut f.take(bytes), out)
-            };
-            return Some(copied.map(|_| 0));
+    if let ["-c", n] = flags {
+        if tail && n.starts_with('0') {
+            return None;
         }
-        ["-n", n] => number(n)?,
-        [short] if !short.starts_with("-0") => number(short.strip_prefix('-')?)?,
-        _ => return None,
-    };
+        let bytes = number(n)? as u64;
+        let mut f = regular(path)?;
+        let copied = if tail {
+            f.seek(SeekFrom::End(0))
+                .and_then(|len| f.seek(SeekFrom::Start(len.saturating_sub(bytes))))
+                .and_then(|_| io::copy(&mut f, out))
+        } else {
+            io::copy(&mut f.take(bytes), out)
+        };
+        return Some(copied.map(|_| 0));
+    }
+    let end = excerpt_lines(tail, flags)?;
     let f = &mut regular(path)?;
     // For short excerpts, avoid reading 128 KiB just to return a few lines.
     Some(if end <= 128 {
@@ -921,7 +927,7 @@ fn tail_offset(block: &[u8], left: &mut usize) -> Option<usize> {
     None
 }
 
-fn window(
+pub(crate) fn window(
     f: &mut (impl Read + Seek),
     tail: bool,
     start: usize,
