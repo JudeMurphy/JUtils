@@ -496,7 +496,9 @@ pub(super) fn many(
     }
     let machine = &state.machine.as_ref().unwrap().1;
     let search = |path: &PathBuf, data: &mut Vec<u8>| -> io::Result<Result<Vec<u8>, _>> {
-        if let Some(reason) = read(path, data)?.or_else(|| excluded(data)) {
+        let reason = read(path, data)?;
+        turns.note(data.len());
+        if let Some(reason) = reason.or_else(|| excluded(data)) {
             return Ok(Err(reason));
         }
         let mut bytes = Vec::new();

@@ -813,6 +813,7 @@ impl<'a> Search<'a> {
         let size = read(&mut file, buffer)?;
         drop(file);
         drop(turn);
+        self.turns.note(size);
         self.spend(size)?;
         let shown = || [&folder.shown[..], name.to_bytes()].concat();
         if let Some(text) = self.text(&buffer[..size], &shown, false)? {

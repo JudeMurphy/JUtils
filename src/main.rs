@@ -174,6 +174,40 @@ mod recursive {
         destination: Option<&'a fs::Metadata>,
         /// Folders reached through a link, such as `/tmp`, and where they are.
         moved: Vec<(&'a str, PathBuf)>,
+        turns: &'a Turns,
+    }
+
+    /// A hard pattern in one file kept all others out for half a second.
+    #[test]
+    fn others_open_files_while_a_large_one_is_searched() {
+        use crate::crowd::tests::{free, places};
+        let (dir, places) = places();
+        let path = fs::canonicalize(dir.path()).unwrap().join("large");
+        let row = "\u{e9}\u{e9} some words 12345 and more words\n";
+        fs::write(&path, row.repeat(150_000)).unwrap();
+        let args = ["-rnE", r"\w+ [0-9]+x", "large"];
+        let turns = Turns::at(places);
+        turns.enter();
+        while free(places) {
+            assert!(turns.take().is_none());
+        }
+        let search = Search {
+            request: &Request::new(&args, true).unwrap(),
+            utf8: true,
+            list: false,
+            destination: None,
+            moved: Vec::new(),
+            turns: &turns,
+        };
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| search.file(&path, &mut Vec::new(), FILE_LIMIT));
+            let mut seen = false;
+            while !work.is_finished() {
+                seen |= free(places);
+            }
+            assert_eq!(work.join().unwrap(), Some(Vec::new()));
+            assert!(seen);
+        });
     }
 
     #[test]
@@ -254,6 +288,7 @@ mod recursive {
                     list: request.list,
                     destination: None,
                     moved: Vec::new(),
+                    turns: &Turns::new(),
                 };
                 let mut got = Vec::new();
                 for path in paths {
@@ -435,6 +470,8 @@ mod recursive {
                 meta = Some(now);
             }
             let n = small.or(meta.as_ref().map(|meta| meta.len() as usize))?;
+            self.turns.note(n.min(FILE_LIMIT));
+            let _away = (n > FILE_LIMIT).then(|| self.turns.away());
             if small.is_none() {
                 f.rewind().ok()?;
             }
@@ -671,6 +708,7 @@ mod recursive {
                 .filter(|root| open(Path::new(root)).is_none())
                 .filter_map(|&root| Some((root, fs::canonicalize(root).ok()?)))
                 .collect(),
+            turns: &turns,
         };
         // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
         let grep = |path: &PathBuf| {

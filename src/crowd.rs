@@ -8,7 +8,7 @@ use std::{
     ops::{ControlFlow, Range},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicIsize, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, Scope},
@@ -27,35 +27,52 @@ const STEP: isize = 64;
 const TURN: Duration = Duration::from_millis(4);
 /// A stopped program keeps its turn. Nobody waits longer than this for it.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
-/// Every Mac has this file, everybody can read it and nobody else locks it.
-const PLACE: &str = "/usr/bin/grep";
+/// Every Mac has these files, everybody can read them and nobody else locks them.
+static PLACES: Places = [
+    Place::at("/usr/bin/grep"),
+    Place::at("/usr/bin/sed"),
+    Place::at("/usr/bin/awk"),
+    Place::at("/usr/bin/tr"),
+];
+
+type Places = [Place; 4];
+
+pub(crate) struct Place {
+    path: &'static str,
+    /// Requests that nobody waits for any more. While there is one, a stopped program is there.
+    late: AtomicIsize,
+}
+
+impl Place {
+    const fn at(path: &'static str) -> Self {
+        Self {
+            path,
+            late: AtomicIsize::new(0),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Turn {
-    place: Option<Arc<File>>,
-    /// The start of the turn and the time in the kernel until then. None between two turns.
-    since: Option<(Instant, Duration)>,
+    files: [Option<Arc<File>>; 4],
+    /// The place, the start of the turn and the time in the kernel until then. None between two
+    /// turns.
+    since: Option<(usize, Instant, Duration)>,
     /// Others did not let this program in. From now on one thread at a time goes on.
     crowd: bool,
 }
 
 impl Turn {
-    /// How many files may be opened before the next look.
-    fn next(&mut self, place: &str) -> isize {
+    /// How many files may be opened before the next look. So many places are open to a search
+    /// with files of this `size`: the time to read a larger one is not spent in the queue.
+    fn next(&mut self, places: &'static Places, size: impl FnOnce() -> usize) -> isize {
         const ALL: isize = isize::MAX / 2;
-        if self.place.is_none() {
-            self.place = File::open(place).ok().map(Arc::new);
-        }
-        let Some(place) = &self.place else {
-            return ALL;
-        };
-        if let Some((start, before)) = self.since {
+        if let Some((_, start, before)) = self.since {
             let time = start.elapsed();
             if time < TURN {
                 return STEP;
             }
-            self.since = None;
-            let _ = place.unlock();
+            self.end();
             // The time went to a slow disk or a hard pattern. Turns do not help there.
             if kernel() - before < time / 2 {
                 return ALL;
@@ -63,12 +80,40 @@ impl Turn {
             // The next program needs a moment to come.
             thread::sleep(Duration::from_micros(20));
         }
-        if place.try_lock().is_err() && !wait(place) {
+        let count = match size() {
+            0..80_000 => 1,
+            80_000..700_000 => 2,
+            _ => 4,
+        };
+        let first = std::process::id() as usize % count;
+        let mut there = (first..count).chain(0..first).filter(|&i| {
+            let file = &mut self.files[i];
+            if file.is_none() {
+                *file = File::open(places[i].path).ok().map(Arc::new);
+            }
+            file.is_some()
+        });
+        let Some(own) = there.next() else {
+            return ALL;
+        };
+        let mut all = vec![own];
+        all.extend(there);
+        let file = |i: usize| self.files[i].as_ref().unwrap();
+        let free = all.into_iter().find(|&i| file(i).try_lock().is_ok());
+        if free.is_none() && !wait(file(own), &places[own].late) {
             self.crowd = true;
             return 0;
         }
-        self.since = Some((Instant::now(), kernel()));
+        self.since = Some((free.unwrap_or(own), Instant::now(), kernel()));
         STEP
+    }
+
+    fn end(&mut self) -> bool {
+        let Some((i, ..)) = self.since.take() else {
+            return false;
+        };
+        let _ = self.files[i].as_ref().map(|file| file.unlock());
+        true
     }
 }
 
@@ -85,20 +130,26 @@ fn kernel() -> Duration {
 
 pub(crate) struct Turns {
     left: AtomicIsize,
-    place: &'static str,
+    places: &'static Places,
     turn: Mutex<Turn>,
+    /// Threads that open files.
+    busy: AtomicUsize,
+    /// Number and size of the files since the last turn.
+    read: [AtomicUsize; 2],
 }
 
 impl Turns {
     pub(crate) fn new() -> Self {
-        Self::at(PLACE)
+        Self::at(&PLACES)
     }
 
-    fn at(place: &'static str) -> Self {
+    pub(crate) fn at(places: &'static Places) -> Self {
         Self {
             left: FIRST.into(),
-            place,
+            places,
             turn: Mutex::default(),
+            busy: AtomicUsize::new(0),
+            read: Default::default(),
         }
     }
 
@@ -114,22 +165,56 @@ impl Turns {
             return None;
         }
         if !turn.crowd {
-            self.left
-                .store(turn.next(self.place) - 1, Ordering::Relaxed);
+            let size = || {
+                let [count, size] = &self.read;
+                let count = count.swap(0, Ordering::Relaxed);
+                size.swap(0, Ordering::Relaxed) / count.max(1)
+            };
+            let left = turn.next(self.places, size);
+            self.left.store(left - 1, Ordering::Relaxed);
         }
         turn.crowd.then_some(turn)
+    }
+
+    /// Comes after a file was read.
+    pub(crate) fn note(&self, size: usize) {
+        self.read[0].fetch_add(1, Ordering::Relaxed);
+        self.read[1].fetch_add(size, Ordering::Relaxed);
     }
 
     /// Nothing is opened for a while.
     pub(crate) fn pause(&self) {
         // Whoever has this lock is about to take a turn or did not get one.
         if let Ok(mut turn) = self.turn.try_lock()
-            && turn.since.take().is_some()
-            && let Some(place) = &turn.place
+            && turn.end()
         {
             self.left.store(0, Ordering::Relaxed);
-            let _ = place.unlock();
         }
+    }
+
+    /// This thread opens files until `leave`. The last one that leaves ends the turn.
+    pub(crate) fn enter(&self) {
+        self.busy.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn leave(&self) {
+        if self.busy.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.pause();
+        }
+    }
+
+    /// This thread opens nothing until the answer is dropped.
+    pub(crate) fn away(&self) -> Away<'_> {
+        self.leave();
+        Away(self)
+    }
+}
+
+pub(crate) struct Away<'a>(&'a Turns);
+
+impl Drop for Away<'_> {
+    fn drop(&mut self) {
+        self.0.enter();
     }
 }
 
@@ -140,24 +225,36 @@ impl Drop for Turns {
     }
 }
 
-/// Asks in a thread of its own, because nobody can ask for a lock with a time limit.
-fn wait(place: &Arc<File>) -> bool {
-    if !stays() {
+/// Asks in a thread of its own, because nobody can ask for a lock with a time limit. That
+/// thread and its open file stay as long as the lock does not come, so the next search of this
+/// program neither asks nor waits.
+fn wait(place: &Arc<File>, late: &'static AtomicIsize) -> bool {
+    if late.load(Ordering::Relaxed) > 0 || !stays() {
         return false;
     }
     let (tell, told) = mpsc::sync_channel(0);
     let place = place.clone();
     let ask = move || {
-        // Nobody may listen any more. The turn ends with its last owner, so this thread gives
-        // the file away.
-        if place.lock().is_ok()
-            && let Err(mpsc::SendError(place)) = tell.send(place)
-        {
+        let kept = match place.lock() {
+            Ok(()) => tell.send(place).err(),
+            Err(_) => Some(mpsc::SendError(place)),
+        };
+        // Nobody listens any more. The turn ends with its last owner, so this thread gives the
+        // file away.
+        if let Some(mpsc::SendError(place)) = kept {
             let _ = place.unlock();
+            late.fetch_sub(1, Ordering::Relaxed);
         }
     };
     let asked = thread::Builder::new().stack_size(64 << 10).spawn(ask);
-    asked.is_ok() && told.recv_timeout(PATIENCE).is_ok()
+    if asked.is_err() {
+        return false;
+    }
+    let came = told.recv_timeout(PATIENCE).is_ok();
+    if !came {
+        late.fetch_add(1, Ordering::Relaxed);
+    }
+    came
 }
 
 /// A library can be unloaded while such a thread still waits, the program itself cannot.
@@ -291,7 +388,6 @@ struct Queue<R> {
     next: usize,
     head: usize,
     held: usize,
-    threads: usize,
     stopped: bool,
     /// Number of the file, weight and answer. Each stands in the slot after the previous file
     /// with an answer. The files in between have none.
@@ -405,7 +501,6 @@ impl<T> Files<T> {
             next: 0,
             head: 0,
             held: 0,
-            threads,
             stopped: false,
             slots,
         });
@@ -418,10 +513,11 @@ impl<T> Files<T> {
         let work = || {
             let _crash = OnCrash(stop);
             let mut buf = Vec::new();
+            turns.enter();
             let mut q = queue.lock().unwrap();
             'groups: loop {
                 while !q.stopped && q.next < count && q.full() {
-                    turns.pause();
+                    let _away = turns.away();
                     q = space.wait(q).unwrap();
                 }
                 if q.stopped || q.next == count {
@@ -442,7 +538,7 @@ impl<T> Files<T> {
                     q = queue.lock().unwrap();
                     // The answer that comes next always finds room.
                     while !q.stopped && q.held >= HELD && q.head != start {
-                        turns.pause();
+                        let _away = turns.away();
                         q = space.wait(q).unwrap();
                     }
                     if q.stopped {
@@ -458,10 +554,7 @@ impl<T> Files<T> {
                 }
                 q = queue.lock().unwrap();
             }
-            q.threads -= 1;
-            if q.threads == 0 {
-                turns.pause();
-            }
+            turns.leave();
         };
         thread::scope(|scope| {
             let start = |_: &usize| thread::Builder::new().spawn_scoped(scope, work).is_ok();
@@ -477,7 +570,6 @@ impl<T> Files<T> {
                 return (self.all.iter().enumerate())
                     .try_for_each(|(i, file)| give(i, Some(read(file, &mut buf))));
             }
-            queue.lock().unwrap().threads -= threads - started;
             let mut next = 0;
             let mut give_all = || {
                 while next < count {
@@ -516,30 +608,54 @@ impl<T> Files<T> {
 pub(crate) mod tests {
     use super::*;
 
-    fn place() -> (tempfile::NamedTempFile, &'static str) {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let name = file.path().to_str().unwrap().to_owned().leak();
-        (file, name)
+    /// Places of its own for each test.
+    pub(crate) fn places() -> (tempfile::TempDir, &'static Places) {
+        let dir = tempfile::tempdir().unwrap();
+        let places = ["a", "b", "c", "d"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            Place::at(path.to_str().unwrap().to_owned().leak())
+        });
+        (dir, Box::leak(Box::new(places)))
     }
 
-    fn free(name: &str) -> bool {
-        let file = File::open(name).unwrap();
-        file.try_lock().is_ok() && file.unlock().is_ok()
+    fn nowhere() -> Turns {
+        static NOWHERE: Places = [const { Place::at("/no/such/file") }; 4];
+        Turns::at(&NOWHERE)
+    }
+
+    pub(crate) fn free(places: &Places) -> bool {
+        places.iter().all(|place| {
+            let file = File::open(place.path).unwrap();
+            file.try_lock().is_ok() && file.unlock().is_ok()
+        })
+    }
+
+    /// Soon, because another thread can be on its way.
+    fn soon(mut test: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !test() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
     }
 
     #[test]
     fn a_large_search_keeps_others_out_until_it_pauses() {
-        let (_file, name) = place();
-        let (large, small) = (Turns::at(name), Turns::at(name));
+        let (_dir, places) = places();
+        let (large, small) = (Turns::at(places), Turns::at(places));
         for _ in 0..FIRST {
             assert!(large.take().is_none() && small.take().is_none());
         }
-        assert!(free(name), "the first files need no turn");
+        assert!(free(places), "the first files need no turn");
         assert!(large.take().is_none());
-        assert!(!free(name));
+        assert!(!free(places));
         large.pause();
         assert!(small.take().is_none());
-        assert!(!free(name));
+        assert!(!free(places));
         // The second search waits for the end of the turn, and only as long.
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -549,53 +665,99 @@ pub(crate) mod tests {
             assert!(large.take().is_none());
             // The thread that asked has given the file away with the turn.
             let turn = large.turn.lock().unwrap();
-            assert_eq!(Arc::strong_count(turn.place.as_ref().unwrap()), 1);
+            assert_eq!(Arc::strong_count(turn.files[0].as_ref().unwrap()), 1);
         });
-        let copy = |turn: &Turn| turn.place.as_ref().unwrap().try_clone();
-        let copy = copy(&large.turn.lock().unwrap());
+        let copy = large.turn.lock().unwrap().files[0]
+            .as_ref()
+            .map(|file| file.try_clone());
         drop(large);
-        assert!(free(name), "the end of a search ends its turn");
+        assert!(free(places), "the end of a search ends its turn");
         drop(copy);
     }
 
+    /// Each search asked and waited again, and every request kept a thread and an open file.
     #[test]
-    fn a_stopped_program_holds_a_search_up_once() {
-        let (_file, name) = place();
-        let stopped = File::open(name).unwrap();
+    fn a_stopped_program_holds_a_program_up_once() {
+        let (_dir, places) = places();
+        let stopped = File::open(places[0].path).unwrap();
         stopped.lock().unwrap();
-        let turns = Turns::at(name);
-        for _ in 0..FIRST {
-            assert!(turns.take().is_none());
-        }
         let start = Instant::now();
-        assert!(turns.take().is_some());
+        for _ in 0..30 {
+            let turns = Turns::at(places);
+            assert!((0..FIRST).all(|_| turns.take().is_none()));
+            let one = (0..100).all(|_| turns.take().is_some());
+            assert!(one, "one thread at a time goes on");
+        }
         assert!((PATIENCE..PATIENCE * 20).contains(&start.elapsed()));
-        let start = Instant::now();
-        for _ in 0..1000 {
-            assert!(turns.take().is_some(), "one thread at a time goes on");
-        }
-        assert!(start.elapsed() < PATIENCE);
+        assert_eq!(places[0].late.load(Ordering::Relaxed), 1);
         // The request that nobody waits for any more must not keep the turn it gets.
         stopped.unlock().unwrap();
-        while Arc::strong_count(turns.turn.lock().unwrap().place.as_ref().unwrap()) > 1 {
-            thread::yield_now();
+        assert!(soon(|| places[0].late.load(Ordering::Relaxed) == 0));
+        assert!(free(places));
+        let turns = Turns::at(places);
+        assert!((0..=FIRST).all(|_| turns.take().is_none()));
+        assert!(!free(places), "there are turns again");
+    }
+
+    #[test]
+    fn larger_files_let_more_searches_in() {
+        for (size, count) in [(0, 1), (70_000, 1), (100_000, 2), (1 << 20, 4)] {
+            let (_dir, places) = places();
+            let all: Vec<_> = (0..5).map(|_| Turns::at(places)).collect();
+            let inside = all.iter().filter(|turns| {
+                for _ in 0..FIRST {
+                    assert!(turns.take().is_none());
+                    turns.note(size);
+                }
+                turns.take().is_none()
+            });
+            assert_eq!(inside.count(), count, "{size}");
         }
-        assert!(free(name));
+    }
+
+    /// The thread with the next answer always finds room for it. So it can be the last one that
+    /// opens files, while the others already wait for a reader who is away.
+    #[test]
+    fn a_turn_ends_while_nobody_reads_the_answer() {
+        let (_dir, places) = places();
+        let turns = Turns::at(places);
+        let mut files = Files::new();
+        (0..200).for_each(|file| files.push(file));
+        let last = AtomicUsize::new(0);
+        let read = |&file: &usize, _: &mut Vec<u8>| {
+            // The other thread has the files from 128 on and waits for room after two of them.
+            assert!(file != 100 || soon(|| turns.busy.load(Ordering::Relaxed) == 1));
+            last.fetch_max(if file < 128 { file } else { 0 }, Ordering::Relaxed);
+            file
+        };
+        let weight = |&file: &usize| match file {
+            0 => 1,
+            1..128 => 0,
+            _ => HELD,
+        };
+        let give = |_, file| {
+            if file == Some(0) {
+                assert!(soon(|| last.load(Ordering::Relaxed) == 127));
+                assert!(soon(|| free(places)));
+            }
+            ControlFlow::<()>::Continue(())
+        };
+        assert!(files.read(&turns, read, weight, give).is_continue());
     }
 
     #[test]
     fn without_a_place_or_work_in_the_kernel_there_are_no_turns() {
-        let turns = Turns::at("/no/such/file");
+        let turns = nowhere();
         assert!((0..10_000).all(|_| turns.take().is_none()));
         // As on a slow disk: time passes, but not in the kernel. Another test can be there.
-        let (_file, name) = place();
+        let (_dir, places) = places();
         let gave_up = (0..50).any(|_| {
-            let turns = Turns::at(name);
+            let turns = Turns::at(places);
             assert!((0..=FIRST).all(|_| turns.take().is_none()));
-            assert!(!free(name));
+            assert!(!free(places));
             thread::sleep(TURN * 5);
             assert!((0..10_000).all(|_| turns.take().is_none()));
-            free(name)
+            free(places)
         });
         assert!(gave_up);
     }
@@ -646,7 +808,7 @@ pub(crate) mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) as usize % n
         };
-        let turns = Turns::at("/no/such/file");
+        let turns = nowhere();
         for _ in 0..60 {
             let tree = tree(&mut pick);
             let mut want = vec![usize::MAX];
@@ -731,7 +893,7 @@ pub(crate) mod tests {
             })
         };
         let walk = move || {
-            let _ = Files::new().walk(0, &Turns::at("/no/such/file"), 5000, list);
+            let _ = Files::new().walk(0, &nowhere(), 5000, list);
         };
         let read = |reader: bool| {
             move || {
@@ -744,7 +906,7 @@ pub(crate) mod tests {
                     assert!(reader || file != 700, "as intended");
                     ControlFlow::<()>::Continue(())
                 };
-                let _ = files.read(&Turns::at("/no/such/file"), read, |()| 1, give);
+                let _ = files.read(&nowhere(), read, |()| 1, give);
             }
         };
         assert!(crashes(walk) && crashes(read(true)) && crashes(read(false)));
@@ -764,9 +926,7 @@ pub(crate) mod tests {
                     .collect(),
             })
         };
-        files
-            .walk(0, &Turns::at("/no/such/file"), 1000, list)
-            .unwrap();
+        files.walk(0, &nowhere(), 1000, list).unwrap();
         let mut groups = Vec::new();
         let mut next = 0;
         while next < files.all.len() {
