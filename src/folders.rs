@@ -1128,7 +1128,7 @@ pub(crate) fn run_with_head(
                 out.write_all(b"--\n")?;
             }
             out.write_all(&found.text)?;
-            if alone && found.shown.len() + found.text.len() > PRINTED {
+            if alone && found.text.len() > PRINTED {
                 out.flush()?;
             }
             alone = false;

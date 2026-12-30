@@ -485,6 +485,7 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
     fs::create_dir(dir.path().join("two")).unwrap();
     for (name, rows) in [
         ("few", 9),
+        ("piece", 585),
         ("many", 40_000),
         ("two/a", 40_000),
         ("two/b", 9),
@@ -493,6 +494,8 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
     }
     let cases: &[&[&str]] = &[
         &["row", "few"],
+        // Its 8,190 bytes are the last piece, which ripgrep does not look after.
+        &["row", "piece"],
         &["row", "many"],
         &["-n", "r.w", "many"],
         &["-c", "row", "many"],
@@ -501,6 +504,7 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
         &["row", "many", "few"],
         &["-j1", "row", "many", "few"],
         &["-j1", "row", "few", "many"],
+        &["-j1", "-I", "row", "piece", "few"],
         &["-j1", "-j4", "row", "many", "few"],
         &["row", "two"],
         &["--sort", "path", "row", "two"],
