@@ -477,11 +477,6 @@ impl Folder {
         }
     }
 
-    pub(crate) fn fd(&self) -> RawFd {
-        // SAFETY: the stream owns the descriptor.
-        unsafe { libc::dirfd(self.stream) }
-    }
-
     fn file(&self, name: &CStr) -> Option<File> {
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: the stream is open for as long as this value lives.

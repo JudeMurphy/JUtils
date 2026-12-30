@@ -9,6 +9,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod edits;
+mod entries;
+mod ignored;
+mod patterns;
+mod picture;
+mod state;
 pub(crate) mod status;
 
 type Id = [u8; 20];
@@ -442,7 +448,6 @@ struct Repository {
     objects: OnceCell<Option<Objects>>,
     abbrev: Option<usize>,
     ignore_case: bool,
-    custom_hooks: bool,
 }
 
 /// Settings that change nothing in these answers. All others leave the call to Git.
@@ -481,7 +486,6 @@ fn settings(
     tree: &mut bool,
     status: bool,
     ignore_case: &mut bool,
-    custom_hooks: &mut bool,
 ) -> Option<()> {
     let Some(data) = small(path)? else {
         return Some(());
@@ -531,7 +535,6 @@ fn settings(
             }
             "extensions.worktreeconfig" => *tree = value != "false",
             "core.ignorecase" => *ignore_case = value == "true",
-            "core.hookspath" => *custom_hooks = true,
             _ => {}
         }
     }
@@ -628,16 +631,8 @@ impl Repository {
         }
         files.push(common.join("config"));
         let mut ignore_case = false;
-        let mut custom_hooks = false;
         for file in files {
-            settings(
-                &file,
-                &mut abbrev,
-                &mut extra,
-                status,
-                &mut ignore_case,
-                &mut custom_hooks,
-            )?;
+            settings(&file, &mut abbrev, &mut extra, status, &mut ignore_case)?;
         }
         if extra {
             settings(
@@ -646,7 +641,6 @@ impl Repository {
                 &mut extra,
                 status,
                 &mut ignore_case,
-                &mut custom_hooks,
             )?;
         }
         // Git looks for these before it takes a folder as a repository.
@@ -683,7 +677,6 @@ impl Repository {
             packed,
             abbrev,
             ignore_case,
-            custom_hooks,
         })
     }
 
@@ -1104,6 +1097,29 @@ fn contents(repo: &Repository, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
+/// No variable that changes what these commands read or write.
+fn usual_environment() -> bool {
+    let known = |key: &OsStr| {
+        let key = key.as_bytes();
+        !key.starts_with(b"GIT_")
+            || [
+                &b"GIT_EDITOR"[..],
+                b"GIT_SEQUENCE_EDITOR",
+                b"GIT_PAGER",
+                b"GIT_OPTIONAL_LOCKS",
+                b"GIT_TERMINAL_PROMPT",
+                b"GIT_ASKPASS",
+                b"GIT_SSH",
+                b"GIT_SSH_COMMAND",
+                b"GIT_CONFIG_GLOBAL",
+            ]
+            .contains(&key)
+            || key.starts_with(b"GIT_AUTHOR_")
+            || key.starts_with(b"GIT_COMMITTER_")
+    };
+    std::env::vars_os().all(|(key, _)| known(&key))
+}
+
 /// The whole answer to the arguments after `git`, for the Git of Xcode or the one on PATH.
 pub(crate) fn answer(mut args: &[&str], apple: bool) -> Option<Vec<u8>> {
     let mut folder = PathBuf::from(".");
@@ -1131,25 +1147,7 @@ pub(crate) fn answer(mut args: &[&str], apple: bool) -> Option<Vec<u8>> {
     if !known {
         return None;
     }
-    let known = |key: &OsStr| {
-        let key = key.as_bytes();
-        !key.starts_with(b"GIT_")
-            || [
-                &b"GIT_EDITOR"[..],
-                b"GIT_SEQUENCE_EDITOR",
-                b"GIT_PAGER",
-                b"GIT_OPTIONAL_LOCKS",
-                b"GIT_TERMINAL_PROMPT",
-                b"GIT_ASKPASS",
-                b"GIT_SSH",
-                b"GIT_SSH_COMMAND",
-                b"GIT_CONFIG_GLOBAL",
-            ]
-            .contains(&key)
-            || key.starts_with(b"GIT_AUTHOR_")
-            || key.starts_with(b"GIT_COMMITTER_")
-    };
-    if !std::env::vars_os().all(|(key, _)| known(&key)) {
+    if !usual_environment() {
         return None;
     }
     let repo = Repository::open(&folder, apple, false)?;

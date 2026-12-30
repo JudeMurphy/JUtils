@@ -547,6 +547,14 @@ pub(crate) fn has_filter(stage: &[&str]) -> bool {
     split(stage).len() > 1
 }
 
+/// The changed files as Git shows them. This starts no program, so no settings are read for one.
+fn state(args: &[&str]) -> Option<Vec<u8>> {
+    const QUIET: &str = "--no-optional-locks";
+    // The caller cannot say this in a batch, where it is always so.
+    (!args.contains(&QUIET))
+        .then(|| crate::history::status::read(&[&[QUIET], args].concat(), &mut None))?
+}
+
 /// The whole output of the first stage. None starts its program.
 fn read(
     tool: &str,
@@ -631,8 +639,13 @@ fn pass(tool: &str, args: &[&str], text: &[u8], c: bool) -> Option<(u8, Vec<u8>)
 pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     let parts = split(stage);
     let last = parts.len() - 1;
+    let mut text = match parts[0] {
+        ["git", args @ ..] => state(args),
+        _ => None,
+    };
+    let start = usize::from(text.is_some());
     let mut commands = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
+    for (i, part) in parts.iter().enumerate().skip(start) {
         let (&tool, args) = part.split_first()?;
         let cmd = if i == 0 {
             source(tool, args)
@@ -672,9 +685,8 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     };
     let mut notes = String::new();
     let mut code = 0;
-    let mut text: Option<Vec<u8>> = None;
-    let mut done = 0;
-    for part in &parts {
+    let mut done = start;
+    for part in &parts[start..] {
         let (tool, args) = (part[0], &part[1..]);
         let answer = match &text {
             None => read(tool, args, c, known, head),
@@ -691,7 +703,7 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         text = Some(answer);
         done += 1;
     }
-    commands.drain(..done);
+    commands.drain(..done - start);
     if commands.is_empty() {
         eprint!("{notes}");
         return Some(out.write_all(&text?).map(|()| code));

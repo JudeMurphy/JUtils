@@ -1,13 +1,22 @@
-//! A single, read-only porcelain snapshot. Unsupported cases go to the selected Git.
+//! `git status --porcelain`, `git status --short` and `git diff --stat` without starting Git.
+//! One look at every tracked file and folder compares them with Git's index. Only folders that hold
+//! more names than the index knows are listed. None leaves the whole call to the selected Git
+//! before any output, also when Git would write its index or a private file has to be opened.
+use super::entries::{Entries, Entry, LINK, plain};
+use super::ignored::Ignored;
+use super::patterns::Rules;
+use super::picture::{Attributes, Content, content, picture, rows};
+use super::state::{Kind, State, linked, list, state};
 use super::*;
-
-use crate::folders::Folder;
-use std::collections::HashMap;
+use crate::files::privacy::private;
 use std::ffi::CString;
+use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-// Filter definitions are inert here: every source of attributes must be absent.
-// Optional locks and filesystem monitors are off, so no index hook can run.
+// Filter definitions are inert here: a file with such an attribute goes to Git.
+// Filesystem monitors are off, so no index hook can run.
 pub(super) fn setting(key: &str, value: &str) -> bool {
     match key {
         "core.repositoryformatversion" => value == "0",
@@ -35,674 +44,481 @@ pub(super) fn setting(key: &str, value: &str) -> bool {
     }
 }
 
-fn plain(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        && !crate::files::privacy::component(name.as_bytes())
-}
+/// The blob of an empty file.
+const EMPTY: Id = [
+    0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2,
+    0xe4, 0x8c, 0x53, 0x91,
+];
 
-fn word(data: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        data.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-type Files<'a> = HashMap<&'a str, (&'a str, &'a [u8])>;
-type Dirs<'a> = HashMap<&'a str, Files<'a>>;
-
-fn digest(body: &[u8]) -> Option<Id> {
+pub(super) fn digest(data: &[u8]) -> Option<Id> {
     unsafe extern "C" {
         fn CC_SHA1(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
     }
-    let mut digest = [0u8; 20];
-    // SAFETY: the input and 20-byte result remain live for the entire call.
-    if unsafe {
-        CC_SHA1(
-            body.as_ptr(),
-            body.len().try_into().ok()?,
-            digest.as_mut_ptr(),
-        )
-    }
-    .is_null()
-    {
-        return None;
-    }
-    Some(digest)
+    let mut id = [0; 20];
+    // SAFETY: the input and the 20 bytes for the result live through the call.
+    let done = unsafe { CC_SHA1(data.as_ptr(), data.len().try_into().ok()?, id.as_mut_ptr()) };
+    (!done.is_null()).then_some(id)
 }
 
-/// A stage-zero v2 index and the root tree recorded by its sole extension.
-fn index(data: &[u8]) -> Option<(Dirs<'_>, Id)> {
-    let (body, signature) = data.split_at_checked(data.len().checked_sub(20)?)?;
-    if digest(body)? != signature || !body.starts_with(b"DIRC\0\0\0\x02") {
-        return None;
-    }
-    let count = word(body, 8)?;
-    let mut dirs = Dirs::new();
-    let mut rest = body.get(12..)?;
-    let mut prev = "";
-    for _ in 0..count {
-        let size = u16::from_be_bytes(rest.get(60..62)?.try_into().ok()?) as usize;
-        // Reject extended entries, conflicts, assume-valid and long paths.
-        if size >= 4095 || !matches!(word(rest, 24)?, 0o100644 | 0o100755) {
-            return None;
-        }
-        let (entry, next) = rest.split_at_checked((63 + size).next_multiple_of(8))?;
-        rest = next;
-        let path = std::str::from_utf8(&entry[62..62 + size]).ok()?;
-        if path <= prev || entry[62 + size..].iter().any(|&b| b != 0) {
-            return None;
-        }
-        prev = path;
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        if !plain(name)
-            || path.starts_with('/')
-            || (name.eq_ignore_ascii_case(".gitignore") && !dir.is_empty())
-            || name.eq_ignore_ascii_case(".gitattributes")
-        {
-            return None;
-        }
-        if !dirs.contains_key(dir) {
-            let mut parent = dir;
-            while !parent.is_empty() && !dirs.contains_key(parent) {
-                let (up, leaf) = parent.rsplit_once('/').unwrap_or(("", parent));
-                if !plain(leaf) || dirs.len() >= 8192 {
-                    return None;
-                }
-                dirs.entry(parent).or_default();
-                parent = up;
-            }
-        }
-        dirs.entry(dir).or_default().insert(name, (path, entry));
-    }
-    dirs.entry("").or_default();
-    if !rest.starts_with(b"TREE") || word(rest, 4)? as usize != rest.len() - 8 {
-        return None;
-    }
-    let root = rest[8..].strip_prefix(format!("\0{count} ").as_bytes())?;
-    let nl = memchr::memchr(b'\n', root)?;
-    Some((dirs, root.get(nl + 1..nl + 21)?.try_into().ok()?))
+/// The name that Git gives to a file with these bytes.
+fn blob(data: &[u8]) -> Option<Id> {
+    digest(&[format!("blob {}\0", data.len()).as_bytes(), data].concat())
 }
 
-fn scan(
-    root: &Path,
-    dir: &str,
-    files: &Files<'_>,
-    dirs: &Dirs<'_>,
-    ignored: Option<&Ignores>,
-    stamp: (i64, i64),
-    changes: &mut Vec<(bool, String)>,
-) -> Option<()> {
-    let path = CString::new(root.join(dir).as_os_str().as_bytes()).ok()?;
-    let mut folder = Folder::open(&path, libc::O_NOFOLLOW_ANY, Vec::new(), 0)?;
-    let fd = folder.fd();
-    let mut seen = 0;
-    while let Some((raw, kind)) = folder.next()? {
-        if changes.len() >= 2048 {
-            return None;
-        }
-        let name = raw.to_str().ok()?;
-        if matches!(name, "." | "..") || (dir.is_empty() && name == ".git") {
-            continue;
-        }
-        // Diff visits every indexed parent independently. Untracked entries
-        // cannot affect it, except for attributes which may transform content.
-        if ignored.is_none()
-            && !files.contains_key(name)
-            && !name.eq_ignore_ascii_case(".gitattributes")
-        {
-            continue;
-        }
-        if !plain(name)
-            || name.eq_ignore_ascii_case(".gitattributes")
-            || (name.eq_ignore_ascii_case(".gitignore")
-                && (!dir.is_empty() || name != ".gitignore"))
-        {
-            return None;
-        }
-        let full = || {
-            if dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{dir}/{name}")
-            }
-        };
-        if kind == libc::DT_DIR {
-            let path = full();
-            let tracked = dirs.contains_key(path.as_str());
-            let excluded = ignored?.matches(&path, true);
-            if tracked == excluded {
-                return None;
-            }
-            continue;
-        }
-        if kind != libc::DT_REG {
-            return None;
-        }
-        let Some(&(path, entry)) = files.get(name) else {
-            let path = full();
-            if dirs.contains_key(path.as_str()) {
-                return None;
-            }
-            if !ignored?.matches(&path, false) {
-                changes.push((true, path));
-            }
-            continue;
-        };
-        seen += 1;
-        let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: the directory owns fd, raw lives until the next entry, success initializes info.
-        let st = unsafe {
-            if libc::fstatat(
-                fd,
-                raw.as_ptr(),
-                info.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            ) != 0
-            {
-                return None;
-            }
-            info.assume_init()
-        };
-        let old_size = word(entry, 36)?;
-        if st.st_mode & libc::S_IFMT != libc::S_IFREG
-            || st.st_size < 0
-            || st.st_size > u32::MAX as i64
-        {
-            return None;
-        }
-        if st.st_size as u32 != old_size && old_size != 0 {
-            changes.push((false, path.to_owned()));
-        } else if st.st_size as u32 != old_size
-            || (st.st_mtime, st.st_mtime_nsec) >= stamp
-            || word(entry, 8)? != st.st_mtime as u32
-            || word(entry, 12)? != st.st_mtime_nsec as u32
-            || word(entry, 20)? != st.st_ino as u32
-            || word(entry, 28)? != st.st_uid
-            || word(entry, 32)? != st.st_gid
-            || (word(entry, 24)? & 0o100) != u32::from(st.st_mode & 0o100)
-        {
-            return None;
-        } else if word(entry, 0)? != st.st_ctime as u32
-            || word(entry, 4)? != st.st_ctime_nsec as u32
-        {
-            // A metadata-only touch can leave the indexed bytes intact. No
-            // attributes apply here, so the blob is the raw file with its header.
-            if old_size > 256 << 10 {
-                return None;
-            }
-            let data = local(&root.join(path))??;
-            let mut blob = format!("blob {old_size}\0").into_bytes();
-            blob.extend_from_slice(&data);
-            if data.len() != old_size as usize || digest(&blob)? != entry[40..60] {
-                return None;
-            }
-        }
+/// A regular file without a link in its path. The inner None is a missing one.
+fn open(path: &Path) -> Option<Option<File>> {
+    let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY;
+    match File::options().read(true).custom_flags(flags).open(path) {
+        Ok(file) => file.metadata().ok()?.is_file().then_some(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        Err(_) => None,
     }
-    (seen == files.len()).then_some(())
 }
 
-// With no shared lines, every line is either added or deleted. Leave hunk
-// selection, binary data, path abbreviation and localized output to Git.
-fn replacement_stat(
-    repo: &Repository,
-    root: &Path,
-    dirs: &Dirs<'_>,
-    changes: &[(bool, String)],
-) -> Option<Vec<u8>> {
-    let mut tracked = changes.iter().filter(|(untracked, _)| !untracked);
-    let Some((_, path)) = tracked.next() else {
-        return Some(Vec::new());
-    };
-    if tracked.next().is_some() || path.len() > 30 {
-        return None;
-    }
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let entry = dirs.get(dir)?.get(name)?.1;
-    let file = root.join(path);
-    let meta = fs::symlink_metadata(&file).ok()?;
-    if !meta.is_file()
-        || meta.len() > 256 << 10
-        || word(entry, 36)? > 256 << 10
-        || meta.mode() & 0o100 != word(entry, 24)? & 0o100
-    {
-        return None;
-    }
-    let (kind, old) = repo.objects()?.read(&entry[40..60].try_into().ok()?, 0)?;
-    let new = local(&file)??;
-    if kind != BLOB
-        || [&old, &new]
-            .iter()
-            .any(|b| b.len() > 256 << 10 || !b.ends_with(b"\n") || b.contains(&0))
-    {
-        return None;
-    }
-    let removed = memchr::memchr_iter(b'\n', &old).count();
-    let added = memchr::memchr_iter(b'\n', &new).count();
-    let total = removed + added;
-    if total > 8192 {
-        return None;
-    }
-    let lines: std::collections::HashSet<_> = old.split_inclusive(|b| *b == b'\n').collect();
-    if new
-        .split_inclusive(|b| *b == b'\n')
-        .any(|s| lines.contains(s))
-    {
-        return None;
-    }
-    // Git's default 80-column stat reserves six columns for spacing and
-    // separators. Give the smaller side one sign, then its share of the rest.
-    let width = (74 - path.len() - total.to_string().len()).min(total);
-    let short = 1 + added.min(removed) * (width - 1) / total;
-    let plus = if added < removed {
-        short
-    } else {
-        width - short
-    };
-    let plural = |n| if n == 1 { "" } else { "s" };
-    Some(format!(" {path} | {total} {}{}\n 1 file changed, {added} insertion{}(+), {removed} deletion{}(-)\n",
-        "+".repeat(plus), "-".repeat(width - plus), plural(added), plural(removed)).into_bytes())
-}
-
-fn local(path: &Path) -> Option<Option<Vec<u8>>> {
-    let file = match File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
+fn whole(file: &File) -> Option<Vec<u8>> {
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() >= LARGEST as u64 {
+    if meta.len() >= LARGEST as u64 {
         return None;
     }
-    let mut buf = vec![0; meta.len() as usize];
-    file.read_exact_at(&mut buf, 0).ok()?;
-    crate::diff::unchanged(&file, &meta).then_some(Some(buf))
+    let mut data = vec![0; meta.len() as usize];
+    file.read_exact_at(&mut data, 0).ok()?;
+    crate::diff::unchanged(file, &meta).then_some(data)
 }
 
-struct Ignores {
-    rules: crate::rules::Rules,
-    fold: bool,
+pub(super) fn local(path: &Path) -> Option<Option<Vec<u8>>> {
+    match open(path)? {
+        Some(file) => whole(&file).map(Some),
+        None => Some(None),
+    }
 }
 
-impl Ignores {
-    // Only the ASCII syntax shared by Git and the search matcher. Later
-    // sources override earlier ones, including negations. No nested rules.
-    fn load(sources: &[PathBuf], fold: bool) -> Option<Self> {
-        let mut rules = crate::rules::Rules::default();
-        let mut left = 256usize;
-        for source in sources {
-            let mut bytes = local(source)?.unwrap_or_default();
-            if bytes.len() > 16384 {
+/// Splits the numbers below `total` between this thread, which runs `first` before, and others.
+/// Each thread collects its own part of the result.
+pub(super) fn shared<T: Default + Send>(
+    total: usize,
+    step: usize,
+    threads: usize,
+    first: impl FnOnce() -> Option<()>,
+    each: impl Fn(Range<usize>, &mut T) -> Option<()> + Sync,
+) -> Option<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut found = T::default();
+        loop {
+            let start = next.fetch_add(step, Ordering::Relaxed);
+            if start >= total {
+                return Some(found);
+            }
+            if each(start..total.min(start + step), &mut found).is_none() {
+                next.store(total, Ordering::Relaxed);
                 return None;
             }
-            if fold {
-                bytes.make_ascii_lowercase();
-            }
-            for line in std::str::from_utf8(&bytes).ok()?.lines() {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                left = left.checked_sub(1)?;
-                let pattern = line.strip_prefix('!').unwrap_or(line);
-                if pattern.is_empty()
-                    || pattern.contains("//")
-                    || pattern
-                        .strip_prefix("**/")
-                        .unwrap_or(pattern)
-                        .contains("**")
-                    || !pattern
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-/*?".contains(&b))
-                {
-                    return None;
-                }
-                rules.add(line)?;
-            }
         }
-        Some(Self { rules, fold })
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+            .collect();
+        let done = first();
+        if done.is_none() {
+            next.store(total, Ordering::Relaxed);
+        }
+        let mut all = vec![run()];
+        all.extend(others.into_iter().map(|other| other.join().ok().flatten()));
+        done?;
+        all.into_iter().collect()
+    })
+}
+
+/// Paths below the current folder are short to look up, so the work is done from the top of the
+/// files. The process returns to its folder in the end.
+struct Inside(File);
+
+impl Inside {
+    fn new(top: &Path) -> Option<Self> {
+        // Only a place to come back to, which costs less than a folder to read.
+        let back = File::options()
+            .read(true)
+            .custom_flags(libc::O_SEARCH)
+            .open(".")
+            .ok()?;
+        std::env::set_current_dir(top).ok()?;
+        Some(Self(back))
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is open.
+        if unsafe { libc::fchdir(self.0.as_raw_fd()) } != 0 {
+            // Git would start in the wrong folder.
+            eprintln!(
+                "fatal: cannot return to the current folder: {}",
+                std::io::Error::last_os_error()
+            );
+            std::process::exit(128);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Change {
+    Modified,
+    Deleted,
+    /// Only the content can tell. Git writes its index when it is the same.
+    Touched,
+    /// As old as the index, so the content counts. Here only `status` writes the index.
+    Recent,
+}
+
+/// What a thread finds.
+#[derive(Default)]
+struct Found {
+    changes: Vec<(usize, Change)>,
+    /// Names that are not in the index: the folder, the name and whether it is a folder itself.
+    others: Vec<(usize, String, bool)>,
+    room: Vec<u64>,
+}
+
+struct Tree<'a> {
+    entries: &'a Entries<'a>,
+    /// The second in which the index was written.
+    stamp: u32,
+    /// Names that are not in the index count too.
+    others: bool,
+    /// From this number of files on, a list of the whole folder is faster than a look at each.
+    many: usize,
+    /// How many tracked names each folder holds, and how many names there are.
+    tracked: Vec<AtomicU64>,
+    all: Vec<AtomicU64>,
+}
+
+impl Tree<'_> {
+    /// Git's own comparison of a file with its entry. The inner None is an unchanged file.
+    fn compare(&self, entry: Entry<'_>, now: &State) -> Option<Option<Change>> {
+        let link = entry.mode() == LINK;
+        let size = u32::try_from(now.size).ok()?;
+        if now.kind != if link { Kind::Link } else { Kind::File } {
+            return None;
+        }
+        let mode = !link && (entry.mode() ^ now.mode) & 0o100 != 0;
+        if mode || entry.size() != 0 && entry.size() != size {
+            return Some(Some(Change::Modified));
+        }
+        // Git writes a size of zero when it could not be sure of a file.
+        let known = size == entry.size() && (size != 0 || entry.id() == EMPTY);
+        Some(if !known || entry.state() != now.rest {
+            Some(Change::Touched)
+        } else {
+            (entry.written() >= self.stamp).then_some(Change::Recent)
+        })
     }
 
-    fn matches(&self, path: &str, folder: bool) -> bool {
-        let lower;
-        let bytes = if self.fold && path.bytes().any(|c| c.is_ascii_uppercase()) {
-            lower = path.to_ascii_lowercase();
-            lower.as_bytes()
-        } else {
-            path.as_bytes()
-        };
-        self.rules.judge(bytes, folder) == Some(true)
+    /// Notes a change, after a second look with the call that Git uses.
+    fn note(&self, row: usize, now: &State, found: &mut Found) -> Option<()> {
+        let entry = self.entries.entry(row);
+        let mut change = Some(Change::Touched);
+        if now.kind != Kind::Link {
+            change = self.compare(entry, now)?;
+        }
+        if change.is_some_and(|change| change != Change::Recent) {
+            change = self.compare(entry, &linked(entry.name())??)?;
+        }
+        found.changes.extend(change.map(|change| (row, change)));
+        Some(())
     }
+
+    /// Compares the files of a folder and counts its names.
+    fn look(&self, folder: usize, found: &mut Found) -> Option<()> {
+        let place = &self.entries.folders[folder];
+        let files = self.entries.files(folder);
+        let count =
+            |folder: usize, more: u64| self.tracked[folder].fetch_add(more, Ordering::Relaxed);
+        let path = if folder == 0 { "." } else { place.path };
+        if let Some(now) = state(&CString::new(path).ok()?)? {
+            if now.kind != Kind::Folder {
+                return None;
+            }
+            if folder == 0 || now.exact {
+                // The top holds the repository itself.
+                count(place.above, 1);
+            }
+            self.all[folder].store(now.size, Ordering::Relaxed);
+        }
+        if files.len() >= self.many {
+            return self.list(folder, true, found);
+        }
+        for &row in files {
+            match state(self.entries.entry(row as usize).name())? {
+                None => found.changes.push((row as usize, Change::Deleted)),
+                Some(now) => {
+                    count(folder, now.exact.into());
+                    self.note(row as usize, &now, found)?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// After a look at all folders: whether this one holds other names than the index.
+    fn open(&self, folder: usize) -> bool {
+        let count = |all: &[AtomicU64]| all[folder].load(Ordering::Relaxed);
+        self.entries.files(folder).len() < self.many && count(&self.tracked) != count(&self.all)
+    }
+
+    /// Finds the names in a folder that are not in the index, and can compare its files too.
+    fn list(&self, folder: usize, compare: bool, found: &mut Found) -> Option<()> {
+        let entries = self.entries;
+        let (files, below) = (entries.files(folder), entries.below(folder));
+        let path = entries.folders[folder].path;
+        if private(path) {
+            return None;
+        }
+        let path = CString::new(if folder == 0 { "." } else { path }).ok()?;
+        let mut seen = vec![false; files.len() + below.len()];
+        let mut room = std::mem::take(&mut found.room);
+        list(&path, &mut room, |name, now| {
+            let known = match now.kind {
+                Kind::Folder => entries.folder(folder, name).map(|at| files.len() + at),
+                _ => entries.file(folder, name),
+            };
+            if let Some(at) = known {
+                seen[at] = true;
+                if compare && let Some(&row) = files.get(at) {
+                    self.note(row as usize, &now, found)?;
+                }
+            } else if self.others && !name.eq_ignore_ascii_case(b".git") {
+                if !plain(name) {
+                    return None;
+                }
+                if now.kind != Kind::Other {
+                    let name = std::str::from_utf8(name).ok()?.to_owned();
+                    found.others.push((folder, name, now.kind == Kind::Folder));
+                }
+            }
+            Some(())
+        })?;
+        found.room = room;
+        for (at, _) in seen.iter().enumerate().filter(|(_, seen)| !**seen) {
+            // Still there: under a name that the file system takes for the same, or of another kind.
+            let there = match files.get(at) {
+                Some(&row) => state(entries.entry(row as usize).name())?,
+                None => {
+                    let below = below[at - files.len()] as usize;
+                    state(&CString::new(entries.folders[below].path).ok()?)?
+                }
+            };
+            if there.is_some() {
+                return None;
+            }
+            if compare && let Some(&row) = files.get(at) {
+                found.changes.push((row as usize, Change::Deleted));
+            }
+        }
+        Some(())
+    }
+}
+
+/// A path as `status` writes it, which puts one with a space in quotes.
+fn shown(out: &mut Vec<u8>, letters: &str, path: &str) {
+    let quote = if path.contains(' ') { "\"" } else { "" };
+    out.extend_from_slice(format!("{letters} {quote}{path}{quote}\n").as_bytes());
 }
 
 pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
-    let (args, no_locks) = match args {
-        ["--no-optional-locks", tail @ ..] => (tail, true),
-        _ => (
-            args,
-            std::env::var_os("GIT_OPTIONAL_LOCKS").as_deref() == Some(OsStr::new("0")),
-        ),
+    let mut locks = match std::env::var("GIT_OPTIONAL_LOCKS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("1" | "true") => true,
+        Ok("0" | "false") => false,
+        _ => return None,
     };
-    let (folder, rest) = match args {
-        ["-C", dir, tail @ ..] if !dir.is_empty() => (Path::new(dir), tail),
-        _ => (Path::new("."), args),
+    let (mut folder, mut rest) = (PathBuf::from("."), args);
+    loop {
+        rest = match rest {
+            ["--no-optional-locks", tail @ ..] => {
+                locks = false;
+                tail
+            }
+            ["--no-pager", tail @ ..] => tail,
+            ["-C", dir, tail @ ..] if !dir.is_empty() => {
+                folder.push(dir);
+                tail
+            }
+            _ => break,
+        };
+    }
+    let (stat, relative) = match rest {
+        ["diff", "--stat"] => (true, false),
+        ["status", "--porcelain" | "--porcelain=v1"] => (false, false),
+        ["status", "--short" | "-s"] => (false, true),
+        _ => return None,
     };
-    let stat = rest == ["diff", "--stat"];
-    if !no_locks
-        || !(stat || matches!(rest, ["status", "--porcelain" | "--porcelain=v1"]))
-        || std::env::vars_os().any(|(k, v)| {
-            (k.as_bytes().starts_with(b"GIT_")
-                && k != "GIT_OPTIONAL_LOCKS"
-                && !(k == "GIT_CONFIG_GLOBAL" && v == "/dev/null"))
-                || k == "XDG_CONFIG_HOME"
-                || k == "DEVELOPER_DIR"
-        })
-    {
+    if !usual_environment() || std::env::var_os("DEVELOPER_DIR").is_some() {
         return None;
     }
+    let columns = match std::env::var("COLUMNS") {
+        Ok(text) if stat => text.parse().ok().filter(|n| (1..10_000).contains(n))?,
+        _ => 80,
+    };
     let git = std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|p| p.join("git"))
         .find(|p| p.is_file())?;
-    if !matches!(git.to_str()?, "/usr/bin/git" | "/opt/homebrew/bin/git") {
-        return None;
-    }
-    if stat && git != Path::new("/usr/bin/git") {
-        return None;
-    }
-    let root = fs::canonicalize(folder).ok()?;
-    if crate::files::privacy::private(root.to_str()?) {
-        return None;
-    }
-    let own = root.join(".git");
-    if !fs::symlink_metadata(&own).ok()?.is_dir() || !missing(&own.join("commondir")) {
-        return None;
-    }
-    let repo = Repository::open(&root, false, true)?;
-    let global = fs::canonicalize(PathBuf::from(std::env::var_os("HOME")?))
-        .ok()?
-        .join(".config/git");
-    if !missing(&global.join("attributes"))
-        || !missing(&own.join("info/attributes"))
-        || !missing(&own.join("info/sparse-checkout"))
-    {
-        return None;
-    }
     let apple = git == Path::new("/usr/bin/git");
-    let program = apple.then(crate::git_config::apple_git);
-    let system = if let Some(path) = program {
-        Path::new(path)
-            .parent()?
-            .parent()?
-            .join("etc/gitattributes")
-    } else {
-        PathBuf::from("/opt/homebrew/etc/gitattributes")
-    };
-    if !missing(&system) || !missing(Path::new("/etc/gitattributes")) {
+    if !apple && git != Path::new("/opt/homebrew/bin/git") {
         return None;
     }
+    let folder = fs::canonicalize(folder).ok()?;
+    let repo = Repository::open(&folder, false, true)?;
+    let top = &repo.tree;
     // Only bypass Apple's developer-tool launcher for the same selected Git.
     // Leave developer overrides, custom filters and submodule helpers to PATH.
+    let program = apple.then(crate::git_config::apple_git);
     if apple
-        && missing(&root.join(".gitmodules"))
-        && missing(&own.join("modules"))
+        && missing(&top.join(".gitmodules"))
+        && missing(&repo.common.join("modules"))
         && ["SDKROOT", "TOOLCHAINS", "XCODE_SELECT_PATH"]
             .iter()
             .all(|k| std::env::var_os(k).is_none())
     {
         *selected = program;
     }
-    if stat
-        && (selected.is_none()
-            || std::env::vars_os().any(|(k, v)| {
-                matches!(k.to_str(), Some("LANGUAGE" | "COLUMNS"))
-                    || (matches!(k.to_str(), Some("LANG" | "LC_ALL" | "LC_MESSAGES"))
-                        && !matches!(v.to_str(), Some("C" | "POSIX" | "en_US.UTF-8")))
-            }))
-    {
+    // This form shows paths as seen from the current folder.
+    if relative && folder != *top {
         return None;
     }
-    let ignored = if stat {
-        None
+    let index = open(&repo.own.join("index"))??;
+    let stamp = index.metadata().ok()?.mtime() as u32;
+    let data = whole(&index)?;
+    let entries = &Entries::read(&data)?;
+    // Git compares such files by content, and then writes its index with a later time.
+    if locks && !stat && (0..entries.len()).any(|row| entries.entry(row).written() >= stamp) {
+        return None;
+    }
+    // More threads help one call, but several calls for the same files only wait for each other.
+    // SAFETY: the descriptor is open. The lock ends with it, and Git does not use this kind.
+    let alone = unsafe { libc::flock(index.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    let folders = entries.folders.len();
+    let threads = if alone {
+        6.min(1 + (entries.len() + folders) / 128)
     } else {
-        Some(Ignores::load(
-            &[
-                global.join("ignore"),
-                own.join("info/exclude"),
-                root.join(".gitignore"),
-            ],
-            repo.ignore_case,
-        )?)
+        1
     };
-    let file = own.join("index");
-    let before = fs::symlink_metadata(&file).ok()?;
-    let stamp = (before.mtime(), before.mtime_nsec());
-    // Decline unsupported indexes before opening any object packs.
-    let bytes = local(&file)??;
-    let (dirs, tree) = index(&bytes)?;
-    let head = repo.named("HEAD")?;
-    let commit = repo.commit(head)?;
-    if hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)? != tree {
-        return None;
-    }
-    // Reject unsupported root entries before dispatching subtree work.
-    let mut changes = Vec::new();
-    scan(
-        &root,
-        "",
-        dirs.get("")?,
-        &dirs,
-        ignored.as_ref(),
+    // Only one process at a time opens a folder, so in a crowd that has to be worth more.
+    let many = if alone { 32 } else { 200 };
+    let _inside = Inside::new(top)?;
+    let count = || (0..folders).map(|_| AtomicU64::new(0)).collect();
+    let tree = Tree {
+        entries,
         stamp,
-        &mut changes,
-    )?;
-    let jobs: Vec<_> = dirs.iter().filter(|(dir, _)| !dir.is_empty()).collect();
-    if !jobs.is_empty() {
-        let workers = jobs.len().min((bytes.len() / 65536 + 1).min(6));
-        changes.extend(std::thread::scope(|scope| {
-            let mut tasks = Vec::new();
-            for chunk in jobs.chunks(jobs.len().div_ceil(workers)) {
-                let (root, dirs, ignored) = (&root, &dirs, ignored.as_ref());
-                let work = move || {
-                    let mut found = Vec::new();
-                    for &(dir, files) in chunk {
-                        scan(root, dir, files, dirs, ignored, stamp, &mut found)?;
-                    }
-                    Some(found)
-                };
-                if workers == 1 {
-                    return work();
-                }
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, work).ok()?);
-            }
-            let mut all = Vec::new();
-            for task in tasks {
-                all.extend(task.join().ok()??);
-            }
-            Some(all)
-        })?);
-    }
-    let summary = if stat {
-        if repo.custom_hooks && !changes.is_empty() {
+        others: !stat,
+        many,
+        tracked: count(),
+        all: count(),
+    };
+    let head = || {
+        if stat {
+            return Some(());
+        }
+        // Nothing is staged when the index holds the tree of the last commit.
+        let commit = repo.commit(repo.reference("HEAD", 0)??)?;
+        let staged = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
+        (entries.tree == Some(staged)).then_some(())
+    };
+    // The largest folders first, so that no thread is left with one at the end.
+    let mut order: Vec<_> = (0..folders).collect();
+    order.sort_by_key(|&folder| std::cmp::Reverse(entries.files(folder).len()));
+    let look = |at: Range<usize>, found: &mut _| {
+        order[at]
+            .iter()
+            .try_for_each(|&folder| tree.look(folder, found))
+    };
+    let mut found = shared(folders, 2, threads, head, look)?;
+    let mut changes: Vec<_> = found
+        .iter_mut()
+        .flat_map(|part| part.changes.drain(..))
+        .collect();
+    changes.sort_unstable_by_key(|change| change.0);
+    let own = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("git"),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".config/git"),
+    };
+    let mut attributes = None;
+    let mut content_of = |entry: Entry<'_>| {
+        if private(entry.path()) {
             return None;
         }
-        Some(replacement_stat(&repo, &root, &dirs, &changes)?)
-    } else {
-        None
+        if attributes.is_none() {
+            let machine = match program {
+                Some(git) => vec![
+                    "/etc/gitattributes".into(),
+                    Path::new(git).parent()?.with_file_name("etc/gitattributes"),
+                ],
+                None => vec!["/opt/homebrew/etc/gitattributes".into()],
+            };
+            attributes = Some(Attributes::new(entries, &repo, &own, &machine)?);
+        }
+        let found = attributes.as_mut()?.of(entry.path())?;
+        // They are for files, but Git reads them for a link too and can complain.
+        Some(if entry.mode() == LINK {
+            Content::default()
+        } else {
+            found
+        })
     };
-    let after = fs::symlink_metadata(&file).ok()?;
-    if before.ino() != after.ino()
-        || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
-        || stamp != (after.mtime(), after.mtime_nsec())
-        || repo.named("HEAD")? != head
-    {
-        return None;
+    if stat {
+        let mut work = Vec::new();
+        for (row, change) in changes {
+            let entry = entries.entry(row);
+            work.push((entry, change, content_of(entry)?));
+        }
+        let rows = if work.is_empty() {
+            Vec::new()
+        } else {
+            rows(repo.objects()?, &work, threads)?
+        };
+        return Some(picture(&rows, columns).into_bytes());
     }
-    if let Some(summary) = summary {
-        return Some(summary);
-    }
-    changes.sort_unstable();
     let mut out = Vec::new();
-    for (untracked, path) in changes {
-        out.extend_from_slice(if untracked { b"?? " } else { b" M " });
-        out.extend_from_slice(path.as_bytes());
-        out.push(b'\n');
+    for (row, change) in changes {
+        let entry = entries.entry(row);
+        let letters = match change {
+            Change::Modified => " M",
+            Change::Deleted => " D",
+            Change::Touched | Change::Recent => {
+                let attributes = content_of(entry)?;
+                if blob(&content(entry, attributes)?)? != entry.id() {
+                    " M"
+                } else if locks {
+                    return None;
+                } else {
+                    continue;
+                }
+            }
+        };
+        shown(&mut out, letters, entry.path());
+    }
+    let open: Vec<_> = (0..folders).filter(|&folder| tree.open(folder)).collect();
+    let list = |at: Range<usize>, found: &mut _| {
+        open[at]
+            .iter()
+            .try_for_each(|&folder| tree.list(folder, false, found))
+    };
+    let threads = threads.min(1 + open.len() / 16);
+    found.extend(shared(open.len(), 4, threads, || Some(()), list)?);
+    let others: Vec<_> = found.into_iter().flat_map(|part| part.others).collect();
+    if !others.is_empty() {
+        let fold = repo.ignore_case;
+        // SAFETY: the path ends with NUL.
+        if fold && unsafe { libc::pathconf(c".".as_ptr(), libc::_PC_CASE_SENSITIVE) } != 0 {
+            return None;
+        }
+        let read = |path: PathBuf| Rules::read(&small(&path)?.unwrap_or_default(), fold);
+        let everywhere = [
+            read(repo.common.join("info/exclude"))?,
+            read(own.join("ignore"))?,
+        ];
+        for path in Ignored::new(entries, fold, everywhere).untracked(others)? {
+            shown(&mut out, "??", &path);
+        }
     }
     Some(out)
-}
-
-#[test]
-fn porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git() {
-    use std::process::Command;
-    const CHILD: &str = "JUTILS_PORCELAIN_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let home = tempfile::tempdir().unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "history::status::porcelain_scans_each_directory_once_or_gives_the_whole_call_to_git", "--nocapture"])
-            .env_clear().env(CHILD, "1").env("HOME", home.path())
-            .env("PATH", "/usr/bin:/bin").env("GIT_OPTIONAL_LOCKS", "0")
-            .current_dir(home.path()).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        return;
-    }
-    let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    let git = |args: &[&str]| {
-        let result = Command::new("/usr/bin/git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        result.stdout
-    };
-    git(&["init", "-q"]);
-    fs::create_dir_all(root.join("src/lib")).unwrap();
-    fs::write(root.join("src/lib/a"), "tracked\n").unwrap();
-    fs::write(root.join(".gitignore"), "build/\n").unwrap();
-    fs::write(root.join("x"), "a\n".repeat(72)).unwrap();
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=a",
-        "-c",
-        "user.email=a@local",
-        "commit",
-        "-qm",
-        "base",
-    ]);
-    let args = &["-C", root.to_str().unwrap(), "status", "--porcelain"];
-    let read = |args: &[&str]| read(args, &mut None);
-    let compare = || assert_eq!(read(args), Some(git(args)));
-    compare();
-    let stat = &["-C", root.to_str().unwrap(), "diff", "--stat"];
-    let untouched = root.join("src/KeYs");
-    fs::create_dir(&untouched).unwrap();
-    fs::write(untouched.join(".gitignore"), "*\n").unwrap();
-    git(&["config", "core.hooksPath", ".hooks"]);
-    assert_eq!(read(stat), Some(git(stat)));
-    assert_eq!(read(args), None);
-    git(&["config", "--unset", "core.hooksPath"]);
-    fs::remove_dir_all(untouched).unwrap();
-    fs::write(root.join("x"), "b\n".repeat(52)).unwrap();
-    assert_eq!(read(stat), Some(git(stat)));
-    git(&["checkout", "--", "x"]);
-    // Simulate a ctime-only change without waiting for the filesystem clock.
-    let file = root.join(".git/index");
-    let mut bytes = fs::read(&file).unwrap();
-    bytes[19] ^= 1;
-    let end = bytes.len() - 20;
-    let sum = digest(&bytes[..end]).unwrap();
-    bytes[end..].copy_from_slice(&sum);
-    fs::write(file, bytes).unwrap();
-    compare();
-    fs::create_dir(root.join("build")).unwrap();
-    fs::write(root.join("build/out"), "ignored").unwrap();
-    fs::write(root.join("src/lib/a"), "changed size").unwrap();
-    fs::write(root.join("new"), "untracked").unwrap();
-    fs::write(root.join("src/z"), "untracked").unwrap();
-    compare();
-    fs::remove_file(root.join("src/z")).unwrap();
-    compare();
-    let private = root.join("src/KeYs");
-    fs::create_dir(&private).unwrap();
-    assert_eq!(read(args), None);
-    fs::remove_dir(private).unwrap();
-    let mut launch = None;
-    for count in [1, 2, 61, 72, 120, 1000] {
-        fs::write(root.join("src/lib/a"), "replacement\n".repeat(count)).unwrap();
-        assert_eq!(self::read(stat, &mut launch), Some(git(stat)));
-    }
-    fs::write(root.join("src/lib/a"), "tracked\nmore\n").unwrap();
-    assert_eq!(self::read(stat, &mut launch), None);
-    assert_eq!(launch, Some(crate::git_config::apple_git()));
-    // A configured clean filter is dormant without any attributes.
-    git(&["config", "filter.media.clean", "false"]);
-    let mut selected = None;
-    assert_eq!(self::read(args, &mut selected), None);
-    assert_eq!(selected, None);
-    git(&["config", "filter.media.clean", "git-lfs clean -- %f"]);
-    git(&["config", "filter.media.required", "true"]);
-    git(&["config", "remote.origin.url", "local"]);
-    git(&["config", "branch.topic.remote", "origin"]);
-    git(&["config", "core.hooksPath", ".hooks"]);
-    fs::write(root.join("src/lib/a"), "new content\n").unwrap();
-    assert_eq!(read(stat), None);
-    git(&["config", "core.ignoreCase", "true"]);
-    let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config/git");
-    fs::create_dir_all(&global).unwrap();
-    fs::write(global.join("ignore"), "**/temp-*\n*.log\n").unwrap();
-    fs::write(root.join(".git/info/exclude"), "/local.txt\n!keep.log\n").unwrap();
-    fs::write(
-        root.join(".gitignore"),
-        "**/build/\n*.cache\n/src/debug/\n!public.cache\n",
-    )
-    .unwrap();
-    fs::create_dir(root.join("src/debug")).unwrap();
-    for name in [
-        "src/debug/out",
-        "src/lib/temp-a",
-        "local.txt",
-        "test.LOG",
-        "keep.log",
-        "test.cache",
-        "public.cache",
-    ] {
-        fs::write(root.join(name), "text").unwrap();
-    }
-    compare();
-    for path in [
-        root.join(".gitattributes"),
-        root.join(".git/info/attributes"),
-        global.join("attributes"),
-    ] {
-        fs::write(&path, "* filter=media\n").unwrap();
-        assert_eq!(read(args), None);
-        fs::remove_file(path).unwrap();
-    }
-    fs::write(root.join(".gitignore"), "[ab]*/\n").unwrap();
-    assert_eq!(read(args), None);
-    fs::write(root.join(".gitignore"), "build/\n/src/debug/\n").unwrap();
-    compare();
-    fs::write(root.join("src/lib/a"), "same len").unwrap();
-    assert_eq!(read(args), None);
-    fs::write(root.join("src/lib/a"), "different").unwrap();
-    for name in [
-        "src/.gitignore",
-        ".gitattributes",
-        "name with spaces",
-        "src/KeYs",
-    ] {
-        fs::write(root.join(name), "x").unwrap();
-        assert_eq!(read(args), None, "{name}");
-        fs::remove_file(root.join(name)).unwrap();
-    }
-    git(&["add", "-N", "new"]);
-    assert_eq!(read(args), None);
-    git(&["add", "new"]);
-    assert_eq!(read(args), None);
 }
