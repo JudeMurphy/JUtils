@@ -3,6 +3,13 @@
 
 use aho_corasick::AhoCorasick;
 use memchr::{memchr, memrchr};
+use std::{
+    ffi::CString,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
 
 /// Bytes of a class.
 type Set = [u64; 4];
@@ -68,6 +75,108 @@ pub(crate) struct Lines {
     pub(crate) required: Vec<Vec<u8>>,
     /// The locale or ripgrep can answer otherwise where a character has several bytes.
     pub(crate) only_ascii: bool,
+    /// Decides those lines like macOS grep, and lines that are no valid text. Few searches need it.
+    system: Option<System>,
+    /// That was needed and not possible.
+    failed: AtomicBool,
+}
+
+type System = LazyLock<Option<Expressions>, Box<dyn FnOnce() -> Option<Expressions> + Send>>;
+
+/// The regular expressions of macOS in its UTF-8 locale. macOS grep uses them for every line.
+struct Expressions {
+    all: Vec<libc::regex_t>,
+    locale: libc::locale_t,
+    whole: bool,
+}
+
+// SAFETY: they do not change once they are compiled, and any thread may call regexec.
+unsafe impl Send for Expressions {}
+// SAFETY: as above.
+unsafe impl Sync for Expressions {}
+
+impl Expressions {
+    fn new(patterns: &[CString], syntax: Syntax, fold: bool, whole: bool) -> Option<Self> {
+        // The flags of macOS grep.
+        const ENHANCED: libc::c_int = 0o400;
+        let mut flags = libc::REG_NEWLINE
+            | match syntax {
+                Syntax::Fixed => libc::REG_NOSPEC,
+                Syntax::Basic => ENHANCED,
+                Syntax::Extended => ENHANCED | libc::REG_EXTENDED,
+                Syntax::Ripgrep => return None,
+            };
+        flags |= if fold { libc::REG_ICASE } else { 0 };
+        flags |= if whole { 0 } else { libc::REG_NOSUB };
+        // SAFETY: the name is a string that ends with NUL.
+        let locale = unsafe {
+            libc::newlocale(
+                libc::LC_CTYPE_MASK,
+                c"en_US.UTF-8".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if locale.is_null() {
+            return None;
+        }
+        let mut found = Self {
+            all: Vec::with_capacity(patterns.len()),
+            locale,
+            whole,
+        };
+        for pattern in patterns {
+            let mut one = std::mem::MaybeUninit::uninit();
+            // SAFETY: regcomp fills the expression when it returns zero.
+            let code = found
+                .in_locale(|| unsafe { libc::regcomp(one.as_mut_ptr(), pattern.as_ptr(), flags) });
+            if code != 0 {
+                return None;
+            }
+            // SAFETY: as above.
+            found.all.push(unsafe { one.assume_init() });
+        }
+        Some(found)
+    }
+
+    /// The classes of characters come from the locale of the thread, also in a search.
+    fn in_locale<T>(&self, work: impl FnOnce() -> T) -> T {
+        // SAFETY: the locale lives as long as `self`, and the thread gets its own back.
+        unsafe {
+            let before = libc::uselocale(self.locale);
+            let found = work();
+            libc::uselocale(before);
+            found
+        }
+    }
+
+    fn matches(&self, line: &[u8]) -> bool {
+        let whole = (0, line.len() as libc::regoff_t);
+        let matches = |one: &libc::regex_t| {
+            let mut place = libc::regmatch_t {
+                rm_so: whole.0,
+                rm_eo: whole.1,
+            };
+            // SAFETY: with REG_STARTEND only these bytes of the line are read.
+            let code = unsafe {
+                let text = line.as_ptr().cast();
+                libc::regexec(one, text, 1, &mut place, libc::REG_STARTEND)
+            };
+            code == 0 && (!self.whole || (place.rm_so, place.rm_eo) == whole)
+        };
+        self.in_locale(|| self.all.iter().any(matches))
+    }
+}
+
+impl Drop for Expressions {
+    fn drop(&mut self) {
+        // SAFETY: each was compiled once, and nothing uses them or the locale after this.
+        unsafe {
+            for one in &mut self.all {
+                libc::regfree(one);
+            }
+            libc::freelocale(self.locale);
+        }
+    }
 }
 
 fn has(set: &Set, b: u8) -> bool {
@@ -585,6 +694,30 @@ impl Lines {
         })
     }
 
+    /// Decides every line as macOS grep does in a UTF-8 locale, unless it has `failed`.
+    pub(crate) fn like_grep(
+        patterns: &[&str],
+        syntax: Syntax,
+        fold: bool,
+        bounds: Bounds,
+    ) -> Option<Self> {
+        let mut lines = Self::new(patterns, syntax, fold, bounds, true)?;
+        let patterns: Result<Vec<_>, _> = patterns.iter().map(|&p| CString::new(p)).collect();
+        let (patterns, whole) = (patterns.ok()?, bounds == Bounds::Line);
+        lines.system = Some(LazyLock::new(Box::new(move || {
+            Expressions::new(&patterns, syntax, fold, whole)
+        })));
+        Some(lines)
+    }
+
+    fn system(&self) -> Option<&Expressions> {
+        self.system.as_ref().and_then(|system| system.as_ref())
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+
     fn table(nodes: &[Node], first: usize, ripgrep: bool) -> Option<Self> {
         let edges = nodes
             .iter()
@@ -716,6 +849,8 @@ impl Lines {
             texts: None,
             required: Vec::new(),
             only_ascii: false,
+            system: None,
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -735,7 +870,7 @@ impl Lines {
             return false;
         }
         let Some(texts) = &self.texts else {
-            return true;
+            return self.system().is_none();
         };
         let mut at = 0;
         while let Some(hit) = texts.find(&data[at..]) {
@@ -743,7 +878,7 @@ impl Lines {
             let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
             let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
             if !data[start..end].is_ascii() {
-                return true;
+                return self.system().is_none();
             }
             at = end;
         }
@@ -759,18 +894,51 @@ impl Lines {
     /// A place inside or at the end of the first matching line. `data` starts with a line.
     pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
         let Some(texts) = &self.texts else {
-            return self.scan(data);
+            return self.rows(data);
         };
         let mut at = 0;
         loop {
             let hit = at + texts.find(&data[at..])?.start();
             let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
             let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
-            if let Some(i) = self.scan(&data[start..end]) {
+            if let Some(i) = self.rows(&data[start..end]) {
                 return Some(start + i);
             }
             at = end;
         }
+    }
+
+    /// The table decides, except for lines that only macOS can judge in a UTF-8 locale.
+    fn rows(&self, data: &[u8]) -> Option<usize> {
+        if self.system.is_none() {
+            return self.scan(data);
+        }
+        let mut at = 0;
+        loop {
+            let rest = &data[at..];
+            let odd = if self.only_ascii {
+                rest.iter().position(|b| !b.is_ascii())
+            } else {
+                std::str::from_utf8(rest).err().map(|e| e.valid_up_to())
+            };
+            let Some(odd) = odd.map(|i| at + i) else {
+                break;
+            };
+            let start = memrchr(b'\n', &data[at..odd]).map_or(at, |i| at + i + 1);
+            if let Some(i) = self.scan(&data[at..start]) {
+                return Some(at + i);
+            }
+            let Some(system) = self.system() else {
+                self.failed.store(true, Relaxed);
+                return None;
+            };
+            let end = memchr(b'\n', &data[odd..]).map_or(data.len(), |i| odd + i);
+            if system.matches(&data[start..end]) {
+                return Some(start);
+            }
+            at = data.len().min(end + 1);
+        }
+        self.scan(&data[at..]).map(|i| at + i)
     }
 
     fn scan(&self, data: &[u8]) -> Option<usize> {
@@ -907,6 +1075,15 @@ fn lines_match_like_macos_grep() {
         "[b-a]",
         "\\/",
         ",",
+        "k",
+        "s",
+        "i",
+        "[a-z]",
+        "[^k]",
+        "[[:alpha:]]",
+        "[[:punct:]]",
+        "\\bfoo\\b",
+        "\\<ab",
     ];
     const TEXT: &[&str] = &[
         "a",
@@ -951,12 +1128,19 @@ fn lines_match_like_macos_grep() {
         "k",
         "s",
         "\u{2028}",
+        "i",
+        "\u{2019}",
+        "\u{2014}",
+        "\u{4e2d}",
+        "\u{a0}",
+        "\u{ff11}",
+        "\u{301}",
     ];
-    let mut known = 0;
+    let (mut known, mut asked) = (0, 0);
     for case in 0..cases {
         let pattern: String = (0..1 + pick(6)).map(|_| ATOMS[pick(ATOMS.len())]).collect();
         let utf8 = pick(2) == 0;
-        let known_text = if utf8 { TEXT.len() } else { TEXT.len() - 8 };
+        let known_text = if utf8 { TEXT.len() } else { TEXT.len() - 15 };
         let text: String = (0..pick(60)).map(|_| TEXT[pick(known_text)]).collect();
         let (flag, syntax) = [
             ("-E", Syntax::Extended),
@@ -965,35 +1149,45 @@ fn lines_match_like_macos_grep() {
         ][pick(8).min(4) % 3];
         let (fold, whole) = (pick(4) == 0, pick(8) == 0);
         let bounds = if whole { Bounds::Line } else { Bounds::Open };
-        let Some(lines) = Lines::new(&[&pattern], syntax, fold, bounds, utf8) else {
+        let lines = if utf8 {
+            Lines::like_grep(&[&pattern], syntax, fold, bounds)
+        } else {
+            Lines::new(&[&pattern], syntax, fold, bounds, false)
+        };
+        let Some(lines) = lines else {
             continue;
         };
-        if utf8 && (text.contains('\0') || lines.doubtful(text.as_bytes())) {
-            continue;
+        let mut text = text.into_bytes();
+        if utf8 && pick(3) == 0 {
+            // Bytes that are no character, and the start of one.
+            for b in &mut text {
+                *b = match b {
+                    b'{' => 0xff,
+                    b'}' => 0xc3,
+                    _ => *b,
+                };
+            }
         }
+        // With a NUL in the first 32 KB macOS grep would read all of it byte by byte.
+        if utf8 && text.contains(&0) {
+            text.splice(..0, [&[b'~'; 32768][..], b"\n"].concat());
+        }
+        assert!(!utf8 || !lines.doubtful(&text));
+        asked += usize::from(utf8 && lines.only_ascii && !text.is_ascii());
         known += 1;
-        let mut got = String::new();
+        let mut got = Vec::new();
         let mut at = 0;
-        while let Some(hit) = lines.find(&text.as_bytes()[at..]) {
+        while let Some(hit) = lines.find(&text[at..]) {
             let hit = at + hit;
-            let start = text.as_bytes()[..hit]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |i| i + 1);
-            let end = text.as_bytes()[hit..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(text.len(), |i| hit + i);
-            let number = 1 + text.as_bytes()[..start]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
-            got += &format!(
-                "{number}:{}\n",
-                String::from_utf8_lossy(&text.as_bytes()[start..end])
-            );
+            let start = memrchr(b'\n', &text[..hit]).map_or(0, |i| i + 1);
+            let end = memchr(b'\n', &text[hit..]).map_or(text.len(), |i| hit + i);
+            let number = 1 + text[..start].iter().filter(|&&b| b == b'\n').count();
+            got.extend(format!("{number}:").bytes());
+            got.extend(&text[start..end]);
+            got.push(b'\n');
             at = (end + 1).min(text.len());
         }
+        assert!(!lines.failed());
         let mut cmd = std::process::Command::new("/usr/bin/grep");
         cmd.env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" });
         cmd.args([flag, "-an"]);
@@ -1005,12 +1199,16 @@ fn lines_match_like_macos_grep() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
+        let _ = child.stdin.take().unwrap().write_all(&text);
         let want = child.wait_with_output().unwrap();
         assert!(
-            want.stderr.is_empty() && got == String::from_utf8_lossy(&want.stdout),
-            "case {case} {flag} {pattern:?} fold {fold} whole {whole} utf8 {utf8} text {text:?}\ngot {got:?}\nwant {want:?}"
+            want.stderr.is_empty() && got == want.stdout,
+            "case {case} {flag} {pattern:?} fold {fold} whole {whole} utf8 {utf8} text {:?}\ngot {:?}\nwant {want:?}",
+            text.escape_ascii().to_string(),
+            got.escape_ascii().to_string()
         );
     }
     assert!(known > cases / 5, "{known}");
+    // Lines that only the locale can decide.
+    assert!(asked > cases / 20, "{asked}");
 }

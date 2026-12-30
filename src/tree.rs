@@ -1,6 +1,6 @@
 //! The arguments of a recursive grep. None leaves the search to macOS grep.
 use crate::lines::{Bounds, Lines, Syntax};
-use memchr::memmem::Finder;
+use memchr::{memchr, memmem::Finder, memrchr};
 use std::ffi::{CStr, CString};
 
 /// Keep ripgrep's pipe status for large CLI searches that can stop early.
@@ -65,6 +65,8 @@ pub(crate) struct Request<'a> {
     pub(crate) matcher: Matcher<'a>,
     /// macOS grep reads a file with NUL byte by byte, whatever the locale.
     pub(crate) bytes: Option<Matcher<'a>>,
+    /// Decides for plain text in lines that are no valid text, in a UTF-8 locale.
+    broken: Option<Lines>,
     pub(crate) roots: Vec<&'a str>,
     pub(crate) list: bool,
     pub(crate) numbered: bool,
@@ -192,12 +194,12 @@ impl<'a> Request<'a> {
             Bounds::Open
         };
         let matcher = Self::matcher(&patterns, syntax, given('i'), bounds, utf8)?;
-        let bytes = match matcher {
-            Matcher::Lines(_) if utf8 => {
-                Some(Self::matcher(&patterns, syntax, given('i'), bounds, false)?)
-            }
-            _ => None,
-        };
+        let (mut bytes, mut broken) = (None, None);
+        if utf8 && matches!(matcher, Matcher::Lines(_)) {
+            bytes = Some(Self::matcher(&patterns, syntax, given('i'), bounds, false)?);
+        } else if utf8 {
+            broken = Some(Lines::like_grep(&patterns, syntax, false, bounds)?);
+        }
         let (before, after) = (context(&short, 'B')?, context(&short, 'A')?);
         let mut single = vec![if given('h') { "-h" } else { "-H" }];
         for &(c, count) in short.iter().filter(|(c, _)| "ABC".contains(*c)) {
@@ -223,6 +225,7 @@ impl<'a> Request<'a> {
         Some(Self {
             matcher,
             bytes,
+            broken,
             roots,
             list: given('l'),
             numbered: given('n'),
@@ -234,6 +237,30 @@ impl<'a> Request<'a> {
             files,
             folders,
         })
+    }
+
+    /// A place in the first matching line of text, whatever its bytes are.
+    pub(crate) fn find(&self, rows: &[u8]) -> Option<usize> {
+        let Some(broken) = &self.broken else {
+            return self.matcher.find(rows);
+        };
+        let mut at = 0;
+        loop {
+            let hit = at + self.matcher.find(rows.get(at..)?)?;
+            let start = memrchr(b'\n', &rows[at..hit]).map_or(at, |i| at + i + 1);
+            let end = memchr(b'\n', &rows[hit..]).map_or(rows.len(), |i| hit + i);
+            let line = &rows[start..end];
+            if std::str::from_utf8(line).is_ok() || broken.find(line).is_some() {
+                return Some(hit);
+            }
+            at = end + 1;
+        }
+    }
+
+    /// A line could not be judged, so the answers are not sure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(&self.matcher, Matcher::Lines(lines) if lines.failed())
+            || self.broken.as_ref().is_some_and(Lines::failed)
     }
 
     pub(crate) fn matcher(
@@ -265,10 +292,11 @@ impl<'a> Request<'a> {
                 return Some(Matcher::Choices(terms));
             }
         }
-        // The callers give only valid text to a search in a UTF-8 locale.
-        let lines = Matcher::Lines(Lines::new(patterns, syntax, fold, bounds, utf8)?);
-        // Files that need macOS grep one by one would cost more than the whole folder there.
-        (!utf8 || !lines.only_ascii() || lines.longest().is_some()).then_some(lines)
+        Some(Matcher::Lines(if utf8 {
+            Lines::like_grep(patterns, syntax, fold, bounds)?
+        } else {
+            Lines::new(patterns, syntax, fold, bounds, false)?
+        }))
     }
 
     /// The last rule that fits decides, as in macOS grep.
@@ -280,7 +308,7 @@ impl<'a> Request<'a> {
             return false;
         };
         let bytes = path.to_bytes_with_nul();
-        let name = memchr::memrchr(b'/', bytes).map_or(0, |i| i + 1);
+        let name = memrchr(b'/', bytes).map_or(0, |i| i + 1);
         let name = CStr::from_bytes_with_nul(&bytes[name..]).unwrap_or(&path);
         self.files
             .iter()
@@ -293,7 +321,7 @@ impl<'a> Request<'a> {
         if self.folders.is_empty() {
             return true;
         }
-        let name = memchr::memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
+        let name = memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
         let (Ok(path), Ok(name)) = (CString::new(path), CString::new(name)) else {
             return false;
         };

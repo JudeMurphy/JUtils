@@ -47,10 +47,10 @@ jumps! {
         "freelocale" "fwrite" "getcwd" "getenv" "gethostname" "getloadavg" "gettimeofday"
         "gmtime_r" "isatty" "killpg" "localtime_r" "memcmp" "memcpy" "memmove" "memset"
         "memset_pattern16" "nanosleep" "newlocale" "opendir" "pause" "posix_spawnp" "raise" "readdir"
-        "realpath$DARWIN_EXTSN" "recv" "send" "sigaction" "sigaddset" "sigaltstack"
+        "realpath$DARWIN_EXTSN" "recv" "regcomp" "regexec" "regfree" "send" "sigaction" "sigaddset" "sigaltstack"
         "sigemptyset" "sigfillset" "sigismember" "signal" "snprintf" "strcoll_l" "strerror"
         "strerror_r" "strftime" "strlen" "strncmp" "sysconf" "tcgetattr" "tcgetpgrp" "tcsetattr"
-        "tcsetpgrp" "time" "ttyname_r" "tzset" "unsetenv" "vsnprintf" "waitpid";
+        "tcsetpgrp" "time" "ttyname_r" "tzset" "unsetenv" "uselocale" "vsnprintf" "waitpid";
     "/usr/lib/system/libsystem_kernel.dylib":
         "__error" "access" "chdir" "chroot" "close" "dup" "dup2" "faccessat" "fchdir" "fchmod"
         "fclonefileat" "fcntl" "fgetattrlist" "fgetxattr" "flistxattr" "flock" "fsetattrlist"

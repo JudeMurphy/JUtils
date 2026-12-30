@@ -150,9 +150,11 @@ mod recursive {
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Seek, Write};
     use std::ops::ControlFlow;
-    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     const FILE_LIMIT: usize = 2 << 20;
+    /// A file up to this size is read as a whole when its lines ask for that.
+    const WHOLE: usize = 64 << 20;
     // Results held back while a later path can still send the search to BSD grep.
     const STAGED: usize = 16 << 20;
 
@@ -185,6 +187,125 @@ mod recursive {
         fs::rename(&path, dir.path().join("other")).unwrap();
         std::os::unix::fs::symlink("other", &path).unwrap();
         assert!(list((path, 1), &request).is_none());
+    }
+
+    #[test]
+    fn every_kind_of_file_is_answered_here_like_macos_grep() {
+        // Files up to this size are read at once, longer ones here in several blocks.
+        const LIMIT: usize = SMALL;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let x = |count| "x".repeat(count);
+        let (long, half) = (x(2 * LIMIT + 9), x(LIMIT * 3 / 4));
+        let all: [(&str, Vec<u8>); 16] = [
+            ("nothing", long.clone().into()),
+            ("zeros", [&[0; 2 * LIMIT][..], b"\nneedle\n"].concat()),
+            (
+                "in zeros",
+                [&[0; 2 * LIMIT][..], b"needle", &[0; 9]].concat(),
+            ),
+            ("binary", "\0\u{e9}needle\n".into()),
+            ("start", format!("needle{long}\nneedle").into()),
+            ("middle", format!("a\n{half}needle{half}\nneedle\n").into()),
+            ("two blocks", format!("{}needle{long}", x(LIMIT - 5)).into()),
+            ("end", format!("{long}needle").into()),
+            ("after", format!("a\n{long}\nneedle 1\n\nneedle").into()),
+            ("many", "needle\n".repeat(LIMIT / 5).into()),
+            (
+                "characters",
+                "caf\u{e9} needle\n\u{2019}needle\u{2019}\nneedl\u{e9}\n\u{212a}needle\n".into(),
+            ),
+            (
+                "long characters",
+                format!("{} needle\nneedle \u{e9}\n", "\u{e9}".repeat(LIMIT)).into(),
+            ),
+            (
+                "broken later",
+                [long.as_bytes(), b"\n\xff\nneedle\n"].concat(),
+            ),
+            (
+                "broken before",
+                [b"\xff", long.as_bytes(), b"needle\n"].concat(),
+            ),
+            (
+                "broken",
+                b"needle\n\xff needle \xc3\nneedl\xe9\n\xc3needle\n".to_vec(),
+            ),
+            (
+                "late NUL",
+                ["y\n".repeat(LIMIT).as_bytes(), b"\0needle\nneedle\n"].concat(),
+            ),
+        ];
+        let paths = all.map(|(name, text)| {
+            fs::write(root.join(name), text).unwrap();
+            root.join(name)
+        });
+        let paths = paths.each_ref().map(|path| path.to_str().unwrap());
+        let check = &|form: &str, utf8: bool| {
+            let options: Vec<_> = form.split(' ').collect();
+            // Between the lines of two files stands a separator that belongs to neither.
+            let together = if form.contains("C1") { 1 } else { paths.len() };
+            for paths in paths.chunks(together) {
+                let args = [&options[..], paths].concat();
+                let request = Request::new(&args, utf8).unwrap();
+                let search = Search {
+                    request: &request,
+                    utf8,
+                    list: request.list,
+                    destination: None,
+                    moved: Vec::new(),
+                };
+                let mut got = Vec::new();
+                for path in paths {
+                    let path = Path::new(path);
+                    let found = search.file(path, &mut Vec::new(), LIMIT);
+                    got.extend(found.unwrap_or_else(|| panic!("{form} {utf8} {path:?}")));
+                    if form == "-rn needle" || form == "-rl needle" && !utf8 {
+                        // Only a match in a line longer than a block, or more to print than a
+                        // block, needs all of a file at once.
+                        let mut long = false;
+                        search.blocks(path, &mut Vec::new(), LIMIT, &mut long);
+                        let name = path.file_name().unwrap().to_str().unwrap();
+                        let needs =
+                            "start,middle,two blocks,end,many,long characters,broken before";
+                        let needs = !request.list && needs.split(',').any(|n| n == name);
+                        assert_eq!(long, needs, "{form} {utf8} {name}");
+                    }
+                }
+                let want = std::process::Command::new("/usr/bin/grep")
+                    .args(&args)
+                    .env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" })
+                    .output()
+                    .unwrap();
+                let rows = |text: &[u8]| -> Vec<_> {
+                    let rows = text.split(|&b| b == b'\n');
+                    rows.map(|row| (row.len(), row[..row.len().min(200)].to_vec()))
+                        .map(|(len, row)| (len, String::from_utf8_lossy(&row).into_owned()))
+                        .collect()
+                };
+                let (got, want) = (rows(&got), rows(&want.stdout));
+                let other = got.iter().zip(&want).find(|(got, want)| got != want);
+                assert!(got == want, "{form} {utf8} {other:?}");
+            }
+        };
+        std::thread::scope(|scope| {
+            for form in [
+                "-rn needle",
+                "-rl needle",
+                "-rn ^needle",
+                "-rl ^needle",
+                "-rhnI needle",
+                "-rn -i NEEDLE",
+                "-rnE \\bneedle\\b",
+                "-rnE xneedle|needle$",
+                "-rnE [m-n]e+d",
+                "-rnx -e needle -e nadel",
+                "-rnC1 needle",
+            ] {
+                scope.spawn(move || check(form, false));
+                scope.spawn(move || check(form, true));
+            }
+        });
     }
 
     /// One folder in readdir order. BSD grep goes into each folder in it at once.
@@ -276,7 +397,25 @@ mod recursive {
             Some(true)
         }
 
-        fn file(&self, path: &Path, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+        fn file(&self, path: &Path, buf: &mut Vec<u8>, limit: usize) -> Option<Vec<u8>> {
+            let mut long = false;
+            let found = self.blocks(path, buf, limit, &mut long);
+            if long {
+                self.blocks(path, &mut Vec::new(), WHOLE, &mut long)
+            } else {
+                found
+            }
+        }
+
+        /// Blocks of `limit` bytes are enough unless a match is in a longer line, lines around it
+        /// can be in another block or there is more to print. Then this is `None` and `long`.
+        fn blocks(
+            &self,
+            path: &Path,
+            buf: &mut Vec<u8>,
+            limit: usize,
+            long: &mut bool,
+        ) -> Option<Vec<u8>> {
             let mut f = self.open(path)?;
             if buf.len() < SMALL {
                 buf.resize(SMALL, 0);
@@ -290,7 +429,6 @@ mod recursive {
                     .destination
                     .is_some_and(|dst| dst.dev() == now.dev() && dst.ino() == now.ino())
                     || !now.is_file()
-                    || now.len() > 64 << 20
                 {
                     return None;
                 }
@@ -304,27 +442,17 @@ mod recursive {
                 small.is_some()
                     || (meta.as_ref()).is_some_and(|meta| crate::diff::unchanged(f, meta))
             };
-            let mut matcher = &self.request.matcher;
-            let bytes = self.request.bytes.as_ref().unwrap_or(matcher);
-            let mut utf8 = self.utf8;
-            if utf8 && n > FILE_LIMIT {
-                let mut head = [0; BINARY];
-                f.read_exact_at(&mut head, 0).ok()?;
-                if memchr(0, &head).is_some() {
-                    (matcher, utf8) = (bytes, false);
-                }
-            }
-            // In a UTF-8 locale validate the entire file before even a list hit.
-            // Other patterns than plain text also need the true start of every line.
             let request = self.request;
+            let mut matcher = &request.matcher;
             let context = request.before + request.after > 0 && !self.list;
-            if (utf8 || context || matches!(matcher, Matcher::Text(_, true))) && n > FILE_LIMIT {
+            if context && n > limit {
                 let lacks = self.lacks(&mut f, n, buf)?;
+                *long = !lacks;
                 return (lacks && unchanged(&f)).then(Vec::new);
             }
-            let size = n.min(FILE_LIMIT);
+            let size = n.min(limit);
             if buf.len() < size {
-                buf.resize(size.next_power_of_two(), 0);
+                *buf = vec![0; size.next_power_of_two()];
             }
             let data = &mut buf[..size];
             let mut out = Vec::new();
@@ -341,49 +469,59 @@ mod recursive {
                 }
                 if remaining == n {
                     binary = memchr(0, &data[..size.min(BINARY)]).is_some();
-                    if utf8 {
-                        // Absent ASCII bytes cannot match, whatever the rest decodes to.
-                        if self.request.matcher.absent(data) {
+                    if binary {
+                        if request.text_only {
                             break 'blocks;
                         }
-                        if binary {
-                            matcher = bytes;
-                        } else if memchr(0, data).is_some()
-                            || !data.is_ascii()
-                                && (std::str::from_utf8(data).is_err()
-                                    || self.request.matcher.doubtful(data))
-                        {
-                            return None;
-                        }
-                    }
-                    if binary && self.request.text_only {
-                        break 'blocks;
+                        // macOS grep reads it byte by byte, whatever the locale.
+                        matcher = request.bytes.as_ref().unwrap_or(matcher);
                     }
                 }
                 remaining -= take;
                 let len = carry + take;
-                // Keep an incomplete line for the next block. For lines larger
-                // than a block, keep the overlap and delegate only on a hit.
-                let end = if remaining == 0 {
+                // Most blocks of a larger file do not have the text at all.
+                let absent = remaining > 0 && matcher.absent(&data[..len]);
+                // To name a file its text is enough, wherever the line begins and ends.
+                let text = matches!(matcher, Matcher::Text(_, false));
+                let name = text && (binary || self.list && !self.utf8);
+                // Keep an incomplete line for the next block. Of a line larger than a block
+                // only the overlap stays, as long as it has no text of the pattern.
+                let end = if remaining == 0 || name && !absent {
                     len
                 } else {
                     memrchr(b'\n', &data[..len]).map_or(0, |i| i + 1)
                 };
-                let mut rest = &data[..end];
                 if end == 0 {
-                    let Matcher::Text(needle, false) = matcher else {
+                    let Some(longest) = matcher.longest().filter(|_| absent) else {
+                        *long = true;
                         return None;
                     };
-                    if needle.find(&data[..len]).is_some() {
-                        return None;
-                    }
-                    carry = needle.needle().len() - 1;
+                    carry = longest - 1;
                     data.copy_within(len - carry..len, 0);
                     partial = true;
                     continue;
                 }
+                let mut rest = &data[..end];
+                if std::mem::take(&mut partial) && !name {
+                    let line = memchr(b'\n', rest).map_or(rest.len(), |i| i + 1);
+                    if !matcher.absent(&rest[..line]) {
+                        *long = true;
+                        return None;
+                    }
+                    number += 1;
+                    rest = &rest[line..];
+                }
+                let find = |rows: &[u8]| {
+                    if absent {
+                        None
+                    } else if binary {
+                        matcher.find(rows)
+                    } else {
+                        request.find(rows)
+                    }
+                };
                 if context && !binary {
-                    let chosen = choose(&|rows| matcher.find(rows), rest, false, usize::MAX);
+                    let chosen = choose(&find, rest, false, usize::MAX);
                     if chosen.is_empty() {
                         break 'blocks;
                     }
@@ -395,12 +533,13 @@ mod recursive {
                     };
                     text.file(request.names.then_some(path), rest, &chosen);
                     out = text.text;
-                    if out.len() > FILE_LIMIT {
+                    if out.len() > limit {
+                        *long = true;
                         return None;
                     }
                     break 'blocks;
                 }
-                while let Some(hit) = matcher.find(rest) {
+                while let Some(hit) = find(rest) {
                     if self.list {
                         out.extend_from_slice(path);
                         out.push(b'\n');
@@ -413,23 +552,20 @@ mod recursive {
                         break 'blocks;
                     }
                     let start = memrchr(b'\n', &rest[..hit]).map_or(0, |i| i + 1);
-                    if partial && start == 0 {
-                        return None;
-                    }
-                    partial = false;
                     let end = memchr(b'\n', &rest[hit..]).map_or(rest.len(), |i| hit + i);
                     let needed = path.len() + end - start + 24;
-                    if out.len() + needed > FILE_LIMIT {
+                    if out.len() + needed > limit {
+                        *long = true;
                         return None;
                     }
-                    if out.capacity() > FILE_LIMIT / 2 && out.len() + needed > out.capacity() {
-                        out.reserve_exact(FILE_LIMIT - out.len());
+                    if out.capacity() > limit / 2 && out.len() + needed > out.capacity() {
+                        out.reserve_exact(limit - out.len());
                     }
-                    if self.request.names {
+                    if request.names {
                         out.extend_from_slice(path);
                         out.push(b':');
                     }
-                    if self.request.numbered {
+                    if request.numbered {
                         number += 1 + memchr_iter(b'\n', &rest[..start]).count();
                         write!(out, "{number}:").ok()?;
                     }
@@ -438,15 +574,14 @@ mod recursive {
                     rest = rest.get(end + 1..).unwrap_or_default();
                 }
                 if remaining > 0 {
-                    if self.request.numbered {
+                    if request.numbered {
                         number += memchr_iter(b'\n', rest).count();
                     }
                     carry = len - end;
                     data.copy_within(end..len, 0);
-                    partial = false;
                 }
             }
-            unchanged(&f).then_some(out)
+            (unchanged(&f) && !request.failed()).then_some(out)
         }
     }
 
@@ -553,8 +688,8 @@ mod recursive {
             })
         };
         let mut status = 1;
-        // UTF-8 results and files stay private until every path is safe.
-        let mut private = utf8 || destination.is_some();
+        // What goes to a file stays private until every path is safe.
+        let mut private = destination.is_some();
         let mut staged = Vec::new();
         let mut alone_there = 0;
         // Between the lines of two files stands a separator, but not around a binary file.
@@ -672,7 +807,7 @@ mod recursive {
         let mut code = 1;
         let flow = files.read(
             &turns,
-            |path, buf| search.file(path, buf),
+            |path, buf| search.file(path, buf, FILE_LIMIT),
             |found| found.as_ref().map_or(1, Vec::capacity),
             |i, found| {
                 let step = match found {
@@ -1445,8 +1580,8 @@ fn recursive_patterns_and_filters_run_here_like_bsd_grep() {
     let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    // Over the size up to which a file is checked as a whole.
-    let large = "line \u{e9} with enough words for few lines in a big file\n".repeat(42_000);
+    // Over the size up to which a file comes with one read.
+    let large = "line \u{e9} with enough words for few lines in a big file\n".repeat(1200);
     let hit = format!("{large}foo at the end\n");
     for (name, data) in [
         (
@@ -1597,26 +1732,28 @@ fn recursive_output_precedes_the_end_of_the_read_window() {
     let first = entries.next().unwrap().unwrap().path();
     let last = entries.last().unwrap().unwrap().path();
     std::fs::write(&first, b"hit first\n").unwrap();
-    let mut out = Observe {
-        last,
-        bytes: Vec::new(),
-    };
-    let args = ["-rnF", "hit", root.to_str().unwrap()];
-    assert_eq!(
-        grep_or_native(&args, true, false, &mut out)
-            .unwrap()
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        out.bytes,
-        format!(
-            "{}:1:hit first\n{}:1:hit late\n",
-            first.display(),
-            out.last.display()
-        )
-        .as_bytes()
-    );
+    for c in [true, false] {
+        std::fs::write(&last, b"").unwrap();
+        let mut out = Observe {
+            last: last.clone(),
+            bytes: Vec::new(),
+        };
+        let args = ["-rnF", "hit", root.to_str().unwrap()];
+        assert_eq!(
+            grep_or_native(&args, c, false, &mut out).unwrap().unwrap(),
+            0
+        );
+        assert_eq!(
+            out.bytes,
+            format!(
+                "{}:1:hit first\n{}:1:hit late\n",
+                first.display(),
+                out.last.display()
+            )
+            .as_bytes(),
+            "C locale: {c}"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1697,11 +1834,18 @@ fn recursive_fixed_text_validates_before_reporting_a_hit() {
         0
     );
     assert_eq!(out, format!("{file}:2:hit café\n").as_bytes());
-    for tail in [b'\0', 0xff] {
-        std::fs::write(&path, [b'h', b'i', b't', b'\n', tail]).unwrap();
+    for text in [
+        &b"hit\n\0"[..],
+        b"hit\n\xff",
+        b"hit \xff\n",
+        b"\xc3hit\nhit\n",
+        &[&b"y\n".repeat(20_000)[..], b"\0hit\nhit"].concat(),
+    ] {
+        std::fs::write(&path, text).unwrap();
         out.clear();
         let want = std::process::Command::new("/usr/bin/grep")
             .args(args)
+            .env("LC_ALL", "en_US.UTF-8")
             .output()
             .unwrap();
         let code = grep_or_native(&args, false, false, &mut out)

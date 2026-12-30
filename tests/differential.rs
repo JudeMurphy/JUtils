@@ -2051,15 +2051,7 @@ fn recursive_pipe_sees_the_last_file_replaced_by_a_symlink() {
         let native = search(&mut c.command("/usr/bin/grep"));
         assert!(native.status.success() && native.stderr.is_empty());
         assert!(native.stdout.ends_with(b":1:hit changed\n"));
-        let mut got = search(c.command(&c.bin).arg("grep"));
-        if locale == Some("en_US.UTF-8") {
-            // Every file was read before the first byte came out, so before the change too.
-            let len = got.stdout.len() - b"original\n".len();
-            assert!(got.stdout.ends_with(b":1:hit original\n"));
-            got.stdout.truncate(len);
-            got.stdout.extend_from_slice(b"changed\n");
-        }
-        same(&args, got, native);
+        same(&args, search(c.command(&c.bin).arg("grep")), native);
     }
 }
 
