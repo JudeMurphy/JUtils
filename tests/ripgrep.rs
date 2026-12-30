@@ -523,19 +523,15 @@ const FULL: u64 = u64::MAX;
 fn until_full(reader: &std::io::PipeReader, child: &mut std::process::Child) {
     use std::os::fd::AsRawFd;
     let (mut before, mut same) = (0, 0);
-    // The system can give a pipe less room than 64 KiB, so nothing new for 50 ms counts too.
-    while same < 50 && before < 65_536 && child.try_wait().unwrap().is_none() {
+    // The system can give a pipe less room, so nothing new for a second is enough.
+    while before < 8 * 8190 && same < 1000 && child.try_wait().unwrap().is_none() {
         let mut now: libc::c_int = 0;
         // SAFETY: FIONREAD writes one number.
         assert_eq!(
             unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut now) },
             0
         );
-        same = if now > 0 && now == before {
-            same + 1
-        } else {
-            0
-        };
+        same = if now == before { same + 1 } else { 0 };
         before = now;
         std::thread::sleep(std::time::Duration::from_millis(1));
     }

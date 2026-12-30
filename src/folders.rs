@@ -1071,7 +1071,7 @@ fn ripgrep_gets_few_threads_only_on_a_busy_mac() {
 
 /// Where the last piece of an answer starts. ripgrep fills a buffer of 8 KiB line by line and
 /// writes it while it searches. Only for the last one it does not look whether anybody reads.
-pub(crate) fn last_piece(text: &[u8]) -> usize {
+pub fn last_piece(text: &[u8]) -> usize {
     // The first lines of a long answer change this place by some lines at most.
     let far = text.len().saturating_sub(16 * PRINTED);
     let (mut start, mut at) = (far, far);
