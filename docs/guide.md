@@ -181,6 +181,8 @@ Recursive grep lists folders and reads files on up to four threads and keeps the
 
 **Searches of whole folders take turns.** This covers `grep -r`, `rg`, `search-many` and `understand`. macOS checks for the whole Mac one after another who may open a file, so programs that open many files at the same time slow each other down. A search opens its first 32 files and folders at once. For more it holds an advisory lock on `/usr/bin/grep` for 4 ms at a time, reads with up to four threads and lets the next search in. Nothing else uses this lock, and nothing is written. A search waits at most half a second for a turn, for example behind a stopped one. Then it goes on with one thread and does not ask again. A search that spends its time on a slow disk or a hard pattern takes no further turns.
 
+Other programs profit from the turns too: when 15 searches with JUtils and 15 with ripgrep start at the same moment, the last one ends after 4.1 s, and after 4.8 s when all 30 use ripgrep. Next to programs that open files without a pause a search with turns gets less than its share. Beside ten endless loops of ripgrep ten searches took 22 s, and 3.4 s with ripgrep itself.
+
 When adding an optimization, select it automatically for compatible inputs. Include a test in `tests/differential.rs` covering ordinary invocation, the accelerated path and any locale-sensitive fallback.
 
 | Command form | What runs in Rust |

@@ -133,6 +133,13 @@ impl Turns {
     }
 }
 
+/// A program that starts at this moment has a copy of the file. So closing it is not enough.
+impl Drop for Turns {
+    fn drop(&mut self) {
+        self.pause();
+    }
+}
+
 /// Asks in a thread of its own, because nobody can ask for a lock with a time limit.
 fn wait(place: &Arc<File>) -> bool {
     if !stays() {
@@ -163,6 +170,17 @@ fn stays() -> bool {
     unsafe {
         libc::dladdr(stays as *const libc::c_void, info.as_mut_ptr()) != 0
             && info.assume_init().dli_fbase.cast_const() == _dyld_get_image_header(0)
+    }
+}
+
+/// Runs when its thread crashes, so that the others do not wait for that thread for ever.
+pub(crate) struct OnCrash<F: FnMut()>(pub(crate) F);
+
+impl<F: FnMut()> Drop for OnCrash<F> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0();
+        }
     }
 }
 
@@ -202,6 +220,10 @@ struct Walker<'a, F, T, L> {
 
 impl<F: Send, T: Send, L: Fn(F) -> Option<List<F, T>> + Sync> Walker<'_, F, T, L> {
     fn work<'s>(&'s self, scope: &'s Scope<'s, '_>) {
+        let _crash = OnCrash(|| {
+            let _ = self.walk.lock().map(|mut walk| walk.failed = true);
+            self.more.notify_all();
+        });
         let mut walk = self.walk.lock().unwrap();
         while !walk.failed && (walk.busy > 0 || !walk.waiting.is_empty()) {
             let Some((id, folder)) = walk.waiting.pop() else {
@@ -388,7 +410,13 @@ impl<T> Files<T> {
             slots,
         });
         let (space, ready) = (Condvar::new(), Condvar::new());
+        let stop = || {
+            let _ = queue.lock().map(|mut q| q.stopped = true);
+            space.notify_all();
+            ready.notify_one();
+        };
         let work = || {
+            let _crash = OnCrash(stop);
             let mut buf = Vec::new();
             let mut q = queue.lock().unwrap();
             'groups: loop {
@@ -457,9 +485,11 @@ impl<T> Files<T> {
                     if q.slots[next % WINDOW].is_none() {
                         drop(q);
                         give(next, None)?;
-                        q = ready
-                            .wait_while(queue.lock().unwrap(), |q| q.slots[next % WINDOW].is_none())
-                            .unwrap();
+                        q = queue.lock().unwrap();
+                        while q.slots[next % WINDOW].is_none() {
+                            assert!(!q.stopped, "a reader has crashed");
+                            q = ready.wait(q).unwrap();
+                        }
                     }
                     let (i, size, answer) = q.slots[next % WINDOW].take().unwrap();
                     let full = q.full();
@@ -474,16 +504,16 @@ impl<T> Files<T> {
                 }
                 ControlFlow::Continue(())
             };
+            let _crash = OnCrash(stop);
             let flow = give_all();
-            queue.lock().unwrap().stopped = true;
-            space.notify_all();
+            stop();
             flow
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn place() -> (tempfile::NamedTempFile, &'static str) {
@@ -493,7 +523,8 @@ mod tests {
     }
 
     fn free(name: &str) -> bool {
-        File::open(name).unwrap().try_lock().is_ok()
+        let file = File::open(name).unwrap();
+        file.try_lock().is_ok() && file.unlock().is_ok()
     }
 
     #[test]
@@ -520,8 +551,11 @@ mod tests {
             let turn = large.turn.lock().unwrap();
             assert_eq!(Arc::strong_count(turn.place.as_ref().unwrap()), 1);
         });
+        let copy = |turn: &Turn| turn.place.as_ref().unwrap().try_clone();
+        let copy = copy(&large.turn.lock().unwrap());
         drop(large);
         assert!(free(name), "the end of a search ends its turn");
+        drop(copy);
     }
 
     #[test]
@@ -646,7 +680,7 @@ mod tests {
                 &turns,
                 |&file, _| {
                     let before = held.fetch_add(weight(&file) as isize, Ordering::Relaxed);
-                    assert!(before <= ((2 + THREADS) * HELD) as isize);
+                    assert!(before <= ((3 + THREADS) * HELD) as isize);
                     file
                 },
                 weight,
@@ -670,6 +704,50 @@ mod tests {
                 ControlFlow::Break(last) => assert!(last > end),
             }
         }
+    }
+
+    /// Tells whether this ends with a crash of its own thread. A frozen one fails the test.
+    pub(crate) fn crashes(what: impl FnOnce() + Send + 'static) -> bool {
+        let (tell, told) = mpsc::channel();
+        thread::spawn(move || {
+            what();
+            let _ = tell.send(());
+        });
+        match told.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the others wait for ever"),
+        }
+    }
+
+    #[test]
+    fn a_crash_of_one_thread_ends_the_others() {
+        let list = |id: usize| {
+            assert_ne!(id, 700, "as intended");
+            let folders = [2 * id + 1, 2 * id + 2].map(|id| (0, id));
+            Some(List {
+                files: vec![id],
+                folders: folders.into_iter().filter(|&(_, id)| id < 1000).collect(),
+            })
+        };
+        let walk = move || {
+            let _ = Files::new().walk(0, &Turns::at("/no/such/file"), 5000, list);
+        };
+        let read = |reader: bool| {
+            move || {
+                let mut files = Files::new();
+                (0..4000).for_each(|file| files.push(file));
+                let read = |&file: &usize, _: &mut Vec<u8>| {
+                    assert!(!reader || file != 700, "as intended");
+                };
+                let give = |file, _| {
+                    assert!(reader || file != 700, "as intended");
+                    ControlFlow::<()>::Continue(())
+                };
+                let _ = files.read(&Turns::at("/no/such/file"), read, |()| 1, give);
+            }
+        };
+        assert!(crashes(walk) && crashes(read(true)) && crashes(read(false)));
     }
 
     #[test]

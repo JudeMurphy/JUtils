@@ -1,6 +1,6 @@
 //! Folder searches with the answers of ripgrep, without starting it.
 //! None means that nothing was written and ripgrep itself has to answer.
-use crate::crowd::{THREADS, Turns};
+use crate::crowd::{OnCrash, THREADS, Turns};
 use crate::files::Outcome;
 use crate::lines::{Bounds, Syntax};
 use crate::named::{Output, choose};
@@ -551,6 +551,12 @@ struct Search<'a> {
 
 impl<'a> Search<'a> {
     fn work<'s>(&'s self, scope: &'s Scope<'s, '_>) {
+        let _crash = OnCrash(|| {
+            self.failed.store(true, Ordering::Relaxed);
+            // Nobody is between a look at that and the wait now.
+            drop(self.queue.lock());
+            self.more.notify_all();
+        });
         let mut found = Vec::new();
         let mut buffer = Vec::new();
         while let Some(task) = self.next() {
@@ -693,6 +699,8 @@ impl<'a> Search<'a> {
         buffer: &mut Vec<u8>,
         found: &mut Vec<Found>,
     ) -> Option<()> {
+        #[cfg(test)]
+        assert_ne!(name.to_bytes(), b"crash", "as intended");
         let turn = self.turns.take();
         let mut file = folder.file(name)?;
         if self.is_target(&file)? {
@@ -1275,4 +1283,19 @@ fn named_searches_answer_like_grep_and_ripgrep() {
         }
     }
     assert!(own.iter().all(|&n| n * 4 > cases), "{own:?} of {cases}");
+}
+
+#[test]
+fn a_crash_of_one_thread_ends_the_search() {
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..40 {
+        let folder = root.path().join(i.to_string());
+        std::fs::create_dir(&folder).unwrap();
+        let name = if i == 20 { "crash" } else { "file" };
+        std::fs::write(folder.join(name), "fn x\n").unwrap();
+    }
+    let path = root.path().to_str().unwrap().to_owned();
+    assert!(crate::crowd::tests::crashes(move || {
+        let _ = run(&["-n", "fn", &path], true, None, &mut Vec::new());
+    }));
 }
