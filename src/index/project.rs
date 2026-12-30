@@ -252,7 +252,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let private = dir.path().join("src/KeYs");
         let saved = private.metadata().unwrap().permissions();
-        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o0)).unwrap();
         let result = listed(base, "src");
         std::fs::set_permissions(&private, saved).unwrap();
         assert_eq!(result.unwrap(), b"src/keys2/a\0");

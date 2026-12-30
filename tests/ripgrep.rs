@@ -588,7 +588,7 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
             let run = |program: &str, first: &[&str]| {
                 let (reader, writer) = std::io::pipe().unwrap();
                 // Either gone before the start, or while the program waits for it.
-                let reader = Some(reader).filter(|_| bytes > 0);
+                let reader = (bytes > 0).then_some(reader);
                 let mut child = Command::new(program)
                     .args(first)
                     .args(*args)

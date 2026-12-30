@@ -151,7 +151,7 @@ impl Server {
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
                     "instructions":concat!(
                         "Reuse this read-only connection to skip startup within one approved project and permission scope. ",
-                        "Workers stay warm and batch up to four compatible queued reads. ",
+                        "The connection stays open and batches up to four compatible queued reads. ",
                         "Group independent reads in jutils_read and literals in jutils_search_many. ",
                         "Pass related symbols as a query array to jutils_understand. Check definitions, callers, ",
                         "tests and snippets before more reads. Query again after edits. The index verifies bytes ",
