@@ -2,9 +2,11 @@
 //!
 //! The loader looks for each imported function in all 40 or so parts of libSystem. That is
 //! 50,000 instructions for a name and half of the start of a program that uses 180 of them.
-//! Here each name has a jump of its own. Before anything else runs, one pass asks for all
-//! addresses, first in the part that holds the function today, then in libSystem as a whole.
-//! So a function that moves in another version of macOS costs time and nothing else.
+//! Here each name has a jump of its own, and one pass finds all addresses before anything else
+//! runs. build.rs notes where the functions are in the shared cache of the macOS it runs on.
+//! With that cache an address is an addition. With another one, the pass asks the part that
+//! holds the function today, then libSystem as a whole. So another version of macOS costs time
+//! and nothing else.
 //!
 //! A function that is missing in the list is imported as usual. The linker drops the names a
 //! program does not use. `starts_with_few_imports` in tests/commands.rs guards the result.
@@ -23,6 +25,7 @@ macro_rules! jumps {
             "br x16\n",
             ".section __JUMPS,__jumps\n.p2align 3\n_jump.", $name, ":\n",
             ".quad 0\n.quad Lpart.", $name, "\n.quad Lname.", $name, "\n",
+            ".quad Lknown.", $name, "\n",
             ".section __TEXT,__cstring,cstring_literals\n",
             "Lpart.", $name, ":\n.asciz \"", $part, "\"\n",
             "Lname.", $name, ":\n.asciz \"", $name, "\"\n",
@@ -31,11 +34,15 @@ macro_rules! jumps {
     };
 }
 
+// CACHE, the id of the shared cache at build time, and Lknown.*, the distance of each function
+// from its start. Zero when the build does not know.
+include!(concat!(env!("OUT_DIR"), "/known.rs"));
+
 // `dlopen`, `dlsym`, `mprotect`, `write` and `_exit` fill the table, so they stay imports.
 jumps! {
     "/usr/lib/system/libsystem_c.dylib":
         "_NSGetArgc" "_NSGetArgv" "_NSGetEnviron" "__assert_rtn" "__maskrune" "__stack_chk_fail"
-        "abort" "acl_free" "acl_get_entry" "acl_get_link_np" "bzero" "cfmakeraw" "clock_gettime" "closedir" "confstr" "dirfd" "execvp"
+        "abort" "acl_free" "acl_get_entry" "acl_get_link_np" "bzero" "cfmakeraw" "clock_gettime" "closedir" "confstr" "dirfd" "execvp" "exit"
         "fclose" "fdopen$DARWIN_EXTSN" "fdopendir" "fnmatch" "fork" "fprintf" "fputc" "fputs"
         "freelocale" "fwrite" "getcwd" "getenv" "gethostname" "getloadavg" "gettimeofday"
         "gmtime_r" "isatty" "killpg" "localtime_r" "memcmp" "memcpy" "memmove" "memset"
@@ -47,7 +54,7 @@ jumps! {
     "/usr/lib/system/libsystem_kernel.dylib":
         "__error" "access" "chdir" "chroot" "close" "dup" "dup2" "faccessat" "fchdir" "fchmod"
         "fclonefileat" "fcntl" "fgetattrlist" "fgetxattr" "flistxattr" "flock" "fsetattrlist"
-        "fstat" "fstatat" "fstatfs" "getegid" "geteuid" "getgid" "getpgid" "getpid" "getppid"
+        "fstat" "fstatat" "fstatfs" "getattrlist" "getattrlistbulk" "getegid" "geteuid" "getgid" "getpgid" "getpid" "getppid"
         "getrlimit" "getrusage" "getuid" "ioctl" "kevent" "kill" "kqueue" "listxattr" "lseek" "lstat"
         "mkdir" "mmap" "munmap" "open" "openat" "pathconf" "pipe" "poll"
         "posix_spawn_file_actions_adddup2" "posix_spawn_file_actions_destroy"
@@ -100,6 +107,7 @@ struct Jump {
     to: *mut c_void,
     part: *const c_char,
     name: *const c_char,
+    known: usize,
 }
 
 unsafe extern "C" {
@@ -110,19 +118,27 @@ unsafe extern "C" {
 }
 
 /// Fills the table and makes it read-only. It has to run before every other initializer.
-pub fn find_functions() {
+///
+/// # Safety
+/// `env` is the environment that the loader gives to an initializer.
+pub unsafe fn find_functions(env: *const *const c_char) {
     let (first, end) = (&raw mut FIRST, &raw mut END);
     let (mut at, mut part, mut handle) = (first, std::ptr::null(), std::ptr::null_mut());
     // SAFETY: the linker puts nothing but `Jump`s between the two symbols, no other thread
     // runs yet, and only imported functions are called.
     unsafe {
+        let cache = known_cache(env, CACHE);
         while at < end {
-            // Equal strings are one string after linking.
-            if (*at).part != part {
-                part = (*at).part;
-                handle = libc::dlopen(part, QUIET | FIRST_ONLY);
-            }
-            let to = find(handle, (*at).name);
+            let to = if !cache.is_null() && (*at).known != 0 {
+                cache.byte_add((*at).known)
+            } else {
+                // Equal strings are one string after linking.
+                if (*at).part != part {
+                    part = (*at).part;
+                    handle = libc::dlopen(part, QUIET | FIRST_ONLY);
+                }
+                find(handle, (*at).name)
+            };
             if to.is_null() {
                 stop((*at).name);
             }
@@ -133,6 +149,41 @@ pub fn find_functions() {
         if size > 0 && libc::mprotect(first.cast(), size, libc::PROT_READ) != 0 {
             stop(c"mprotect".as_ptr());
         }
+    }
+}
+
+/// Where the shared cache starts, or null when it is not the one with this id.
+unsafe fn known_cache(mut env: *const *const c_char, id: u128) -> *mut c_void {
+    let none = std::ptr::null_mut();
+    // SAFETY: the caller gives a list of strings that ends in null. Nothing in the table can
+    // be called yet, so the bytes are compared by hand.
+    unsafe {
+        while !(*env).is_null() {
+            // These can put another function in the place of one in the cache.
+            if (0..5).all(|i| *(*env).add(i) == b"DYLD_"[i] as c_char) {
+                return none;
+            }
+            env = env.add(1);
+        }
+        let dyld = libc::dlopen(
+            c"/usr/lib/system/libdyld.dylib".as_ptr(),
+            QUIET | FIRST_ONLY,
+        );
+        if id == 0 || dyld.is_null() {
+            return none;
+        }
+        let uuid = libc::dlsym(dyld, c"_dyld_get_shared_cache_uuid".as_ptr());
+        let range = libc::dlsym(dyld, c"_dyld_get_shared_cache_range".as_ptr());
+        if uuid.is_null() || range.is_null() {
+            return none;
+        }
+        type Uuid = unsafe extern "C" fn(*mut u128) -> bool;
+        type Range = unsafe extern "C" fn(*mut usize) -> *mut c_void;
+        let (mut now, mut size) = (0, 0);
+        if !std::mem::transmute::<*mut c_void, Uuid>(uuid)(&mut now) || now != id {
+            return none;
+        }
+        std::mem::transmute::<*mut c_void, Range>(range)(&mut size)
     }
 }
 
@@ -193,6 +244,25 @@ fn a_function_is_found_wherever_it_lives() {
             assert_eq!((*at).to, real, "{:?}", std::ffi::CStr::from_ptr((*at).name));
             at = at.add(1);
         }
+    }
+    // Another cache, none at all and a setting of the loader lead to the search by name.
+    let place = |env: &[*const c_char], id| unsafe { known_cache(env.as_ptr(), id) };
+    let (none, end) = (std::ptr::null_mut(), std::ptr::null());
+    let usual = [c"PATH=/bin".as_ptr(), c"DYLD".as_ptr(), end];
+    let changed = [
+        c"PATH=/bin".as_ptr(),
+        c"DYLD_LIBRARY_PATH=/none".as_ptr(),
+        end,
+    ];
+    assert_eq!(place(&usual, CACHE) == none, CACHE == 0);
+    for (env, id) in [(&usual, CACHE ^ 1), (&usual, 0), (&changed, CACHE)] {
+        assert_eq!(place(env, id), none);
+    }
+    // That search fills the same table.
+    if std::env::var_os("DYLD_JUTILS").is_none() {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.env("DYLD_JUTILS", "").arg("a_function_is_found");
+        assert!(again.status().unwrap().success());
     }
     let child = unsafe { libc::fork() };
     if child == 0 {

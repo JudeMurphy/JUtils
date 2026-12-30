@@ -3,6 +3,8 @@
 #[path = "start.rs"]
 mod start;
 
+#[cfg(target_os = "macos")]
+use std::ffi::c_char;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 static CLOSED: AtomicU8 = AtomicU8::new(0);
@@ -10,10 +12,13 @@ static CLOSED: AtomicU8 = AtomicU8::new(0);
 #[cfg(target_os = "macos")]
 #[used]
 #[unsafe(link_section = "__DATA,__mod_init_func")]
-static CAPTURE: extern "C" fn() = {
-    extern "C" fn capture() {
+static CAPTURE: extern "C" fn(i32, *const *const c_char, *const *const c_char) = {
+    extern "C" fn capture(_: i32, _: *const *const c_char, _env: *const *const c_char) {
+        // SAFETY: the loader gives the environment to every initializer.
         #[cfg(target_arch = "aarch64")]
-        start::find_functions();
+        unsafe {
+            start::find_functions(_env)
+        };
         let mut mask = 0;
         for fd in 0..=2 {
             // SAFETY: F_GETFD probes an integer descriptor without changing it.
