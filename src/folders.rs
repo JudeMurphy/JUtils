@@ -9,6 +9,7 @@ use crate::tree::{Matcher, Request};
 use memchr::{memchr, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
+    cell::Cell,
     ffi::{CStr, CString},
     fs::File,
     io::{self, Read, Seek, Write},
@@ -16,11 +17,11 @@ use std::{
         fd::{AsFd, AsRawFd, FromRawFd, RawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     },
     thread::Scope,
     time::{Duration, Instant},
@@ -38,6 +39,14 @@ const LARGE: usize = 1 << 20;
 pub(crate) const PRINTED: usize = 8 << 10;
 /// Files that a thread takes at a time. Threads in one folder wait for each other.
 const GROUP: usize = 128;
+/// A shell gives up after so many bytes. It shows nothing before the end of a search, and
+/// ripgrep shows the first lines of such a long one at once.
+const SHELL_LIMIT: usize = 1 << 30;
+/// What opening a file and reading a name cost, in bytes of this limit.
+const FILE_COST: usize = 8 << 10;
+const NAME_COST: usize = 1 << 10;
+/// ripgrep comes about so far before somebody has read a few lines and left.
+const AHEAD: usize = 1 << 20;
 
 #[derive(Default)]
 struct Ask<'a> {
@@ -524,6 +533,27 @@ struct Queue {
     threads: usize,
 }
 
+/// A shell keeps its folder to itself and can send its output to another file.
+pub(crate) struct Shell<'a> {
+    pub(crate) cwd: &'a Path,
+    /// Device and number of the file that takes the answer.
+    pub(crate) target: Option<(u64, u64)>,
+    /// Several threads may stop when they have so many lines and bytes.
+    pub(crate) enough: Option<(usize, usize)>,
+    pub(crate) end: Cell<End>,
+}
+
+/// How a search for a shell ended.
+#[allow(dead_code)] // The standalone command does not ask.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct End {
+    /// Before it had seen everything.
+    pub(crate) early: bool,
+    pub(crate) threads: bool,
+    /// The code of ripgrep when its reader leaves before it has all of the answer.
+    pub(crate) unread: u8,
+}
+
 struct Found {
     root: usize,
     shown: Vec<u8>,
@@ -534,6 +564,12 @@ struct Search<'a> {
     ask: &'a Ask<'a>,
     judge: Option<Judge<'a>>,
     match_limit: usize,
+    needed: Option<(usize, usize)>,
+    lines: AtomicUsize,
+    /// How much a shell may still read.
+    left: Option<AtomicIsize>,
+    /// Something was left out, because nobody would read it.
+    early: AtomicBool,
     choice: Choice,
     names: bool,
     /// Device and number of the file that takes the answer.
@@ -574,9 +610,10 @@ impl<'a> Search<'a> {
             if done.is_none() {
                 self.failed.store(true, Ordering::Relaxed);
             }
+            let over = done.is_none() || self.enough();
             let mut queue = self.queue.lock().unwrap();
             queue.busy -= 1;
-            if queue.busy == 0 && queue.tasks.is_empty() || done.is_none() {
+            if queue.busy == 0 && queue.tasks.is_empty() || over {
                 self.more.notify_all();
             }
         }
@@ -590,6 +627,10 @@ impl<'a> Search<'a> {
                 return None;
             }
             if let Some(task) = queue.tasks.pop() {
+                if self.enough() {
+                    self.early.store(true, Ordering::Relaxed);
+                    return None;
+                }
                 queue.busy += 1;
                 return Some(task);
             }
@@ -646,6 +687,7 @@ impl<'a> Search<'a> {
             }
         }
         drop(turn);
+        self.spend(NAME_COST * entries.len())?;
         let level = if self.ask.all {
             None
         } else {
@@ -659,6 +701,9 @@ impl<'a> Search<'a> {
             path.extend_from_slice(name.to_bytes());
             shown.extend_from_slice(name.to_bytes());
             if self.choice.wants(level.as_deref(), &path, &shown, inner) {
+                if crate::EMBEDDED && crate::files::privacy::component(name.to_bytes()) {
+                    return None;
+                }
                 if inner {
                     path.push(b'/');
                     shown.push(b'/');
@@ -669,11 +714,7 @@ impl<'a> Search<'a> {
                         root,
                     });
                 } else if self.ask.files {
-                    found.push(Found {
-                        root,
-                        shown: shown.clone(),
-                        text: Vec::new(),
-                    });
+                    self.keep(root, shown.clone(), Vec::new(), found)?;
                 } else {
                     self.searched.store(true, Ordering::Relaxed);
                     names.push(name);
@@ -682,6 +723,7 @@ impl<'a> Search<'a> {
             path.truncate(long);
             shown.truncate(short);
         }
+        self.spend(FILE_COST * names.len())?;
         let folder = Arc::new(folder);
         while !names.is_empty() {
             let rest = names.split_off(names.len().min(GROUP));
@@ -699,6 +741,10 @@ impl<'a> Search<'a> {
         buffer: &mut Vec<u8>,
         found: &mut Vec<Found>,
     ) -> Option<()> {
+        if self.enough() {
+            self.early.store(true, Ordering::Relaxed);
+            return Some(());
+        }
         #[cfg(test)]
         assert_ne!(name.to_bytes(), b"crash", "as intended");
         let turn = self.turns.take();
@@ -709,11 +755,27 @@ impl<'a> Search<'a> {
         let size = read(&mut file, buffer)?;
         drop(file);
         drop(turn);
+        self.spend(size)?;
         let shown = || [&folder.shown[..], name.to_bytes()].concat();
         if let Some(text) = self.text(&buffer[..size], &shown, false)? {
             self.keep(folder.root, shown(), text, found)?;
         }
         Some(())
+    }
+
+    fn spend(&self, cost: usize) -> Option<()> {
+        let left = |left: &AtomicIsize| left.fetch_sub(cost as isize, Ordering::Relaxed) > 0;
+        self.left.as_ref().is_none_or(left).then_some(())
+    }
+
+    /// Once this is true it stays true.
+    fn enough(&self) -> bool {
+        self.needed.is_some_and(|(lines, bytes)| {
+            let left = |left: &AtomicIsize| left.load(Ordering::Relaxed);
+            self.lines.load(Ordering::Relaxed) >= lines
+                && self.size.load(Ordering::Relaxed) >= bytes
+                && self.left.as_ref().map_or(0, left) <= (SHELL_LIMIT - AHEAD) as isize
+        })
     }
 
     fn is_target(&self, file: &File) -> Option<bool> {
@@ -731,6 +793,10 @@ impl<'a> Search<'a> {
         text: Vec<u8>,
         found: &mut Vec<Found>,
     ) -> Option<()> {
+        if self.needed.is_some() {
+            let lines = memchr::memchr_iter(b'\n', &text).count().max(1);
+            self.lines.fetch_add(lines, Ordering::Relaxed);
+        }
         let size = shown.len() + text.len();
         let before = self.size.fetch_add(size, Ordering::Relaxed);
         found.push(Found { root, shown, text });
@@ -903,7 +969,7 @@ fn drain(input: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
 /// ripgrep goes on with what was already read and with the rest as it comes.
 fn hand_over(args: &[&str], taken: &[u8], mut input: File) -> io::Result<u8> {
     let mut rg = Command::new("rg")
-        .args(crate::stages::rg_threads())
+        .args(rg_threads())
         .args(args)
         .stdin(Stdio::piped())
         .spawn()?;
@@ -920,6 +986,28 @@ fn hand_over(args: &[&str], taken: &[u8], mut input: File) -> io::Result<u8> {
 
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// With more work than cores, ripgrep's usual twelve threads cost three times the
+/// processor time of four and finish no sooner. A thread option in the call comes later and wins.
+pub(crate) fn rg_threads() -> Option<&'static str> {
+    let mut load = [0.0];
+    // SAFETY: the buffer holds the one value that is asked for.
+    let known = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1;
+    let cores = std::thread::available_parallelism().ok()?.get();
+    let own = std::env::var_os("RIPGREP_CONFIG_PATH").is_some();
+    (known && !own).then(|| few_threads(load[0], cores))?
+}
+
+fn few_threads(load: f64, cores: usize) -> Option<&'static str> {
+    (cores > 4 && load > cores as f64).then_some("-j4")
+}
+
+#[test]
+fn ripgrep_gets_few_threads_only_on_a_busy_mac() {
+    assert_eq!(few_threads(100.0, 32), Some("-j4"));
+    assert_eq!(few_threads(20.0, 32), None);
+    assert_eq!(few_threads(100.0, 4), None);
 }
 
 /// Nothing waits at this input, so ripgrep would search the current folder.
@@ -952,6 +1040,18 @@ pub(crate) fn run_with_head(
     head: Option<usize>,
     out: &mut impl Write,
 ) -> Outcome {
+    run_in(None, args, quiet, input, head, out)
+}
+
+/// `shell` is there when a shell answers in the place of ripgrep.
+pub(crate) fn run_in(
+    shell: Option<&Shell>,
+    args: &[&str],
+    quiet: bool,
+    input: Option<&[u8]>,
+    head: Option<usize>,
+    out: &mut impl Write,
+) -> Outcome {
     let mut ask = Ask::new(args)?;
     if input.is_some() && (!ask.paths.is_empty() || ask.files) {
         return None;
@@ -959,7 +1059,7 @@ pub(crate) fn run_with_head(
     let globs = std::mem::take(&mut ask.globs);
     let piped = ask.paths.is_empty() && (!quiet || input.is_some()) && !ask.files;
     // rg -l may leave data for the next reader. Never drain inherited stdin first.
-    if piped && ask.list && input.is_none() {
+    if piped && input.is_none() && (ask.list || shell.is_some()) {
         return None;
     }
     let roots = if piped {
@@ -975,25 +1075,39 @@ pub(crate) fn run_with_head(
         if !crate::tree::rg_path(path) {
             return None;
         }
-        let mut meta = std::fs::symlink_metadata(path).ok()?;
+        let place = shell.map_or_else(|| path.into(), |shell| shell.cwd.join(path));
+        let mut meta = std::fs::symlink_metadata(&place).ok()?;
         if meta.is_symlink() {
-            meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+            meta = std::fs::metadata(&place)
+                .ok()
+                .filter(|meta| meta.is_file())?;
         }
         if meta.is_file() {
-            files.push((root, path));
+            files.push((root, path, place));
             continue;
         }
         if !meta.is_dir() || crate::files::on_devfs(&meta)? {
             return None;
         }
-        folders.push((root, path));
+        folders.push((root, path, place));
     }
     // ripgrep searches these with one thread, which writes while it searches.
     let mut alone = ask.sorted || ask.threads == 1 || folders.is_empty() && roots.len() < 2;
     // Explicit files and pipe input never consult directory ignore rules or start workers.
-    let current = std::env::current_dir().ok()?;
-    let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
-    let target = File::from(target).metadata().ok()?;
+    let current = match shell {
+        _ if folders.is_empty() => PathBuf::new(),
+        Some(shell) => std::fs::canonicalize(shell.cwd).ok()?,
+        None => std::env::current_dir().ok()?,
+    };
+    let target = match shell {
+        Some(shell) => shell.target,
+        None if input.is_some() => None,
+        None => {
+            let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
+            let target = File::from(target).metadata().ok()?;
+            target.is_file().then(|| (target.dev(), target.ino()))
+        }
+    };
     // Each selected line contributes at least one output line. Only cap a
     // single named file. Counts need all matches and folders may emit warnings.
     let match_limit = if ask.list {
@@ -1013,7 +1127,11 @@ pub(crate) fn run_with_head(
         choice: Choice::new(globs, ask.hidden, ask.all || folders.is_empty(), &current)?,
         names: ask.names.unwrap_or(roots.len() > 1 || !folders.is_empty()),
         ask: &ask,
-        target: target.is_file().then(|| (target.dev(), target.ino())),
+        target,
+        needed: shell.and_then(|shell| shell.enough).filter(|_| !alone),
+        lines: AtomicUsize::new(0),
+        left: shell.map(|_| AtomicIsize::new(SHELL_LIMIT as isize)),
+        early: AtomicBool::new(false),
         limit: if folders.is_empty() {
             1
         } else {
@@ -1028,8 +1146,11 @@ pub(crate) fn run_with_head(
         found: Mutex::default(),
     };
     let mut tasks = Vec::with_capacity(folders.len());
-    for (root, path) in folders {
-        let place = std::fs::canonicalize(path).ok()?;
+    for (root, path, place) in folders {
+        let place = std::fs::canonicalize(place).ok()?;
+        if crate::EMBEDDED && crate::files::privacy::private(place.to_str()?) {
+            return None;
+        }
         let level = if ask.all {
             None
         } else {
@@ -1077,11 +1198,11 @@ pub(crate) fn run_with_head(
             (None, None) => return Some(hand_over(args, &buffer, input)),
         }
     }
-    for (root, path) in files {
+    for (root, path, place) in files {
         let shown = || path.as_bytes().to_vec();
         let mut text = Some(Vec::new());
         if !ask.files {
-            let (mut file, meta) = crate::files::regular_info(path)?;
+            let (mut file, meta) = crate::files::regular_info(place.to_str()?)?;
             if search.is_target(&file)? {
                 return None;
             }
@@ -1117,6 +1238,15 @@ pub(crate) fn run_with_head(
         shown.iter().map(slash).collect()
     };
     found.sort_by_cached_key(|found| (found.root, key(&found.shown)));
+    // One thread has no match to tell about before the end of the first file.
+    let seen = |found: &Found| found.text.len() > PRINTED;
+    if let Some(shell) = shell {
+        shell.end.set(End {
+            early: search.early.into_inner(),
+            threads: !alone,
+            unread: (alone && found.first().is_some_and(seen)).into(),
+        });
+    }
     let around = ask.before.unwrap_or(ask.around) + ask.after.unwrap_or(ask.around) > 0;
     let plain = ask.list || ask.files;
     let mut write = || {
@@ -1128,7 +1258,7 @@ pub(crate) fn run_with_head(
                 out.write_all(b"--\n")?;
             }
             out.write_all(&found.text)?;
-            if alone && found.text.len() > PRINTED {
+            if alone && seen(found) {
                 out.flush()?;
             }
             alone = false;

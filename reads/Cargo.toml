@@ -12,6 +12,7 @@ path = "../src/reads.rs"
 libc = "0.2.192"
 memchr = "2.8.4"
 aho-corasick = "1.1"
+regex = "1.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 simdutf8 = "0.1.5"

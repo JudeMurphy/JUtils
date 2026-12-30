@@ -1008,7 +1008,7 @@ fn main() -> ExitCode {
     let native = || {
         #[cfg(target_os = "macos")]
         if tool == "rg"
-            && let Some(threads) = stages::rg_threads()
+            && let Some(threads) = folders::rg_threads()
         {
             let args: Vec<_> = std::iter::once(threads.into())
                 .chain(args.iter().cloned())

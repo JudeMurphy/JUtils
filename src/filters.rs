@@ -152,6 +152,8 @@ pub fn run(argv: &[&str], input: &[u8], c: bool) -> Option<(u8, Vec<u8>)> {
             }
         }
         ["grep", args @ ..] => named::stream(args, !c, input, &mut out)?,
+        #[cfg(target_os = "macos")]
+        ["rg", args @ ..] => crate::folders::run(args, true, Some(input), &mut out)?,
         _ => return None,
     }
     .ok()?;

@@ -4,9 +4,15 @@ const EMBEDDED: bool = true;
 mod alternatives;
 #[allow(dead_code)] // Only the standalone command follows the caller's locale.
 mod collate;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The size of a small file matters to the index of a project.
+mod crowd;
 mod diff;
 mod files;
 mod filters;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // Starting ripgrep belongs to the standalone command.
+mod folders;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // Starting Git belongs to the standalone command.
 mod git_config;
@@ -26,6 +32,8 @@ mod ps;
 mod records;
 #[allow(dead_code)] // The embedded reader stays on the caller's thread.
 mod regions;
+#[cfg(target_os = "macos")]
+mod rules;
 mod sed;
 #[cfg(target_os = "macos")]
 mod sha256;
@@ -62,6 +70,61 @@ pub fn git(
 #[cfg(target_os = "macos")]
 pub fn git_state(args: &[&str]) -> bool {
     history::status::form(args).is_some()
+}
+
+/// What ripgrep would print for the arguments after its name, for a shell in the folder `cwd`.
+///
+/// `output` is the device and number of the regular file that takes the answer, which ripgrep
+/// leaves out. `quiet` says that nobody writes to standard input, so that a search without a
+/// path starts in the folder. `enough` lines and bytes, from any of the files, are all that
+/// somebody reads. ripgrep with several threads stops then as well.
+#[cfg(target_os = "macos")]
+pub fn rg(
+    cwd: &Path,
+    args: &[&str],
+    output: Option<(u64, u64)>,
+    quiet: bool,
+    enough: Option<(usize, usize)>,
+) -> Option<Search> {
+    let shell = folders::Shell {
+        cwd,
+        target: output,
+        enough,
+        end: Default::default(),
+    };
+    let mut out = Buffer::default();
+    let code = folders::run_in(Some(&shell), args, quiet, None, None, &mut out)?.ok()?;
+    let folders::End {
+        early,
+        threads,
+        unread,
+    } = shell.end.get();
+    Some(Search {
+        code,
+        bytes: out.0,
+        early,
+        threads,
+        unread,
+    })
+}
+
+/// The answer of ripgrep.
+#[cfg(target_os = "macos")]
+pub struct Search {
+    pub code: u8,
+    pub bytes: Vec<u8>,
+    /// It stopped before it had seen everything.
+    pub early: bool,
+    /// ripgrep has several threads for this. It ends with 0 when its reader leaves.
+    pub threads: bool,
+    /// The code of ripgrep when its reader leaves before it has all of the answer.
+    pub unread: u8,
+}
+
+/// Whether this input is one that ripgrep does not search without being told to.
+#[cfg(target_os = "macos")]
+pub fn rg_ignores(input: std::os::fd::RawFd) -> bool {
+    folders::quiet(input)
 }
 
 /// Prepare a complete read before committing any output. The host checks command
@@ -827,4 +890,150 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
     ] {
         assert_eq!(git_state(&args.split(' ').collect::<Vec<_>>()), known, "{args}");
     }
+}
+
+/// The shell can stand in another folder than its process and can send the answer to a file.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn rg_answers_for_the_folder_and_the_output_of_the_shell() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(dir.join("one/.git")).unwrap();
+    fs::create_dir(dir.join("one/b")).unwrap();
+    fs::write(dir.join("one/.gitignore"), "skip\n").unwrap();
+    for (name, text) in [
+        ("skip", "fn skip\n"),
+        ("b/skip", "fn skip\n"),
+        ("a.rs", "fn a\n"),
+        ("b/c.txt", "one\nfn c\n"),
+        ("b/out", "fn out\n"),
+        ("b/long", &"fn long\n".repeat(1025)),
+        ("b/piece", &"fn last\n".repeat(1024)),
+    ] {
+        fs::write(dir.join("one").join(name), text).unwrap();
+    }
+    let ask = |cwd: &str, args: &str, output, quiet| {
+        let args: Vec<_> = args.split(' ').collect();
+        rg(&dir.join(cwd), &args, output, quiet, None)
+    };
+    let text = |cwd: &str, args: &str| {
+        let found = ask(cwd, args, None, true)?;
+        assert!(!found.early);
+        Some((found.code, String::from_utf8(found.bytes).unwrap()))
+    };
+    let some = |code: u8, text: &str| Some((code, text.to_owned()));
+    assert_eq!(text("one", "fn -g *.rs"), some(0, "a.rs:fn a\n"));
+    // Such a rule starts at the folder of the shell, also in an absolute path.
+    let one = dir.join("one").to_str().unwrap().to_owned();
+    let rows = format!("{one}/b/c.txt:fn c\n");
+    assert_eq!(text("one", &format!("fn -g b/c.* {one}")), some(0, &rows));
+    assert_eq!(
+        text("one/b", "-n fn ../a.rs c.txt"),
+        some(0, "../a.rs:1:fn a\nc.txt:2:fn c\n")
+    );
+    assert_eq!(
+        text("one", "-l fn"),
+        some(0, "a.rs\nb/c.txt\nb/long\nb/out\nb/piece\n")
+    );
+    assert_eq!(text("one/b", "-l fn"), some(0, "c.txt\nlong\nout\npiece\n"));
+    assert_eq!(
+        text("one", "fn skip a.rs -N"),
+        some(0, "skip:fn skip\na.rs:fn a\n")
+    );
+    assert_eq!(text("one", "--files b -g *.txt"), some(0, "b/c.txt\n"));
+    assert_eq!(text("one", "absent"), some(1, ""));
+    // The file with the answer is not part of the search.
+    let out = fs::metadata(dir.join("one/b/out")).unwrap();
+    let left = ask("one", "-l fn", Some((out.dev(), out.ino())), true).unwrap();
+    assert_eq!(left.bytes, b"a.rs\nb/c.txt\nb/long\nb/piece\n");
+    // The code when nobody reads the answer to its end.
+    for (args, threads, unread) in [
+        ("fn b", true, 0),
+        ("fn a.rs b/c.txt", true, 0),
+        ("fn a.rs", false, 0),
+        ("fn b/long", false, 1),
+        ("fn b/piece", false, 0),
+        ("-j1 -l fn b", false, 0),
+        ("--sort path fn a.rs b/long", false, 0),
+        ("--sort path fn b/long a.rs", false, 1),
+    ] {
+        let found = ask("one", args, None, true).unwrap();
+        assert_eq!((found.threads, found.unread), (threads, unread), "{args}");
+    }
+    // Input to search, private names, large files, errors and unknown options.
+    fs::write(dir.join("one/.env"), "fn secret\n").unwrap();
+    fs::create_dir(dir.join("one/d")).unwrap();
+    fs::write(dir.join("one/d/a.pem"), "fn secret\n").unwrap();
+    let huge = "fn huge\n".repeat(1 << 20);
+    fs::write(dir.join("one/huge"), &huge).unwrap();
+    assert_eq!(text("one", "-l fn huge"), some(0, "huge\n"));
+    fs::write(dir.join("one/huge"), huge + "\n").unwrap();
+    assert!(ask("one", "fn", None, false).is_none());
+    for args in [
+        "fn d",
+        "fn .env",
+        "-l fn huge",
+        "fn none",
+        "fn b none",
+        "--json fn",
+    ] {
+        assert!(ask("one", args, None, true).is_none(), "{args}");
+    }
+}
+
+/// ripgrep stops when nobody reads any more, but not before it has seen about so many files.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_search_for_a_few_lines_ends_early_in_large_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = format!("needle {:90}\n", "");
+    for i in 0..600 {
+        let folder = dir.path().join(if i < 20 { "small" } else { "large" });
+        let folder = folder.join((i / 10).to_string());
+        fs::create_dir_all(&folder).unwrap();
+        let rare = if i % 100 == 0 { "rare\n" } else { "" };
+        fs::write(
+            folder.join(i.to_string()),
+            format!("{rare}{}", row.repeat(8)),
+        )
+        .unwrap();
+    }
+    let ask = |args: &str, enough| {
+        let args: Vec<_> = args.split(' ').collect();
+        let found = rg(dir.path(), &args, None, true, enough).unwrap();
+        assert_eq!(found.code, 0);
+        (found.early, String::from_utf8(found.bytes).unwrap())
+    };
+    for (args, enough, early) in [
+        ("needle small", (5, 0), false),
+        ("needle large", (5, 0), true),
+        ("needle large", (5, 100_000), true),
+        ("needle large", (5, 1 << 20), false),
+        ("needle large", (5000, 0), false),
+        ("-l needle large", (5, 0), true),
+        ("rare large", (3, 0), true),
+        ("rare large", (6, 0), false),
+        ("--files", (5, 0), false),
+        ("--sort path needle large", (5, 0), false),
+        ("-j1 needle large", (5, 0), false),
+    ] {
+        let (_, all) = ask(args, None);
+        let (ended, part) = ask(args, Some(enough));
+        if early {
+            assert!(ended && part.len() < all.len(), "{args} {enough:?}");
+            // The names of the files count as well.
+            let size = part.len() + part.lines().count() * "large/59/".len();
+            assert!(part.lines().count() >= enough.0, "{args} {enough:?}");
+            assert!(size >= enough.1, "{args} {enough:?} {}", part.len());
+            let all: std::collections::HashSet<_> = all.lines().collect();
+            assert!(part.lines().all(|line| all.contains(line)));
+        } else {
+            assert!(!ended && part == all, "{args} {enough:?}");
+        }
+    }
+    // It does not have to read the files that it knows of to see that the folder is large.
+    let (_, all) = ask("needle large", None);
+    let (_, part) = ask("needle large", Some((5, 0)));
+    assert!(part.len() < all.len() / 4 * 3, "{}", part.len());
 }
