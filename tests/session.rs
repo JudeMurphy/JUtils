@@ -102,6 +102,88 @@ fn private_components_are_skipped_before_worker_reads() {
     }
 }
 
+/// macOS opens a file also by a name with other signs for the same letters.
+#[test]
+fn private_files_stay_closed_under_every_name_that_opens_them() {
+    let dir = fixture();
+    let root = dir.path();
+    for name in [".ssh", "keys"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    for name in ".ssh/a keys/a credentials.json x.keystore x.key".split(' ') {
+        fs::write(root.join(name), "hidden\n").unwrap();
+    }
+    let any_case = root.join("KEYS").exists();
+    let mut client = Client::new(root, &[]);
+    for name in [
+        ".\u{df}h/a",
+        ".\u{1e9e}h/a",
+        ".s\u{17f}h/a",
+        "\u{212a}eys/a",
+        "credential\u{17f}.json",
+        "x.key\u{fb05}ore",
+        "x.key\u{fb06}ore",
+        "x.\u{212a}ey",
+    ] {
+        if any_case {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"hidden\n", "{name}");
+        }
+        let place = name.trim_end_matches("/a");
+        let rows = client.read(json!([
+            ["cat", name],
+            ["head", "-n", "1", name],
+            ["grep", "-c", "hidden", name],
+            ["preview", "tail", "1", "9", name],
+            ["ls", "-l", place],
+            ["index", "files", place],
+            ["index", "lines", place, "hidden"],
+            ["understand", place, "hidden"]
+        ]));
+        assert_refused_without_output(rows.as_array().unwrap());
+    }
+    let denied = agent().arg("--root").arg(root.join(".\u{df}h")).output();
+    assert_eq!(denied.unwrap().status.code(), Some(2));
+}
+
+/// Git compares letter by letter, so for it this tracked file is not the private one.
+#[test]
+fn a_diff_shows_no_private_file_under_another_name() {
+    let dir = fixture();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let tracked = root.join("credential\u{17f}.json");
+    git(&["init", "-q"]);
+    fs::write(&tracked, "public\n").unwrap();
+    fs::write(root.join("Stra\u{df}e"), "one\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "start"]);
+    fs::write(root.join("Stra\u{df}e"), "two\n").unwrap();
+    for quoted in ["true", "false"] {
+        git(&["config", "core.quotepath", quoted]);
+        let mut client = Client::new(root, &["--git", "/usr/bin/git"]);
+        let rows = client.read(json!([["git", "diff"]]));
+        assert_eq!(rows[0]["out"].as_str().unwrap().as_bytes(), git(&["diff"]));
+        fs::remove_file(&tracked).unwrap();
+        fs::write(root.join("credentials.json"), "hidden\n").unwrap();
+        let rows = client.read(json!([["git", "diff"]]));
+        assert_refused_without_output(rows.as_array().unwrap());
+        fs::remove_file(root.join("credentials.json")).unwrap();
+        fs::write(&tracked, "public\n").unwrap();
+    }
+}
+
 #[test]
 fn private_entries_never_produce_a_partial_ls() {
     let dir = fixture();

@@ -204,6 +204,29 @@ impl Git {
         Impact::parse(&patch, &other, warnings)
     }
 
+    fn diff(&self, options: &[&str]) -> io::Result<Command> {
+        let mut cmd = self.quiet(&self.programs(".")?)?;
+        cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
+            .arg(IGNORE_DIRTY)
+            .args(options)
+            .arg("--")
+            .args(exclusions());
+        Ok(cmd)
+    }
+
+    /// Whether a changed file opens a private one. Git goes by letters, so its list of private
+    /// names lets `credential\u{17f}.json` pass. It quotes such a name, or prints it as it is.
+    fn opens_private(&self, options: &[&str], out: &[u8]) -> io::Result<bool> {
+        let quoted = |line: &[u8]| line.starts_with(b"diff --") && line.contains(&b'"');
+        if out.is_ascii() && !out.split(|&b| b == b'\n').any(quoted) {
+            return Ok(false);
+        }
+        let cmd = self.diff(&[options, &["--name-only", "-z"]].concat())?;
+        let (exit, names, _) = Self::capture(cmd, Vec::new())?;
+        let mut parts = names.split(|&b| b == 0 || b == b'/');
+        Ok(!exit.success() || parts.any(crate::files::privacy::component))
+    }
+
     pub fn read(&self, args: &[&str]) -> io::Result<Value> {
         let mut cmd;
         let mut input = Vec::new();
@@ -222,12 +245,7 @@ impl Git {
                 .args(exclusions());
             }
             ["diff"] | ["diff", "--cached"] => {
-                cmd = self.quiet(&self.programs(".")?)?;
-                cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
-                    .arg(IGNORE_DIRTY)
-                    .args(&args[1..])
-                    .arg("--")
-                    .args(exclusions());
+                cmd = self.diff(&args[1..])?;
             }
             [mode @ ("objects" | "sizes"), names @ ..] if !names.is_empty() => {
                 for name in names {
@@ -253,6 +271,9 @@ impl Git {
             }
         }
         let (exit, out, err) = Self::capture(cmd, input)?;
+        if args[0] == "diff" && self.opens_private(&args[1..], &out)? {
+            return Ok(failure("a changed file has a private name"));
+        }
         let mut result = json!({"status":exit.code().unwrap_or(2)});
         if !err.is_empty() {
             bytes(&mut result, "stderr", &err);
