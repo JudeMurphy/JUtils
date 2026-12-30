@@ -397,6 +397,45 @@ fn everything_unusual_is_left_to_git() {
     place.left_to_git(&log, None);
 }
 
+/// Settings whose words mean something else to Git than at first sight.
+#[test]
+fn rare_settings_mean_the_same_as_in_git() {
+    let place = Place::new();
+    let repo = place.repo();
+    let config = repo.join(".git/config");
+    let usual = fs::read_to_string(&config).unwrap();
+    let short = ["rev-parse", "--short", "HEAD"];
+    for lines in [
+        "[core]\nabbrev = 010",
+        "[core]\nabbrev = 0x9",
+        "[core \"x\"]\nabbrev = 9",
+        "[user]\nname = \"a",
+        "[user]\nname = a\\x",
+    ] {
+        fs::write(&config, format!("{usual}{lines}\n")).unwrap();
+        place.left_to_git(&short, None);
+    }
+    // Quotes, escapes and comments that are complete.
+    fs::write(
+        &config,
+        format!("{usual}[user]\nname = \"a \\\" b\" c ; it's \"\n"),
+    )
+    .unwrap();
+    place.same(&repo, &short);
+    fs::write(&config, usual).unwrap();
+    // Git opens it from the top folder.
+    fs::write(repo.join("own"), "[core]\nabbrev = 12\n").unwrap();
+    place.left_to_git(&short, Some(("GIT_CONFIG_GLOBAL", "own")));
+    place.left_to_git(&short, Some(("XDG_CONFIG_HOME", "own")));
+    place.same(&repo, &short);
+    // A folder that Git cannot open makes no repository.
+    let objects = repo.join(".git/objects");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o600)).unwrap();
+    place.left_to_git(&["branch", "--show-current"], None);
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o755)).unwrap();
+    place.same(&repo, &["branch", "--show-current"]);
+}
+
 /// The first stage of a batch, alone and in front of filters that stop early.
 #[test]
 fn a_batch_reads_commits_and_files_without_git() {
@@ -470,6 +509,11 @@ fn damaged_files_are_left_to_git() {
                     _ => panic!("{file:?} {start} {got:?}"),
                 }
             }
+        }
+        // A pack and its index that do not belong together.
+        if file.extension().is_some() {
+            fs::write(&file, [&good[..], b"x"].concat()).unwrap();
+            place.left_to_git(&log, None);
         }
         fs::write(&file, &good).unwrap();
     }

@@ -2,11 +2,11 @@
 //! Reads refs, packs and settings only. None leaves the call to Git before any output:
 //! every setting, file or name that could change the answer in another way ends here.
 use std::cell::OnceCell;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -94,16 +94,43 @@ fn text(id: &[u8]) -> String {
         .collect()
 }
 
+/// Opens a file to read it, with its length. A named pipe is an error at once, as there may never
+/// be anybody who writes to it.
+fn opened(path: &Path) -> std::io::Result<(File, u64)> {
+    let mut options = File::options();
+    let file = options
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_fifo() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    Ok((file, meta.len()))
+}
+
+/// Git takes a folder for a repository only when it can enter these two.
+fn enters(common: &Path) -> bool {
+    ["objects", "refs"].into_iter().all(|name| {
+        let path = common.join(name);
+        let open = |path: CString| {
+            // SAFETY: the path ends with NUL.
+            unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+        };
+        path.is_dir() && CString::new(path.into_os_string().into_vec()).is_ok_and(open)
+    })
+}
+
 /// A small text file. The outer None is an error, the inner one a missing file.
 fn small(path: &Path) -> Option<Option<Vec<u8>>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
+    let (file, len) = match opened(path) {
+        Ok(found) => found,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Some(None);
         }
         Err(_) => return None,
     };
-    let len = file.metadata().ok()?.len().min(LARGEST as u64);
+    let len = len.min(LARGEST as u64);
     // With room to spare one call reads it all and the next one finds the end.
     let mut data = Vec::with_capacity(len as usize + 32);
     file.take(LARGEST as u64).read_to_end(&mut data).ok()?;
@@ -136,15 +163,17 @@ enum Record {
 
 impl Pack {
     fn open(path: PathBuf) -> Option<Self> {
-        let index = File::open(&path).ok()?;
+        let (index, len) = opened(&path).ok()?;
         let mut head = [0; 8 + 1024];
         index.read_exact_at(&mut head, 0).ok()?;
         let (start, rows) = head.split_at(8);
         let rows = rows.as_chunks::<4>().0.iter();
         let ends: Vec<_> = rows.map(|row| u32::from_be_bytes(*row) as usize).collect();
-        let whole = 8 + 1024 + ends[255] as u64 * 28 + 40;
+        let count = ends[255] as u64;
+        let whole = 8 + 1024 + count * 28 + 40;
         let good = start == b"\xfftOc\0\0\0\x02" && ends.is_sorted();
-        (good && index.metadata().ok()?.len() >= whole).then(|| Self {
+        // Places behind the first 2 GiB have a table of their own.
+        (good && (whole..=whole + count * 8).contains(&len)).then(|| Self {
             index,
             path: path.with_extension("pack"),
             ends,
@@ -188,9 +217,17 @@ impl Pack {
 
     fn record(&self, at: u64) -> Option<(Record, Vec<u8>)> {
         let open = || {
-            let file = File::open(&self.path).ok()?;
-            let end = file.metadata().ok()?.len();
-            Some((file, end))
+            let (file, end) = opened(&self.path).ok()?;
+            let mut head = [0; 12];
+            file.read_exact_at(&mut head, 0).ok()?;
+            let count = (self.count() as u32).to_be_bytes();
+            // The checksum of a pack is its end, and stands in its index too.
+            let (mut sum, mut known) = ([0; 20], [0; 20]);
+            file.read_exact_at(&mut sum, end.checked_sub(20)?).ok()?;
+            let at = self.index.metadata().ok()?.len() - 40;
+            self.index.read_exact_at(&mut known, at).ok()?;
+            let fits = head[..] == [*b"PACK", [0, 0, 0, 2], count].concat() && sum == known;
+            fits.then_some((file, end))
         };
         let (file, end) = self.data.get_or_init(open).as_ref()?;
         // Room for a whole commit.
@@ -434,7 +471,7 @@ impl Objects {
         let counts = || self.packs.iter().map(Pack::count);
         let all = length(counts().sum());
         if self.joined {
-            let file = File::open(self.folder.join("pack/multi-pack-index")).ok()?;
+            let (file, _) = opened(&self.folder.join("pack/multi-pack-index")).ok()?;
             let fewest = joined(&file)?.max(counts().max()?);
             return (length(fewest) == all).then_some(all);
         }
@@ -545,6 +582,24 @@ fn harmless(key: &str, value: &str) -> bool {
     }
 }
 
+/// Whether the quotes of a value are closed and its escapes known. Git ends at any other one.
+fn complete(value: &str) -> bool {
+    let (mut quoted, mut bytes) = (false, value.bytes());
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => quoted = !quoted,
+            b'\\' => {
+                if !matches!(bytes.next(), Some(b'n' | b't' | b'b' | b'\\' | b'"')) {
+                    return false;
+                }
+            }
+            b'#' | b';' if !quoted => break,
+            _ => {}
+        }
+    }
+    !quoted
+}
+
 /// Every setting of one file. None for a line that is not in the usual form.
 fn settings(
     path: &Path,
@@ -576,6 +631,10 @@ fn settings(
                 return None;
             }
             section = name.to_ascii_lowercase();
+            // With a second name these are other sections.
+            if !sub.is_empty() && matches!(section.as_str(), "core" | "extensions") {
+                return None;
+            }
             continue;
         }
         if line.ends_with('\\') || section.is_empty() {
@@ -591,11 +650,16 @@ fn settings(
             return None;
         }
         let key = format!("{section}.{}", key.to_ascii_lowercase());
-        if !harmless(&key, value) || (status && !status::setting(&key, value)) {
+        let known = harmless(&key, value) && (!status || status::setting(&key, value));
+        if !known || !complete(value) {
             return None;
         }
         match key.as_str() {
             "core.abbrev" => {
+                // A zero at the start makes it an octal number.
+                if value.starts_with(['0', '+']) {
+                    return None;
+                }
                 let len = value.parse().ok().filter(|len| (4..=40).contains(len))?;
                 *abbrev = Some(len);
             }
@@ -728,6 +792,14 @@ impl Repository {
         }
         let mut abbrev = None;
         let mut extra = false;
+        // Git opens these from the top of the working tree, not from the current folder.
+        let near = |name: &str| {
+            let path = vars.get(name).unwrap_or_default();
+            !path.is_empty() && Path::new(path).is_relative()
+        };
+        if near("GIT_CONFIG_GLOBAL") || near("XDG_CONFIG_HOME") || near("HOME") {
+            return None;
+        }
         let home = Path::new(vars.get("HOME").filter(|home| !home.is_empty())?);
         let mut files = system(program, vars)?;
         match vars.get("GIT_CONFIG_GLOBAL") {
@@ -757,10 +829,7 @@ impl Repository {
         // Git looks for these before it takes a folder as a repository.
         let head = small(&own.join("HEAD"))??;
         let head = head.trim_ascii_end();
-        if !head.starts_with(b"ref: refs/") && hex(head).is_none()
-            || !common.join("refs").is_dir()
-            || !common.join("objects").is_dir()
-        {
+        if !head.starts_with(b"ref: refs/") && hex(head).is_none() || !enters(&common) {
             return None;
         }
         // History that is replaced.

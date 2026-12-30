@@ -32,10 +32,17 @@ type Line = (Pattern, Content);
 fn attributes(data: &[u8], fold: bool) -> Option<Vec<Line>> {
     let mut lines = Vec::new();
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
-    for line in std::str::from_utf8(data).ok()?.lines() {
-        let line = line.trim_matches([' ', '\t']);
+    if memchr::memchr(0, data).is_some() {
+        return None;
+    }
+    for whole in std::str::from_utf8(data).ok()?.lines() {
+        let line = whole.trim_matches([' ', '\t']);
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        // Git leaves out a longer line with a warning.
+        if whole.len() >= 2048 {
+            return None;
         }
         let mut words = line
             .split([' ', '\t', '\r'])
@@ -47,19 +54,22 @@ fn attributes(data: &[u8], fold: bool) -> Option<Vec<Line>> {
         }
         let mut content = Content::default();
         for word in words {
+            // Behind a sign Git takes no notice of a value.
             let name = word.split('=').next()?;
-            match word {
-                "diff" => content.text = Some(Some(true)),
-                "-diff" | "binary" => content.text = Some(Some(false)),
-                "-text" => {}
-                "text" | "text=auto" | "eol=lf" => content.ends = true,
-                _ => match name.trim_start_matches(['-', '!']) {
-                    // Another driver has other words for functions, nothing more.
-                    "diff" => content.text = Some(None),
-                    "merge" | "export-ignore" => {}
-                    name if name.starts_with("linguist-") => {}
-                    _ => return None,
-                },
+            let off = name.starts_with('-');
+            let name = name.strip_prefix(['-', '!']).unwrap_or(name);
+            let usual = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+            match (word, name) {
+                ("diff", _) => content.text = Some(Some(true)),
+                ("binary", _) => content.text = Some(Some(false)),
+                ("-text", _) => {}
+                ("text" | "text=auto" | "eol=lf", _) => content.ends = true,
+                (_, "diff") if off => content.text = Some(Some(false)),
+                // Another driver has other words for functions, nothing more.
+                (_, "diff") => content.text = Some(None),
+                (_, "merge" | "export-ignore") => {}
+                (_, name) if name.starts_with("linguist-") && name.bytes().all(usual) => {}
+                _ => return None,
             }
         }
         if let Some(pattern) = Pattern::read(pattern.as_bytes(), fold)? {
@@ -167,6 +177,8 @@ fn row<'a>(objects: &Objects, &(entry, change, attributes): &Work<'a>) -> Option
         Change::Recent if same => return Some(None),
         // Git writes its index for a file that was only touched.
         Change::Touched if same => return None,
+        // Its line ends were converted, so the size alone is another one. Git knows its mode.
+        Change::Modified if same && old.len() != entry.size() as usize => return None,
         _ => {}
     }
     let path = entry.path();

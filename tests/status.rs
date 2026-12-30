@@ -97,18 +97,19 @@ impl Place {
         self.alone(at, &[&["git"], args].concat())
     }
 
-    fn alone(&self, at: &Path, args: &[&str]) -> Option<Output> {
+    fn sandbox(&self, at: &Path, args: &[&str]) -> Command {
         let exe = env!("CARGO_BIN_EXE_jutils");
         let rules = format!(
             "(version 1)(allow default)(deny file-write* (subpath \"/private/var\"))\
              (deny process-exec*)(allow process-exec* (literal \"{exe}\"))"
         );
         let mut command = self.command("/usr/bin/sandbox-exec", at);
-        let done = command
-            .args(["-p", &rules, exe])
-            .args(args)
-            .output()
-            .unwrap();
+        command.args(["-p", &rules, exe]).args(args);
+        command
+    }
+
+    fn alone(&self, at: &Path, args: &[&str]) -> Option<Output> {
+        let done = self.sandbox(at, args).output().unwrap();
         // Without Git it ends with an error, but never through a signal or a panic.
         let code = done.status.code().filter(|&code| code != 101);
         let quiet = !String::from_utf8_lossy(&done.stderr).contains("panicked");
@@ -584,6 +585,144 @@ fn unusual_settings_are_left_to_git() {
     }
     fs::remove_file(attributes).unwrap();
     place.all_same();
+}
+
+/// The bytes are those of the commit, but the size is not the one that Git has noted.
+#[test]
+fn a_file_with_converted_line_ends_is_no_change() {
+    for git in gits() {
+        let mut place = usual(git);
+        place.locks = true;
+        place.write(".gitattributes", "* text=auto\n");
+        place.write("top.txt", "one\r\ntwo\r\n");
+        place.write("src/run.sh", "#!/bin/sh\r\n");
+        place.commit();
+        place.change("top.txt", "one\ntwo\n");
+        assert_eq!(show(&place.own(&place.repo(), STAT)), "");
+        // With another mode it is one.
+        place.change("src/run.sh", "#!/bin/sh\n");
+        let run = place.repo().join("src/run.sh");
+        fs::set_permissions(run, fs::Permissions::from_mode(0o755)).unwrap();
+        let own = place.own(&place.repo(), STAT);
+        assert_eq!(own, place.real(&place.repo(), STAT));
+        assert!(show(&own).starts_with(" src/run.sh | 0\n 1 file changed"));
+    }
+}
+
+/// Forms that Git reads in its own way.
+#[test]
+fn rare_patterns_and_attributes_mean_the_same_as_in_git() {
+    for git in gits() {
+        let place = usual(git);
+        for name in ["f9.txt", "f5.txt", "f0.txt", "f-.txt", "fa.txt", "fB.txt"] {
+            place.write(name, "x\n");
+        }
+        for fold in [true, false] {
+            if !fold {
+                place.run(&["config", "--unset", "core.ignorecase"]);
+            }
+            for (i, range) in ["9-0", "0-9-", "a-A", "A-a", "b-A", "B-A"]
+                .iter()
+                .enumerate()
+            {
+                // Git knows a new text of the same length only by its time.
+                place.write(".gitignore", format!("f[{range}].txt\n"));
+                old(&place.repo().join(".gitignore"), i as i64);
+                place.run(&["commit", "-q", "-m", range, ".gitignore"]);
+                place.same(&place.repo(), STATUS);
+            }
+        }
+        place.run(&["config", "core.ignorecase", "true"]);
+        place.change("top.txt", "changed\n");
+        for line in [
+            "top.txt -diff=x".to_owned(),
+            "top.txt !diff=x".to_owned(),
+            "top.txt --diff".to_owned(),
+            "top.txt diff=".to_owned(),
+            "top.txt -diff linguist-\u{e9}".to_owned(),
+            "top.txt diff=a\0 -diff".to_owned(),
+            // One byte less than the longest line that Git leaves out, and that one.
+            format!("top.txt -diff{}", " ".repeat(2034)),
+            format!("top.txt -diff{}", " ".repeat(2035)),
+        ] {
+            place.write(".gitattributes", format!("{line}\n"));
+            let own = place.own(&place.repo(), STAT);
+            assert_eq!(own, place.real(&place.repo(), STAT), "{}", line.trim_end());
+        }
+    }
+}
+
+/// A named pipe has no end and often not even a start.
+#[test]
+fn a_pipe_in_place_of_a_file_does_not_stop_the_answer() {
+    use wait_timeout::ChildExt;
+    let place = usual(APPLE);
+    let repo = place.repo();
+    let pipe = |path: &str| {
+        let path = repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: the path ends with NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    };
+    let ends = |at: &Path, args: &[&str]| {
+        let mut command = place.sandbox(at, &[&["git"], args].concat());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let done = child.wait_timeout(std::time::Duration::from_secs(10));
+        let _ = child.kill().and_then(|()| child.wait());
+        let done = done.unwrap();
+        done.unwrap_or_else(|| panic!("{at:?} {args:?} does not end"))
+    };
+    let log: &[&str] = &["log", "-1", "--oneline"];
+    let forms = [
+        STATUS,
+        STAT,
+        log,
+        &["rev-parse", "HEAD"],
+        &["branch", "--show-current"],
+    ];
+    pipe("new/.git");
+    place.write("new/file", "x");
+    ends(&repo, STATUS);
+    assert_eq!(show(&place.own(&repo, STATUS)), "?? new/\n");
+    pipe("inner/.git");
+    for form in forms {
+        ends(&repo.join("inner"), form);
+    }
+    for folder in ["new", "inner"] {
+        fs::remove_dir_all(repo.join(folder)).unwrap();
+    }
+    place.write("other", "x");
+    // The last ones count for every answer, and a pipe is not the same as an empty file.
+    for (path, every) in [
+        (".gitignore", false),
+        (".gitattributes", false),
+        (".git/info/exclude", false),
+        (".git/index", false),
+        (".git/refs/heads/main", false),
+        (".git/objects/pack/pack-1.idx", false),
+        (".git/packed-refs", true),
+        (".git/config", true),
+        (".git/HEAD", true),
+    ] {
+        let aside = place.home().join("aside");
+        let there = fs::rename(repo.join(path), &aside).is_ok();
+        pipe(path);
+        for form in forms {
+            let done = ends(&repo, form);
+            assert!(!every || !done.success(), "{path} {form:?}");
+        }
+        fs::remove_file(repo.join(path)).unwrap();
+        if there {
+            fs::rename(&aside, repo.join(path)).unwrap();
+        }
+    }
+    // Moving a file gave it another time.
+    place.run(&["update-index", "-q", "--refresh"]);
+    for form in forms {
+        assert!(ends(&repo, form).success(), "{form:?}");
+    }
 }
 
 /// A file can change in the second in which Git wrote its index. Its size and times are then those

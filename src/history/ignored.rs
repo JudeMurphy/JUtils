@@ -178,5 +178,5 @@ fn nested(folder: &Path) -> Option<bool> {
         Some(line) => own.join(OsStr::from_bytes(line.trim_ascii_end())),
     };
     let clear = head.starts_with(b"ref: refs/") || hex(head).is_some();
-    (clear && common.join("objects").is_dir() && common.join("refs").is_dir()).then_some(true)
+    (clear && enters(&common)).then_some(true)
 }

@@ -52,14 +52,13 @@ fn class(text: &[u8], at: &mut usize, fold: bool) -> Option<Token> {
         if low == b'\\' || !low.is_ascii() || low == b'[' && text.get(*at) == Some(&b':') {
             return None;
         }
+        // Git takes the start of a range for itself too, so `[9-0]` still finds a nine.
+        if !(fold && low.is_ascii_uppercase()) {
+            ranges.push((low, low));
+        }
         let high = match text.get(*at..*at + 2) {
             Some(&[b'-', high]) if high != b']' => high,
-            _ => {
-                if !(fold && low.is_ascii_uppercase()) {
-                    ranges.push((low, low));
-                }
-                continue;
-            }
+            _ => continue,
         };
         if high == b'\\' || !high.is_ascii() {
             return None;
