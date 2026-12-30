@@ -61,14 +61,15 @@ pub fn read_limited(
     let (&tool, args) = argv.split_first()?;
     let mut out = Buffer::limited(max_bytes);
     let code = if tool == "jutils" && args.first() == Some(&"batch") {
-        for stage in args[1..].split(|s| *s == ":::") {
+        batch(&args[1..], |stage| {
             // The CLI runs all stages and names the failed one on stderr.
             if let Some(at) = stage.iter().position(|s| *s == "::") {
                 clipped(cwd, &stage[..at], &stage[at + 1..], c, &mut out)?;
             } else if one(cwd, stage, c, &mut out, &mut None)? != 0 {
                 return None;
             }
-        }
+            Some(())
+        })?;
         0
     } else if tool == "rg" || tool == "jutils" && args.first() == Some(&"rg") {
         // Standalone rg has its own SIGPIPE and output descriptor handling.
@@ -81,6 +82,48 @@ pub fn read_limited(
     Some((code, out.0))
 }
 
+fn batch(args: &[&str], mut run: impl FnMut(&[&str]) -> Option<()>) -> Option<()> {
+    let mut stages = args.split(|s| *s == ":::");
+    let first = stages.next()?;
+    // The CLI repeats every read on fallback. Check later stages before opening the first file.
+    if !stages.clone().all(possible_stage) {
+        return None;
+    }
+    run(first)?;
+    stages.try_for_each(run)
+}
+
+// Only rule out shapes that one or clipped cannot handle. Leave file checks to the reader.
+fn possible_stage(stage: &[&str]) -> bool {
+    if let Some(at) = stage.iter().position(|s| *s == "::") {
+        let filter = &stage[at + 1..];
+        return match (&stage[..at], filter) {
+            #[cfg(target_os = "macos")]
+            (["rg", query @ .., name], ["head" | "tail" | "cut", ..]) => {
+                !query.is_empty() && mixed_query(query, filter) && tree::rg_path(name)
+            }
+            (["head" | "tail", ..], ["cut", _]) => true,
+            (["cat", _] | ["grep", ..], ["head" | "tail", ..]) => !filter.contains(&"::"),
+            _ => false,
+        };
+    }
+    match stage {
+        ["rg"] | ["rg", _] => false,
+        ["ls" | "shasum" | "date" | "comm", ..] => true,
+        ["basename" | "dirname" | "stat", ..] => true,
+        ["readlink" | "realpath", ..] => true,
+        [tool, ..] => file_tool(tool),
+        [] => false,
+    }
+}
+
+fn file_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "grep" | "rg" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl" | "rev" | "sort" | "uniq"
+    )
+}
+
 /// Apply an already resolved cut stage to a regular head or tail input.
 pub fn preview(cwd: &Path, source: &[&str], filter: &[&str], c: bool) -> Option<Vec<u8>> {
     let (&name, flags) = source.split_last()?;
@@ -88,6 +131,54 @@ pub fn preview(cwd: &Path, source: &[&str], filter: &[&str], c: bool) -> Option<
     let mut words = flags.to_vec();
     words.push(path.to_str()?);
     filters::preview(&words, filter, c)
+}
+
+/// A single batch search whose host can report a miss without starting the CLI.
+#[cfg(target_os = "macos")]
+pub fn single_search(cwd: &Path, stage: &[&str], c: bool) -> Option<(u8, Vec<u8>)> {
+    let at = stage.iter().position(|s| *s == "::")?;
+    let filter = &stage[at + 1..];
+    if stage.contains(&":::") || !filter.contains(&"head") {
+        return None;
+    }
+    let mut out = Buffer::default();
+    let code = search(cwd, &stage[..at], filter, c, &mut out, true)?;
+    Some((code, out.0))
+}
+
+// Mixed batches leave explicit -N and bare queries without tail to the CLI.
+#[cfg(target_os = "macos")]
+fn mixed_query(query: &[&str], filter: &[&str]) -> bool {
+    !matches!(query, ["-N", _]) && (query.len() != 1 || filter.contains(&"tail"))
+}
+
+#[cfg(target_os = "macos")]
+fn search(
+    cwd: &Path,
+    source: &[&str],
+    filter: &[&str],
+    c: bool,
+    out: &mut Buffer,
+    report_miss: bool,
+) -> Option<u8> {
+    let ["rg", query @ .., name] = source else {
+        return None;
+    };
+    if !report_miss && !mixed_query(query, filter) {
+        return None;
+    }
+    if !tree::rg_path(name) || std::env::var_os("RIPGREP_CONFIG_PATH").is_some() {
+        return None;
+    }
+    let path = input(cwd, name)?;
+    let path = path.to_str()?;
+    match filter {
+        ["head", args @ ..] if !args.contains(&"::") => {
+            let n = filters::head_count(args)?;
+            records::rg_preview(query, path, records::RgHits::First(n), None, out)?.ok()
+        }
+        _ => filters::rg_filtered(query, path, filter, c, out),
+    }
 }
 
 fn clipped(
@@ -99,20 +190,8 @@ fn clipped(
 ) -> Option<()> {
     use std::io::Write;
     #[cfg(target_os = "macos")]
-    if let ["rg", query @ .., name] = source
-        && tree::rg_path(name)
-        && std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
-    {
-        let path = input(cwd, name)?;
-        let path = path.to_str()?;
-        let code = match filter {
-            ["head", args @ ..] if !args.contains(&"::") => {
-                let n = filters::head_count(args)?;
-                records::rg_preview(query, path, records::RgHits::First(n), None, out)?.ok()?
-            }
-            _ => filters::rg_filtered(query, path, filter, c, out)?,
-        };
-        return (code == 0).then_some(());
+    if source.first() == Some(&"rg") {
+        return (search(cwd, source, filter, c, out, false)? == 0).then_some(());
     }
     if filter.first() == Some(&"cut") {
         return out.write_all(&preview(cwd, source, filter, c)?).ok();
@@ -194,10 +273,7 @@ fn one(
     if tool == "ls" {
         return ls::run(cwd, args, c, out)?.ok();
     }
-    if !matches!(
-        tool,
-        "grep" | "rg" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl" | "rev" | "sort" | "uniq"
-    ) {
+    if !file_tool(tool) {
         return None;
     }
     if tool == "grep" {
@@ -285,6 +361,49 @@ fn preview_in(dir: &Path) -> impl Fn(&str, bool, usize) -> Option<(u8, Vec<u8>)>
         let argv: Vec<_> = line.split(' ').collect();
         read_limited(dir, &argv, c, &mut None, limit)
     }
+}
+
+#[test]
+fn an_impossible_late_stage_skips_every_earlier_read() {
+    for last in [
+        "git status",
+        "rg --files",
+        "sed -n 1p log :: head -1",
+        "rg hit log :: head -1",
+        "rg -N hit log :: cut -c1-4 :: head -1",
+    ] {
+        let line = format!("rg -nF hit log :: head -1 ::: wc -l log ::: {last}");
+        let args: Vec<_> = line.split_whitespace().collect();
+        assert!(batch(&args, |_| panic!("read before refusing {last}")).is_none());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unnumbered_miss_delegates_without_scanning_the_whole_log_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    fs::write(&path, b"normal message\n").unwrap();
+    let run = preview_in(dir.path());
+    for flag in ["", "-N "] {
+        for (pattern, expected) in [
+            ("entry|warning", (1, Vec::new())),
+            ("normal", (0, b"normal message\n".to_vec())),
+        ] {
+            let line = format!("rg {flag}{pattern} log :: head -5");
+            let stage: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(single_search(dir.path(), &stage, true), Some(expected));
+            let mixed = format!("jutils batch {line} ::: cat log");
+            assert_eq!(run(&mixed, true, 100), None);
+        }
+    }
+    let tail = "jutils batch rg -nF normal log :: head -1 ::: rg normal log :: tail -1";
+    assert_eq!(
+        run(tail, true, 100),
+        Some((0, b"1:normal message\nnormal message\n".to_vec()))
+    );
+    let stages = ["rg", "a", "log", "::", "head", ":::", "cat", "log"];
+    assert_eq!(single_search(dir.path(), &stages, true), None);
 }
 
 #[test]

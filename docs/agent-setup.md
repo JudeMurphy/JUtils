@@ -62,6 +62,8 @@ sh "$HOME/.local/share/jude-tools/JUtils/scripts/install-agent-tools.sh" --check
 
 This [local check](../scripts/check-agent-tools.py) uses a disposable project. It checks the skill links, CLI batching, real reads through both JCore hosts, and two lookups on one MCP connection. It never pulls or installs. The second lookup must reuse both files without rescanning or parsing either.
 
+For a client that advertises `rg -N`, run `["rg","-N","-m","1","def|return","one.py"]` on an approved example with `def probe():` on the first line. Expect status 0 and `def probe():` followed by a newline. The same query with `-n` should start with `1:`. With an older server, keep using `-n` until the next connection to the updated binary.
+
 1. Open a fresh client connection. Check `codex mcp get jutils` or `claude mcp get jutils` where available. Run `jutils_read` on two approved files. Check each status. Local checks alone cannot confirm which server a running client uses.
 2. Run `jutils_understand` twice for a known symbol in a small source directory. Inspect `snippets` for definitions, callers and likely tests. Check `index.reused`, `index.rescanned` and `index.parsed`. After an edit, ask again. JUtils verifies file membership and bytes before reuse. Cold, changed or evicted files can require fresh scans.
 3. Reuse a private [JBash session](https://github.com/JudeMurphy/JBash/blob/main/docs/session.md) for shell state and a [JTerm session](https://github.com/JudeMurphy/JTerm/tree/main/Tools/Jobs) for independent jobs. Compatible queued reads can share a call, up to four at once. Group known reads directly. Keep writes ordered and inspect every reply and `done.ok`.

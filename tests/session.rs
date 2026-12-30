@@ -250,6 +250,8 @@ fn search_preview_counts_the_line_number_and_checks_past_the_last_hit() {
     symlink("wide", root.join("alias")).unwrap();
     let rows = Client::new(root, &[]).read(json!([
         ["preview", "rg", "4", "-n", "match|last", "wide"],
+        ["preview", "rg", "4", "-N", "-m", "2", "match|last", "wide"],
+        ["preview", "rg", "4", "-N", "tail", "1", "m|last", "wide"],
         ["preview", "rg", "1", "-nF", "-m", "2", "match", "wide"],
         ["preview", "rg", "4", "-F", "-m", "1", "match", "wide"],
         ["preview", "rg", "4", "-n", "absent", "wide"],
@@ -260,15 +262,51 @@ fn search_preview_counts_the_line_number_and_checks_past_the_last_hit() {
         ["preview", "rg", "0", "-n", "match", "wide"],
         ["preview", "rg", "4", "-n", "-m", "0", "match", "wide"],
         ["preview", "rg", "4", "-n", "match", "wide", "extra"],
+        ["preview", "rg", "4", "-N", "-m", "1", "match", "binary"],
+        ["preview", "rg", "4", "-N", "match", "alias"],
         ["preview", "rg", "4", "-c", "match", "wide"]
     ]));
     let rows = rows.as_array().unwrap();
-    assert_eq!(rows.len(), 12);
+    assert_eq!(rows.len(), 16);
     assert_eq!(rows[0], json!({"status":0,"out":"1:xx\n3:la\n4:ma\n"}));
-    assert_eq!(rows[1], json!({"status":0,"out":"1\n4\n"}));
-    assert_eq!(rows[2], json!({"status":0,"out":"xxxx\n"}));
-    assert_eq!(rows[3], json!({"status":1,"out":""}));
-    assert_refused_without_output(&rows[4..]);
+    assert_eq!(rows[1], json!({"status":0,"out":"xxxx\nlast\n"}));
+    assert_eq!(rows[2], json!({"status":0,"out":"matc\n"}));
+    assert_eq!(rows[3], json!({"status":0,"out":"1\n4\n"}));
+    assert_eq!(rows[4], json!({"status":0,"out":"xxxx\n"}));
+    assert_eq!(rows[5], json!({"status":1,"out":""}));
+    assert_refused_without_output(&rows[6..]);
+}
+
+#[test]
+fn oversized_upper_bounds_are_refused_instead_of_matching_too_much() {
+    let dir = fixture();
+    let mut data = vec![b'x'; 257];
+    data.extend_from_slice(b"\nx\n");
+    fs::write(dir.path().join("runs"), data).unwrap();
+    let overflow = "^x{1,999999999999999999999}$";
+    let rows = Client::new(dir.path(), &[]).read(json!([
+        ["preview", "rg", "4", "-n", "-m", "1", "^x{1,}$", "runs"],
+        ["preview", "rg", "4", "-N", "-m", "1", "^x{1,256}$", "runs"],
+        ["rg", "-n", "-m", "1", overflow, "runs"]
+    ]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], json!({"status":0,"out":"1:xx\n"}));
+    assert_refused_without_output(&rows[1..]);
+}
+
+#[test]
+fn class_subtraction_never_returns_the_subtracted_letter() {
+    let dir = fixture();
+    fs::write(dir.path().join("case.txt"), b"a\nz\n").unwrap();
+    let pattern = "^[!--a]$|^z$";
+    let rows = Client::new(dir.path(), &[]).read(json!([
+        ["preview", "rg", "1", "-N", "-m", "1", pattern, "case.txt"],
+        ["preview", "rg", "1", "-n", "-m", "1", pattern, "case.txt"]
+    ]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_refused_without_output(rows);
 }
 
 #[test]
@@ -361,12 +399,16 @@ fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
     let rows = client.read(json!([
         limited,
         ["rg", "-n", "-m", "3", "needle|late", "log"],
-        ["rg", "-n", "-m", "1", "miss|other", "log"]
+        ["rg", "-n", "-m", "1", "miss|other", "log"],
+        ["rg", "-N", "-m", "2", "needle|late", "log"],
+        ["rg", "-N", "-m", "1", "miss|other", "log"]
     ]));
     assert_eq!(rows[0], json!({"status":0,"out":"1:skip\n2:x\n"}));
     let n = data.iter().filter(|&&b| b == b'\n').count();
     assert_eq!(rows[1], json!({"status":0,"out":format!("{n}:needle\n{}:late\n", n + 1)}));
     assert_eq!(rows[2], json!({"status":1,"out":""}));
+    assert_eq!(rows[3], json!({"status":0,"out":"needle\nlate\n"}));
+    assert_eq!(rows[4], rows[2]);
 
     data.resize(140_000, b'a');
     data.push(0);
@@ -376,6 +418,7 @@ fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
     let refused = client.read(json!([
         preview,
         limited,
+        ["rg", "-N", "-m", "1", "skip|x", "log"],
         ["rg", "-n", "-m", "1", "x|y", ".env"],
         ["rg", "-n", "-m", "1", "next|x", "alias"],
         ["rg", "-n", "-m", "0", "next|x", "test file"],
@@ -552,6 +595,7 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains("rg -cF TEXT FILE"));
                     assert!(description.contains("large literal counts"));
                     assert!(description.contains("large logs") && skill.contains("large logs"));
+                    assert!(description.contains("-N") && skill.contains(r#""-N","-m","5""#));
                     assert!(description.contains("'-nF','-m','5'"));
                     assert!(description.contains("'-n','-m','5','error|warning'"));
                     assert!(skill.contains(r#"["rg","-n","-m","5","error|warning","file"]"#));

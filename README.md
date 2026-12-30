@@ -26,6 +26,8 @@ The [installer](scripts/install-agent-tools.sh) builds JBash, JUtils and JTermâ€
 
 Ask for just the lines you need. A five-hit [MCP preview](bench/README.md#five-matches-over-mcp) cut a 144,422-byte reply to **461 bytes**.
 
+For [five matches without line numbers](bench/README.md#first-five-hits-without-line-numbers), use `LC_ALL=C jutils batch rg 'needle|other' log :: cut -c1-200 :: head -5`. On a warm 8 MiB log with 512-byte lines, one client took **2.84 ms** down from 5.88 ms, and 30 clients finished in **10.16 ms** down from 17.57 ms. Median peak memory per process at 30 clients fell from 33.02 to 3.34 MiB. The reader still checks for binary data through EOF.
+
 Connect the read-only MCP server once per project. Use [Codex project settings](docs/worker.md#codex-and-claude-code) or run this in the approved project for Claude Code.
 
 ```sh

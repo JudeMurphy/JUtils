@@ -195,8 +195,10 @@ impl Parser<'_> {
             .take_while(|b| b.is_ascii_digit())
             .count();
         let word = std::str::from_utf8(&self.text[self.at..self.at + digits]).ok()?;
+        // Leave an invalid upper bound in place so {1,256} cannot become {1,}.
+        let value = word.parse().ok().filter(|&n| n <= 255)?;
         self.at += digits;
-        word.parse().ok().filter(|&n| n <= 255)
+        Some(value)
     }
 
     fn atom(&mut self, first: bool) -> Option<Ast> {
@@ -354,7 +356,12 @@ impl Parser<'_> {
             if self.peek() == Some(b'-') && self.text.get(self.at + 1) != Some(&b']') {
                 last = *self.text.get(self.at + 1)?;
                 self.at += 2;
-                if last < b || last == b'[' || self.ripgrep && last == b'\\' || !last.is_ascii() {
+                // A second hyphen starts set subtraction in ripgrep, not a range endpoint.
+                if last < b
+                    || last == b'['
+                    || self.ripgrep && matches!(last, b'\\' | b'-')
+                    || !last.is_ascii()
+                {
                     return None;
                 }
                 // `a-b-c` is an error.

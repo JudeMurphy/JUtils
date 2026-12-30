@@ -302,6 +302,54 @@ fn multi_range_sed_keeps_only_the_requested_lines() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn oversized_upper_bound_does_not_match_a_longer_line() {
+    for padding in [524288, 1] {
+        let mut data = vec![b'x'; 257];
+        data.extend_from_slice(b"\nx\n");
+        data.extend(b"z\n".repeat(padding));
+        check_first_hit(&data, &["^x{1,256}$"], "-c1-4", b"x\n");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn class_subtraction_is_not_a_range() {
+    check_first_hit(b"a\nz\n", &["-N", "^[!--a]$|^z$"], "-c1-1", b"z\n");
+}
+
+#[cfg(target_os = "macos")]
+fn check_first_hit(data: &[u8], query: &[&str], cut: &str, expected: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("case.txt"), data).unwrap();
+    let bin = env::var_os("JUTILS").unwrap_or_else(|| env!("CARGO_BIN_EXE_jutils").into());
+    let got = Command::new(bin)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", dir.path())
+        .args(["batch", "rg"])
+        .args(query)
+        .args(["case.txt", "::", "head", "-1", "::", "cut", cut])
+        .output()
+        .unwrap();
+    assert!(got.status.success() && got.stderr.is_empty(), "{got:?}");
+    assert_eq!(got.stdout, expected, "{query:?}, {} bytes", data.len());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unnumbered_rg_head_keeps_only_the_requested_lines() {
+    check_small_reply(
+        &["batch", "rg", "needle|other"],
+        &["::", "head", "-2"],
+        b"needle\nother\n",
+        b"skip\nneedle\nother\n",
+        &b"needle\n".repeat(16384),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn large_rg_preview_keeps_only_the_requested_lines() {
     for block in [b"needle\n".repeat(16384), vec![b'x'; 128 << 10]] {
         check_small_reply(

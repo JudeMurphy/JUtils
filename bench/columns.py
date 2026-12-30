@@ -59,7 +59,7 @@ def main():
     search.add_argument("--rg-head", action="store_true", help="first five matching lines in JUtils batch")
     search.add_argument("--rg-tail", action="store_true", help="last five matching lines in JUtils batch")
     search.add_argument("--rg-cut", choices=("all", "cut-head", "head-cut", "cut-tail", "tail-cut"),
-                        help="clip numbered hits to 200 columns, optionally keeping the first or last five")
+                        help="clip hits to 200 columns, optionally keeping the first or last five")
     parser.add_argument("--large-mib", type=int, choices=(4, 8, 32, 64, 65, 128, 512, 1024), default=4,
                         help="size of the larger search preview fixture")
     distribution = parser.add_mutually_exclusive_group()
@@ -74,6 +74,7 @@ def main():
     search.add_argument("--sed-ranges", action="store_true", help="nine lines from three parts of a log")
     parser.add_argument("--cold", action="store_true", help="evict and verify only the larger tail or search fixture")
     parser.add_argument("--alternatives", action="store_true", help="use needle|other for search previews")
+    parser.add_argument("--unnumbered", action="store_true", help="omit numbers in first-hit searches with --alternatives")
     parser.add_argument("--native", action="store_true", help="include native commands for the chosen task")
     parser.add_argument("--seed", type=int, default=2812)
     parser.add_argument("--rounds", type=int, default=11)
@@ -84,6 +85,8 @@ def main():
         parser.error("use positive rounds and 1 to 30 clients")
     last = args.rg_tail or args.rg_cut in ("cut-tail", "tail-cut")
     preview = args.rg_head or args.rg_tail or args.rg_cut
+    if args.unnumbered and not (args.alternatives and (args.rg_head or args.rg_cut in ("head-cut", "cut-head"))):
+        parser.error("--unnumbered requires --alternatives and a first-hit search")
     if (args.late or args.alternatives) and not preview:
         parser.error("--late and --alternatives need a search preview")
     if args.large_mib != 4 and not preview:
@@ -112,7 +115,7 @@ def main():
         parser.error("native comparisons and delegated searches need ripgrep")
     if args.native and searching:
         binaries.update(grep="/usr/bin/grep", rg=str(Path(rg).resolve()))
-        if args.rg_cut or last:
+        if args.rg_cut or last or args.unnumbered:
             for name, tool in (("rg_gnu", "gcut"), ("rg_uutils", "uu-cut")):
                 if args.rg_cut and (path := shutil.which(tool)):
                     binaries[name] = binaries["rg"]
@@ -130,8 +133,8 @@ def main():
                     binaries["mawk"] = str(Path(mawk).resolve())
         if args.rg_count:
             binaries["jgrep"] = binaries["after"]
-            if ggrep := shutil.which("ggrep"):
-                binaries["gnu"] = str(Path(ggrep).resolve())
+        if (args.rg_count or args.unnumbered) and (ggrep := shutil.which("ggrep")):
+            binaries["gnu"] = str(Path(ggrep).resolve())
     elif args.native and args.sed_ranges:
         binaries["sed"] = "/usr/bin/sed"
         for name in ("gsed", "mawk"):
@@ -176,7 +179,16 @@ def main():
                 row = match if preview else b"text " + b"." * ((size // 4) - 6) + b"\n"
             count = size // len(row)
             with Path(tmp, str(size)).open("wb") as fixture:
-                if args.early:
+                if args.unnumbered:
+                    # Keep the row width and distinguish the first five hits after clipping.
+                    n = min(5, count)
+                    if args.late:
+                        emit_rows(fixture, row.replace(b"needle", b"normal"), count - n)
+                    for i in range(1, n + 1):
+                        fixture.write(f"needle{i}".encode() + row[7:])
+                    if not args.late:
+                        emit_rows(fixture, row, count - n)
+                elif args.early:
                     fixture.write(row)
                     emit_rows(fixture, row.replace(b"needle", b"normal"), count - 1)
                 elif args.sparse:
@@ -209,11 +221,13 @@ def main():
                     cmd.append("grep" if name == "jgrep" else "rg")
                 cmd.extend([flags, "needle" if log else "x", path])
             elif preview:
-                flags, pattern = "-nF", "needle"
+                flags, pattern = ["-nF"], "needle"
                 if args.alternatives:
-                    flags, pattern = ("-En" if name == "grep" else "-n"), "needle|other"
+                    flags, pattern = (["-E"] if name in ("grep", "gnu") else []), "needle|other"
+                    if not args.unnumbered:
+                        flags.append("-n")
                 if name in ("before", "after"):
-                    cmd = [binaries[name], "batch", "rg", flags, pattern, path]
+                    cmd = [binaries[name], "batch", "rg", *flags, pattern, path]
                     end = ["::", "tail" if last else "head", "-5"] if args.rg_cut != "all" else []
                     cut = ["::", "cut", "-c1-200"] if args.rg_cut else []
                     cmd += cut + end if args.rg_cut in ("cut-head", "cut-tail") else end + cut
@@ -226,13 +240,15 @@ def main():
                         program = (f'/{pattern}/' '{r[j+0]=NR;a[j+0]=$0;if(++j==5){j=0;full=1}} '
                                    'END{n=full?5:j;for(i=0;i<n;i++){k=full?(i+j)%5:i;print ' + value + '}}')
                     else:
-                        value = 'substr(NR ":" $0,1,200)' if args.rg_cut else 'NR ":" $0'
+                        value = '$0' if args.unnumbered else 'NR ":" $0'
+                        if args.rg_cut:
+                            value = f"substr({value},1,200)"
                         stop = "" if args.rg_cut == "all" else "; if (++hits == 5) exit"
                         program = f'/{pattern}/{{print {value}{stop}}}'
                     cmd = [binaries[name], program, path]
                 else:
                     limit = [] if last or args.rg_cut == "all" else ["-m", "5"]
-                    cmd = [binaries[name], flags, *limit, pattern, path]
+                    cmd = [binaries[name], *flags, *limit, pattern, path]
                     if last:
                         filters.append([tails.get(name, "/usr/bin/tail"), "-5"])
                     if args.rg_cut:
@@ -286,7 +302,11 @@ def main():
                                 numbers = (1,)
                             elif args.sparse:
                                 numbers = range(1, count + 1, 4096)[-5:]
-                            hits = (f"{i}:".encode() + match for i in numbers)
+                            if args.unnumbered:
+                                hits = (match.replace(b" ", str(i).encode(), 1)
+                                        for i in range(1, min(count, 5) + 1))
+                            else:
+                                hits = (f"{i}:".encode() + match for i in numbers)
                             if args.unicode and args.locale != "C":
                                 expected = b"".join(hit[:-1].decode()[:200].encode() + b"\n" for hit in hits)
                             else:
@@ -305,7 +325,7 @@ def main():
                                 print(json.dumps(dict(
                                     case=f"{size}x{repeats}", width=clients, trial=trial, which=name,
                                     cold=args.cold, late=args.late, sparse=args.sparse, early=args.early,
-                                    alternatives=args.alternatives,
+                                    alternatives=args.alternatives, unnumbered=args.unnumbered,
                                     rg_tail=last, rg_cut=args.rg_cut, row_bytes=length if args.rg_cut else None,
                                     unicode=args.unicode, locale=args.locale,
                                     wall=(max(end) - min(start)) / 1e6,

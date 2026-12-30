@@ -1237,7 +1237,18 @@ pub(crate) fn rg_preview(
     };
     let (flag, needle) = match args {
         [flag @ ("-n" | "-nF" | "-Fn" | "-F"), needle] => (*flag, *needle),
-        [needle] if tail => ("", *needle),
+        [needle] | ["-N", needle] => {
+            // A plain CLI head on a small file uses less memory without a 128 KiB scan buffer.
+            if !crate::EMBEDDED
+                && !crate::SESSION
+                && !tail
+                && cut.is_none()
+                && std::fs::metadata(path).ok()?.len() < 128 << 10
+            {
+                return None;
+            }
+            ("", *needle)
+        }
         _ => return None,
     };
     if !needle.is_ascii() || needle.len() > 128 || needle.contains('\r') {
@@ -1268,7 +1279,7 @@ pub(crate) fn rg_preview(
     // For a few alternatives, separate vector searches rule out whole blocks.
     // Only split confirmed literal choices. Regex literals come from the parser.
     let mut literals = Vec::new();
-    if tail && start == 0 && meta.len() >= 1 << 20 {
+    if start == 0 && meta.len() >= 1 << 20 {
         match &matcher {
             Matcher::Choices(ac) if ac.patterns_len() <= 4 && ac.min_pattern_len() >= 2 => {
                 literals.extend(needle.split('|').map(Finder::new));
@@ -1277,6 +1288,14 @@ pub(crate) fn rg_preview(
             _ => {}
         }
     }
+    let absent = |rows: &[u8]| {
+        if literals.is_empty() {
+            // A forward search already uses this matcher to find the first hit.
+            tail && matcher.absent(rows)
+        } else {
+            literals.iter().all(|f| f.find(rows).is_none())
+        }
+    };
     let mut last = LastHits::default();
     let mut input = (&file).take(meta.len());
     let mut first = true;
@@ -1346,24 +1365,15 @@ pub(crate) fn rg_preview(
         {
             return Ok(false);
         }
-        if tail {
+        // A retained prefix may no longer contain the text that matched.
+        let skipped = skip.get() != 0 || (hit.is_none() && rows.len() >= 4096 && absent(rows));
+        if tail || skipped {
             if matches!(mode, Mode::Number) {
                 index += records_in_chunk(rows);
             }
-            if skip.get() != 0 {
-                return Ok(true);
+            if !skipped {
+                last.retain(rows, index, hit, &matcher, limit, prefix);
             }
-            if hit.is_none() && rows.len() >= 4096 {
-                let absent = if literals.is_empty() {
-                    matcher.absent(rows)
-                } else {
-                    literals.iter().all(|f| f.find(rows).is_none())
-                };
-                if absent {
-                    return Ok(true);
-                }
-            }
-            last.retain(rows, index, hit, &matcher, limit, prefix);
             return Ok(true);
         }
         if let Some(found) = hit {
@@ -1382,7 +1392,7 @@ pub(crate) fn rg_preview(
             left -= 1;
         }
         remaining.set(left);
-        if left != 0 {
+        if left != 0 && matches!(mode, Mode::Number) {
             index += records_in_chunk(rows);
         }
         Ok(true)
@@ -1404,6 +1414,33 @@ pub(crate) fn rg_preview(
             )
         }
         _ => None,
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn sparse_first_hits_keep_split_matches_and_line_numbers() {
+    let mut data = b"skip\n".repeat(200_000);
+    // Split "warning" across reads, beyond the retained prefix.
+    data.resize((1 << 20) - 3, b'x');
+    data.extend_from_slice(b"warning\nxerror\nerror\n");
+    data.extend_from_slice(&[b'\n'; 4096]);
+    let mut file = tempfile::NamedTempFile::new_in(".").unwrap();
+    file.write_all(&data).unwrap();
+    let path = file.path().file_name().unwrap().to_str().unwrap();
+    let cut = Some(RgCut {
+        width: 12,
+        bytes: true,
+        check_rest: false,
+    });
+    for (flag, pattern, expected) in [
+        ("-n", "warning|error", "200001:xxxxx\n200002:xerro\n"),
+        ("-N", "warning$|^error$", "xxxxxxxxxxxx\nerror\n"),
+    ] {
+        let mut out = Vec::new();
+        let status = rg_preview(&[flag, pattern], path, RgHits::First(2), cut, &mut out);
+        assert_eq!(status.unwrap().unwrap(), 0);
+        assert_eq!(out, expected.as_bytes());
     }
 }
 

@@ -362,6 +362,35 @@ For `hits` each row is `x` followed by LF and each program receives `-cF x FILE`
 
 The runner uses the same shuffling method, client barrier and units as the preview benchmark below. With `--rg-count --native`, both builds have the same ripgrep on PATH. This includes the cost of an occasional fallback by the old build when concurrent macOS lookups of `/dev/fd/1` fail. Omit `--native` to test with only `/usr/bin:/bin` on PATH. A missing fallback program or any wrong answer fails the run.
 
+## First five hits without line numbers
+
+Use `LC_ALL=C jutils batch rg 'needle|other' log :: head -5` when only the text matters. The reader keeps the five matches and still checks the remaining bytes for binary data. The direct `-m 5` controls can stop reading earlier. For the cost of starting JBash and repeating the search, see the [shell benchmark](https://github.com/JudeMurphy/JBash/blob/main/bench/README.md#unnumbered-searches).
+
+On an M3 Ultra, each client started a fresh process to read the same 8 MiB file. Medians below are milliseconds until the last client finished, over 17 rounds in randomized order. Values show JUtils `5dbd3e6` → this version. The 64-byte rows are returned whole. The 512-byte rows use `:: cut -c1-200 :: head -5`. The first four rows use the C locale. The last two put the only five matches at EOF in a UTF-8 locale.
+
+| Input | 1 client | 10 clients | 30 clients | Fastest external command, 1 client |
+|---|---:|---:|---:|---:|
+| 64 B, warm | 3.43 → 3.05 | 6.10 → 4.51 | 12.33 → 9.95 | macOS awk 1.76 |
+| 64 B, cold | 4.33 → 4.09 | 7.65 → 6.01 | 15.05 → 14.29 | macOS awk 1.85 |
+| 512 B, warm | 5.88 → 2.84 | 9.86 → 4.72 | 17.57 → 10.16 | macOS awk 1.74 |
+| 512 B, cold | 7.60 → 4.56 | 13.11 → 6.73 | 28.36 → 13.86 | macOS awk 2.28 |
+| 64 B, late | 5.01 → 3.92 | 8.28 → 6.23 | 15.09 → 11.63 | GNU grep 4.03 |
+| 512 B, late | 4.06 → 3.86 | 7.16 → 5.72 | 14.64 → 12.32 | GNU grep + macOS cut 3.84 |
+
+On 512-byte rows with early hits, the new version won 17 of 17 rounds at each width, both warm and cold. Warm single-client median CPU time fell from 5.09 to 2.22 ms and peak memory from 32.94 to 3.34 MiB. At 30 clients it was 33.02 to 3.34 MiB per process. External commands can exit after five hits. The 4 KiB control, 30-client cold 64-byte case and one-client late 512-byte case showed no clear timing gain. On a reused MCP connection, passing `-N` instead of `-n` saved 10 bytes in a five-hit reply with single-digit line numbers.
+
+Use JUtils `5dbd3e6` in `$OLD` and this version in `target/release`. Run from the JUtils root on macOS with ripgrep 16.0.0, mawk 1.3.4 (20261228), GNU grep 3.12 (`ggrep`), GNU cut 9.13 (`gcut`) and uutils cut 0.13.0 (`uu-cut`) on PATH. Each CLI group checks result bytes, stderr and exit status. `--cold` verifies nonresident pages on a disposable file.
+
+```sh
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-head --alternatives --unnumbered --native --large-mib 8 --clients 1 10 30 --rounds 17 --seed 301246
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-head --alternatives --unnumbered --native --large-mib 8 --clients 1 10 30 --rounds 17 --seed 301255 --cold
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-head --alternatives --unnumbered --native --large-mib 8 --clients 1 10 30 --rounds 17 --seed 301253 --late --locale en_US.UTF-8
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut cut-head --row-bytes 512 --alternatives --unnumbered --native --large-mib 8 --clients 1 10 30 --rounds 17 --seed 301247
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut cut-head --row-bytes 512 --alternatives --unnumbered --native --large-mib 8 --clients 1 10 30 --rounds 17 --seed 301256 --cold
+python3 bench/columns.py "$OLD/jutils" target/release/jutils --rg-cut cut-head --row-bytes 512 --alternatives --unnumbered --native --large-mib 8 --clients 1 10 30 --rounds 17 --seed 301254 --late --locale en_US.UTF-8
+python3 -I bench/mcp_preview.py "$OLD/jutils-agent" target/release/jutils-agent --unnumbered --clients 1 10 30 --seed 301257 --rounds 17
+```
+
 ## First five matches
 
 Median milliseconds to finish each group on the 4 MiB fixture, 31 rounds in `en_US.UTF-8`. The optimized preview first shipped in 43f3e69.

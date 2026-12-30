@@ -584,6 +584,19 @@ fn read(
     Some((code.ok()?, out.0))
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn small_unnumbered_head_uses_the_smaller_file_reader() {
+    let mut log = tempfile::NamedTempFile::new().unwrap();
+    log.write_all(b"warning\n").unwrap();
+    let path = log.path().to_str().unwrap();
+    for query in [&["entry|warning"][..], &["-N", "entry|warning"][..]] {
+        let mut out = Vec::new();
+        let result = records::rg_preview(query, path, records::RgHits::First(5), None, &mut out);
+        assert!(result.is_none() && out.is_empty());
+    }
+}
+
 /// `head` ends a search of a folder early, which only running programs can do.
 fn ends_early(parts: &[&[&str]]) -> bool {
     let (tool, args) = (parts[0][0], &parts[0][1..]);

@@ -62,6 +62,11 @@ async def run(args, root):
                                 block = miss * 4096
                     wanted = b"".join(f"{i}:".encode() + row for i in range(1, lines + 1, step)[-5:])
                     methods = ["before", "after"]
+                elif args.unnumbered:
+                    first = [f"needle{i}".encode() + row[7:] for i in range(1, 6)]
+                    Path(root, name).write_bytes(b"".join(first) + row * (lines - 5))
+                    wanted = b"".join(f"{i}:".encode() + hit for i, hit in enumerate(first, 1))
+                    methods = ["before", "after", "unnumbered"]
                 elif args.columns or args.search_columns:
                     # Same input sizes as the other modes, with wider lines.
                     length = {64: 256, 2048: 8192, 65536: 32768}[lines]
@@ -96,6 +101,10 @@ async def run(args, root):
                         if args.large_tail:
                             reads = [["preview", "rg", "200", "-n", "tail", "5", "needle|other", name]]
                             expected = [dict(status=0, out=wanted.decode())]
+                        elif args.unnumbered:
+                            plain = method == "unnumbered"
+                            reads = [["rg", "-N" if plain else "-n", "-m", "5", "needle|other", name]]
+                            expected = [dict(status=0, out=(b"".join(first) if plain else wanted).decode())]
                         elif args.search_columns:
                             query = ["rg", "-n", "-m", "5", "x|other", name]
                             reads = [["preview", "rg", "200", *query[1:]]] if limited else [query]
@@ -117,7 +126,7 @@ async def run(args, root):
                             expected = [dict(status=0, out=(wanted if limited else all_rows).decode())]
                         wire = message("tools/call", dict(name="jutils_read",
                                        arguments=dict(reads=reads)), request_id)
-                        clients = agents["after" if method in ("preview", "alternatives") else method.removeprefix("short-")]
+                        clients = agents["after" if method in ("preview", "alternatives", "unnumbered") else method.removeprefix("short-")]
                         start = time.perf_counter_ns()
                         for proc in clients:
                             proc.stdin.write(wire)
@@ -148,6 +157,7 @@ if __name__ == "__main__":
     mode.add_argument("--large-tail", choices=("dense", "sparse", "early"),
                       help="same last-five query on 128 MiB with all, every 4096th or just the first row matching")
     mode.add_argument("--bounded", action="store_true", help="compare five hits with -nF and the new -n pattern")
+    mode.add_argument("--unnumbered", action="store_true", help="compare five regex hits with and without numbers")
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 10, 30])
     parser.add_argument("--locale", choices=["C", "en_US.UTF-8"], default="en_US.UTF-8")
