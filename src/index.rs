@@ -6,7 +6,7 @@ use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
 use std::{
     ffi::OsStr,
     fs::{File, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         unix::{

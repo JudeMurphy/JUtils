@@ -1,42 +1,7 @@
-//! Private to one Index. The last search and last syntax query have separate budgets.
+//! Private to one Index. Keeps what the last syntax query read.
 use super::*;
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, mpsc},
-    thread,
-};
-
-type Job = Box<dyn FnOnce(&mut Vec<u8>) + Send>;
-#[derive(Default)]
-pub(super) struct Pool(Vec<(mpsc::Sender<Job>, thread::JoinHandle<()>)>);
-
-impl Pool {
-    fn grow(&mut self, width: usize) -> io::Result<()> {
-        while self.0.len() < width {
-            let (tx, rx) = mpsc::channel::<Job>();
-            let handle = thread::Builder::new()
-                .name("jutils-read".into())
-                .spawn(move || {
-                    let mut buf = Vec::new();
-                    for job in rx {
-                        job(&mut buf);
-                    }
-                })?;
-            self.0.push((tx, handle));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        // JCore can be unloaded as soon as its last handle closes.
-        for (sender, worker) in self.0.drain(..) {
-            drop(sender);
-            let _ = worker.join();
-        }
-    }
-}
+use crate::crowd::{Files, Turns};
+use std::{collections::HashMap, ops::ControlFlow};
 
 // Build the trigram filter only when the task asks a second, different question.
 // A missing bit proves absence. A collision always falls back to exact search.
@@ -121,7 +86,7 @@ fn check<T: Default>(
     Ok(Ok((
         Entry {
             grams: None,
-            bytes: std::mem::take(buf),
+            bytes: buf.to_vec(),
             result,
             cost,
         },
@@ -129,15 +94,14 @@ fn check<T: Default>(
     )))
 }
 
-impl<T: Default + Send + 'static> Memo<T> {
+impl<T: Default + Send> Memo<T> {
     pub(super) fn scan(
         &mut self,
-        pool: &mut Pool,
         root: &str,
         terms: &[&str],
         paths: &[PathBuf],
-        readers: usize,
-        visit: impl Fn(&Path, &[u8]) -> io::Result<(T, usize)> + Sync + Send + 'static,
+        turns: &Turns,
+        visit: impl Fn(&Path, &[u8]) -> io::Result<(T, usize)> + Sync,
         mut emit: impl FnMut(&Path, Result<(&T, &[u8]), &'static str>) -> io::Result<()>,
     ) -> io::Result<(usize, usize)> {
         let mut old = std::mem::take(&mut self.files);
@@ -147,7 +111,7 @@ impl<T: Default + Send + 'static> Memo<T> {
         }
         let changed_terms = if self.terms != terms {
             self.terms = terms.iter().map(|s| s.to_string()).collect();
-            Some(Arc::new(self.terms.clone()))
+            Some(self.terms.clone())
         } else {
             None
         };
@@ -177,73 +141,34 @@ impl<T: Default + Send + 'static> Memo<T> {
             }
             Ok(())
         };
-        let width = readers.min(thread::available_parallelism().map_or(1, usize::from));
-        if paths.len() < 64 || width <= 1 {
-            let mut buf = Vec::new();
-            for p in paths {
-                accept(
-                    p,
-                    check(
-                        p,
-                        old.remove(p),
-                        changed_terms.as_deref().map(Vec::as_slice),
-                        &mut buf,
-                        &visit,
-                    ),
-                )?;
-            }
-        } else {
-            pool.grow(width)?;
-            let visit = Arc::new(visit);
-            let mut pending = VecDeque::new();
-            // One group per worker plus a bounded lookahead. Emit in listing order.
-            fn drain<T>(
-                (group, rx): (&[PathBuf], mpsc::Receiver<Vec<Checked<T>>>),
-            ) -> io::Result<impl Iterator<Item = (&PathBuf, Checked<T>)>> {
-                Ok(group.iter().zip(rx.recv().map_err(io::Error::other)?))
-            }
-            let mut result = Ok(());
-            for (i, group) in paths.chunks(project::GROUP / 2).enumerate() {
-                if pending.len() == width * 2 {
-                    for (p, row) in drain(pending.pop_front().unwrap())? {
-                        result = result.and_then(|()| accept(p, row));
-                    }
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                let items: Vec<_> = group.iter().map(|p| (p.clone(), old.remove(p))).collect();
-                let (tx, rx) = mpsc::channel();
-                let visit = visit.clone();
-                let keys = changed_terms.clone();
-                pool.0[i % width]
-                    .0
-                    .send(Box::new(move |buf| {
-                        let rows = items
-                            .into_iter()
-                            .map(|(p, prior)| {
-                                check(&p, prior, keys.as_deref().map(Vec::as_slice), buf, &*visit)
-                            })
-                            .collect();
-                        let _ = tx.send(rows);
-                    }))
-                    .map_err(|_| io::Error::other("project reader stopped"))?;
-                pending.push_back((group, rx));
-            }
-            // No worker may keep reading after an error returns control to the host.
-            for batch in pending {
-                for (p, row) in drain(batch)? {
-                    result = result.and_then(|()| accept(p, row));
-                }
-            }
-            result?;
+        let mut files = Files::new();
+        for path in paths {
+            files.push((path, Mutex::new(old.remove(path))));
+        }
+        let end = files.read(
+            turns,
+            |(path, old), buf| {
+                let old = old.lock().unwrap().take();
+                check(path, old, changed_terms.as_deref(), buf, &visit)
+            },
+            |row| match row {
+                Ok(Ok((entry, _))) => entry.bytes.capacity() + entry.cost + 1,
+                _ => 1,
+            },
+            |i, row| {
+                let done = row.map_or(Ok(()), |row| accept(files.all[i].0, row));
+                done.map_or_else(ControlFlow::Break, ControlFlow::Continue)
+            },
+        );
+        if let ControlFlow::Break(e) = end {
+            return Err(e);
         }
         Ok((reused, rescanned))
     }
 }
 
 #[test]
-fn readers_stay_warm_and_rescan_only_changed_files() {
+fn only_changed_files_are_searched_again() {
     use std::fs;
     let dir = tempfile::tempdir_in("target").unwrap();
     let paths: Vec<_> = (0..65)
@@ -253,18 +178,15 @@ fn readers_stay_warm_and_rescan_only_changed_files() {
             p
         })
         .collect();
-    let mut pool = Pool::default();
     let mut memo = Memo::default();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut scan = |pool: &mut Pool, q: &str| {
-        let calls = calls.clone();
+    let calls = AtomicUsize::new(0);
+    let mut scan = |q: &str| {
         memo.scan(
-            pool,
             ".",
             &[q],
             &paths,
-            3,
-            move |_, bytes| {
+            &Turns::new(),
+            |_, bytes| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok((bytes[3], 1))
             },
@@ -276,20 +198,14 @@ fn readers_stay_warm_and_rescan_only_changed_files() {
         )
         .unwrap()
     };
-    assert_eq!(scan(&mut pool, "a"), (0, 65));
-    let ids = |pool: &Pool| pool.0.iter().map(|w| w.1.thread().id()).collect::<Vec<_>>();
-    let first = ids(&pool);
-    if thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
-        assert!(!first.is_empty());
-    }
-    assert_eq!(scan(&mut pool, "a"), (65, 0));
+    assert_eq!(scan("a"), (0, 65));
+    assert_eq!(scan("a"), (65, 0));
     let stamp = fs::metadata(&paths[3]).unwrap().modified().unwrap();
     fs::write(&paths[3], "fn other() {}\n").unwrap();
     File::open(&paths[3]).unwrap().set_modified(stamp).unwrap();
-    assert_eq!(scan(&mut pool, "a"), (64, 1));
+    assert_eq!(scan("a"), (64, 1));
     assert_eq!(calls.load(Ordering::Relaxed), 66);
-    assert_eq!(scan(&mut pool, "b"), (0, 65));
-    assert_eq!(ids(&pool), first);
+    assert_eq!(scan("b"), (0, 65));
 }
 
 #[test]

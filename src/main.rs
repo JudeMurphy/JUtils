@@ -9,6 +9,8 @@ const EMBEDDED: bool = false;
 static READ_ABI: u8 = 1;
 mod alternatives;
 mod collate;
+#[cfg(target_os = "macos")]
+mod crowd;
 mod diff;
 mod files;
 #[cfg(target_os = "macos")]
@@ -141,54 +143,18 @@ fn execute(command: &mut Command) -> ExitCode {
 
 #[cfg(target_os = "macos")]
 mod recursive {
+    use crate::crowd::{Files, List, SMALL, Turns};
     use crate::named::{Output, choose};
     use crate::tree::{Matcher, Request};
     use memchr::{memchr, memchr_iter, memrchr};
     use std::fs::{self, OpenOptions};
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, Write};
+    use std::ops::ControlFlow;
     use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
-    use std::sync::{Condvar, Mutex};
     const FILE_LIMIT: usize = 2 << 20;
     // Results held back while a later path can still send the search to BSD grep.
     const STAGED: usize = 16 << 20;
-
-    const WINDOW: usize = 128;
-
-    fn claim(next: usize, head: usize, end: usize) -> std::ops::Range<usize> {
-        next..(next + 8).min(head + WINDOW).min(end)
-    }
-
-    #[test]
-    fn sparse_search_shares_work_without_reading_past_the_window() {
-        let mut start = 0;
-        let mut claims = 0;
-        while start < 4096 {
-            let group = claim(start, start, 4096);
-            assert!(!group.is_empty());
-            start = group.end;
-            claims += 1;
-        }
-        assert_eq!(claims, 512);
-        assert_eq!(claim(130, 4, 400), 130..132);
-        assert_eq!(claim(132, 4, 400), 132..132);
-        assert_eq!(claim(400, 399, 401), 400..401);
-    }
-
-    fn readers(count: usize) -> usize {
-        count
-            .div_ceil(64)
-            .clamp(1, if count >= 1024 { 6 } else { 4 })
-    }
-
-    #[test]
-    fn recursive_readers_keep_the_original_scanner_width() {
-        assert_eq!(readers(1), 1);
-        assert_eq!(readers(200), 4);
-        assert_eq!(readers(3000), 6);
-        assert_eq!(readers(30_000), 6);
-        assert_eq!(readers(100_000), 6);
-    }
 
     pub(super) fn sigpipe_blocked() -> bool {
         let mut mask = 0;
@@ -215,14 +181,17 @@ mod recursive {
         fs::create_dir(&path).unwrap();
         let args = ["-rnF", "needle", "root"];
         let request = Request::new(&args, false).unwrap();
-        assert_eq!(walk(&path, &request, &mut Vec::new(), 1), Some(()));
+        assert!(list((path.clone(), 1), &request).is_some());
         fs::rename(&path, dir.path().join("other")).unwrap();
         std::os::unix::fs::symlink("other", &path).unwrap();
-        assert_eq!(walk(&path, &request, &mut Vec::new(), 1), None);
+        assert!(list((path, 1), &request).is_none());
     }
 
-    // BSD grep visits each directory in readdir order, descending immediately.
-    fn walk(root: &Path, only: &Request, paths: &mut Vec<PathBuf>, depth: usize) -> Option<()> {
+    /// One folder in readdir order. BSD grep goes into each folder in it at once.
+    fn list(
+        (root, depth): (PathBuf, usize),
+        only: &Request,
+    ) -> Option<List<(PathBuf, usize), PathBuf>> {
         if depth > 128 {
             return None;
         }
@@ -231,6 +200,10 @@ mod recursive {
 
         let dir = CString::new(root.as_os_str().as_bytes()).ok()?;
         let mut folder = crate::folders::Folder::open(&dir, libc::O_NOFOLLOW, Vec::new(), 0)?;
+        if crate::files::on_devfs(&folder.metadata()?)? {
+            return None;
+        }
+        let mut list = List::default();
         while let Some((name, kind)) = folder.next()? {
             let name = name.to_bytes();
             if matches!(name, b"." | b"..")
@@ -240,28 +213,19 @@ mod recursive {
                 continue;
             }
             let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + name.len());
-            path.push(root);
+            path.push(&root);
             path.push(OsStr::from_bytes(name));
-            if kind == libc::DT_DIR {
-                let meta = fs::symlink_metadata(&path).ok()?;
-                if !meta.is_dir() || crate::files::on_devfs(&meta)? {
-                    return None;
+            let bytes = path.as_os_str().as_encoded_bytes();
+            match kind {
+                libc::DT_DIR if only.wants_folder(bytes) => {
+                    list.folders.push((list.files.len(), (path, depth + 1)));
                 }
-                if only.wants_folder(path.as_os_str().as_encoded_bytes()) {
-                    walk(&path, only, paths, depth + 1)?;
-                }
-            } else if kind == libc::DT_REG {
-                if only.wants_file(path.as_os_str().as_encoded_bytes()) {
-                    if paths.len() == 100_000 {
-                        return None;
-                    }
-                    paths.push(path);
-                }
-            } else {
-                return None;
+                libc::DT_REG if only.wants_file(bytes) => list.files.push(path),
+                libc::DT_DIR | libc::DT_REG => {}
+                _ => return None,
             }
         }
-        Some(())
+        Some(list)
     }
 
     const SEPARATOR: &[u8] = b"--\n";
@@ -314,17 +278,32 @@ mod recursive {
 
         fn file(&self, path: &Path, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
             let mut f = self.open(path)?;
-            let meta = f.metadata().ok()?;
-            if self
-                .destination
-                .is_some_and(|dst| dst.dev() == meta.dev() && dst.ino() == meta.ino())
-            {
-                return None;
+            if buf.len() < SMALL {
+                buf.resize(SMALL, 0);
             }
-            if !meta.is_file() || meta.len() > 64 << 20 {
-                return None;
+            // One read shows a file as it was at one moment. A longer one is checked at the end.
+            let small = f.read(&mut buf[..SMALL]).ok().filter(|&n| n < SMALL);
+            let mut meta = None;
+            if small.is_none() || self.destination.is_some() {
+                let now = f.metadata().ok()?;
+                if self
+                    .destination
+                    .is_some_and(|dst| dst.dev() == now.dev() && dst.ino() == now.ino())
+                    || !now.is_file()
+                    || now.len() > 64 << 20
+                {
+                    return None;
+                }
+                meta = Some(now);
             }
-            let n = meta.len() as usize;
+            let n = small.or(meta.as_ref().map(|meta| meta.len() as usize))?;
+            if small.is_none() {
+                f.rewind().ok()?;
+            }
+            let unchanged = |f: &fs::File| {
+                small.is_some()
+                    || (meta.as_ref()).is_some_and(|meta| crate::diff::unchanged(f, meta))
+            };
             let mut matcher = &self.request.matcher;
             let bytes = self.request.bytes.as_ref().unwrap_or(matcher);
             let mut utf8 = self.utf8;
@@ -341,7 +320,7 @@ mod recursive {
             let context = request.before + request.after > 0 && !self.list;
             if (utf8 || context || matches!(matcher, Matcher::Text(_, true))) && n > FILE_LIMIT {
                 let lacks = self.lacks(&mut f, n, buf)?;
-                return (lacks && crate::diff::unchanged(&f, &meta)).then(Vec::new);
+                return (lacks && unchanged(&f)).then(Vec::new);
             }
             let size = n.min(FILE_LIMIT);
             if buf.len() < size {
@@ -357,7 +336,9 @@ mod recursive {
             let mut partial = false;
             'blocks: while remaining > 0 {
                 let take = remaining.min(size - carry);
-                f.read_exact(&mut data[carry..carry + take]).ok()?;
+                if small.is_none() {
+                    f.read_exact(&mut data[carry..carry + take]).ok()?;
+                }
                 if remaining == n {
                     binary = memchr(0, &data[..size.min(BINARY)]).is_some();
                     if utf8 {
@@ -465,10 +446,7 @@ mod recursive {
                     partial = false;
                 }
             }
-            if !crate::diff::unchanged(&f, &meta) {
-                return None;
-            }
-            Some(out)
+            unchanged(&f).then_some(out)
         }
     }
 
@@ -524,28 +502,26 @@ mod recursive {
         utf8: bool,
     ) -> crate::files::Outcome {
         let request = Request::new(args, utf8)?;
-        let mut paths = Vec::new();
-        // A nonblocking descriptor lock needs no side file and dies with the process.
-        let mut admission = None;
+        let mut files = Files::new();
+        let turns = Turns::new();
         for root in &request.roots {
             let meta = fs::symlink_metadata(root).ok()?;
             if crate::files::on_devfs(&meta)? {
                 return None;
             }
             if meta.is_dir() {
-                if admission.is_none() {
-                    admission = Some(fs::File::open(std::env::current_exe().ok()?).ok()?);
-                }
                 if request.wants_folder(root.as_bytes()) {
-                    walk(Path::new(root), &request, &mut paths, 0)?;
+                    let root = (PathBuf::from(root), 0);
+                    files.walk(root, &turns, 100_000, |folder| list(folder, &request))?;
                 }
             } else if !meta.is_file() {
                 return None;
             } else if request.wants_file(root.as_bytes()) {
                 // Recursive grep prints the path even for one explicit file.
-                paths.push(PathBuf::from(root));
+                files.push(PathBuf::from(root));
             }
         }
+        let paths = &files.all;
         // The whole UTF-8 file is validated before the first hit. On the
         // verified null device only the per-file status needs to be retained.
         let discard = utf8 && destination.is_some_and(|(dst, _)| super::is_dev_null(dst));
@@ -576,11 +552,6 @@ mod recursive {
                     })
             })
         };
-        // While another process searches a tree with several readers, one has to do here.
-        let alone = admission
-            .as_ref()
-            .is_none_or(|lock: &fs::File| lock.try_lock().is_ok());
-        let jobs = if alone { readers(paths.len()) } else { 1 };
         let mut status = 1;
         // UTF-8 results and files stay private until every path is safe.
         let mut private = utf8 || destination.is_some();
@@ -698,124 +669,30 @@ mod recursive {
                 }
                 Some(Ok(status))
             };
-        if jobs == 1 {
-            let mut buf = Vec::new();
-            let mut code = 1;
-            for (i, path) in paths.iter().enumerate() {
-                match emit(i, search.file(path, &mut buf), out)? {
-                    Ok(c) => code = c,
-                    Err(e) => return Some(Err(e)),
+        let mut code = 1;
+        let flow = files.read(
+            &turns,
+            |path, buf| search.file(path, buf),
+            |found| found.as_ref().map_or(1, Vec::capacity),
+            |i, found| {
+                let step = match found {
+                    Some(found) => emit(i, found, out),
+                    // Show what is there before waiting for the next file.
+                    None => Some(out.flush().map(|()| code)),
+                };
+                match step {
+                    Some(Ok(status)) => {
+                        code = status;
+                        ControlFlow::Continue(())
+                    }
+                    end => ControlFlow::Break(end),
                 }
-            }
-            return Some(Ok(code));
+            },
+        );
+        match flow {
+            ControlFlow::Continue(()) => Some(Ok(code)),
+            ControlFlow::Break(end) => end,
         }
-
-        // Reserve at most one input and one pending output per worker in addition
-        // to the shared byte budget. A slow first file cannot block its own slot.
-
-        #[derive(Default)]
-        struct Queue {
-            next: usize,
-            head: usize,
-            bytes: usize,
-            stopped: bool,
-            // A completion covers zero or more misses and one final file.
-            slots: Vec<Option<(usize, Option<Vec<u8>>)>>,
-        }
-        impl Queue {
-            fn full(&self) -> bool {
-                self.next - self.head >= WINDOW || self.bytes >= FILE_LIMIT
-            }
-        }
-        let queue = Mutex::new(Queue {
-            slots: vec![None; WINDOW],
-            ..Queue::default()
-        });
-        let space = Condvar::new();
-        let ready = Condvar::new();
-        let read = || {
-            let mut buf = Vec::new();
-            let mut q = queue.lock().unwrap();
-            loop {
-                q = space
-                    .wait_while(q, |q| !q.stopped && q.next < paths.len() && q.full())
-                    .unwrap();
-                if q.stopped || q.next >= paths.len() {
-                    return;
-                }
-                let group = claim(q.next, q.head, paths.len());
-                let mut start = group.start;
-                let end = group.end;
-                q.next = end;
-                drop(q);
-                for i in group {
-                    let result = search.file(&paths[i], &mut buf);
-                    // Publish hits and fallbacks immediately. Consecutive misses
-                    // need only one hand-off, even when they finish out of order.
-                    if i + 1 < end && result.as_ref().is_some_and(Vec::is_empty) {
-                        continue;
-                    }
-                    let mut queue = queue.lock().unwrap();
-                    while !queue.stopped && queue.bytes >= FILE_LIMIT && queue.head != start {
-                        queue = space.wait(queue).unwrap();
-                    }
-                    if queue.stopped {
-                        return;
-                    }
-                    queue.bytes += result.as_ref().map_or(0, Vec::capacity);
-                    queue.slots[start % WINDOW] = Some((i, result));
-                    if queue.head == start {
-                        ready.notify_one();
-                    }
-                    start = i + 1;
-                }
-                q = queue.lock().unwrap();
-            }
-        };
-        std::thread::scope(|scope| {
-            let mut consume = || {
-                for _ in 0..jobs {
-                    std::thread::Builder::new().spawn_scoped(scope, read).ok()?;
-                }
-                let mut code = 1;
-                let mut next = 0;
-                while next < paths.len() {
-                    let (i, result) = {
-                        let mut q = queue.lock().unwrap();
-                        if q.slots[next % WINDOW].is_none() {
-                            drop(q);
-                            // Show what is there before waiting for the next file.
-                            if let Err(e) = out.flush() {
-                                return Some(Err(e));
-                            }
-                            q = ready
-                                .wait_while(queue.lock().unwrap(), |q| {
-                                    q.slots[next % WINDOW].is_none()
-                                })
-                                .unwrap();
-                        }
-                        let (i, result) = q.slots[next % WINDOW].take().unwrap();
-                        let full = q.full();
-                        q.bytes -= result.as_ref().map_or(0, Vec::capacity);
-                        next = i + 1;
-                        q.head = next;
-                        if full {
-                            space.notify_all();
-                        }
-                        (i, result)
-                    };
-                    match emit(i, result, out)? {
-                        Ok(c) => code = c,
-                        Err(e) => return Some(Err(e)),
-                    }
-                }
-                Some(Ok(code))
-            };
-            let status = consume();
-            queue.lock().unwrap().stopped = true;
-            space.notify_all();
-            status
-        })
     }
 }
 
@@ -1700,7 +1577,7 @@ fn recursive_output_precedes_the_end_of_the_read_window() {
     let _guard = RECURSIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for i in 0..130 {
+    for i in 0..crowd::WINDOW + 2 {
         std::fs::File::create(root.join(i.to_string())).unwrap();
     }
     let mut entries = std::fs::read_dir(&root).unwrap();

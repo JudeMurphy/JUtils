@@ -1,4 +1,5 @@
-//! Folder searches against ripgrep itself. Without ripgrep on PATH there is nothing to compare.
+//! Folder searches against ripgrep itself and against macOS grep. Without ripgrep on PATH
+//! there is nothing to compare its form with.
 #![cfg(target_os = "macos")]
 use std::{
     fs,
@@ -167,7 +168,8 @@ fn tree(root: &Path, pick: &mut Random) -> (Vec<PathBuf>, Vec<PathBuf>) {
     for _ in 0..4 + pick.below(24) {
         let name = pick.of(NAMES).to_owned() + pick.of(&["", "1", "2.ts"]);
         let path = folders[pick.below(folders.len())].join(name);
-        if path.exists() {
+        // Also nothing through a link, which can point to itself.
+        if path.symlink_metadata().is_ok() {
             continue;
         }
         let lines: Vec<_> = (0..pick.below(9)).map(|_| pick.of(LINES)).collect();
@@ -335,6 +337,103 @@ fn folder_searches_answer_like_ripgrep() {
         }
     }
     assert!(own * 2 > all, "{own} of {all}");
+}
+
+/// `JUTILS_CASES=2000 JUTILS_SEED=7` for the long comparison.
+#[test]
+fn recursive_searches_answer_like_macos_grep() {
+    let number = |name, other| std::env::var(name).map_or(other, |v| v.parse().unwrap());
+    let cases = number("JUTILS_CASES", 25);
+    let mut pick = Random(number("JUTILS_SEED", 5));
+    for case in 0..cases {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join("work");
+        fs::create_dir(&root).unwrap();
+        let (mut folders, _) = tree(&root, &mut pick);
+        // JUtils leaves out private names, macOS grep does not.
+        for folder in &folders {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if name.to_str().unwrap().starts_with(".env") || name == ".git" {
+                    let path = entry.path();
+                    let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
+                }
+            }
+        }
+        folders.retain(|folder| folder.is_dir());
+        // Enough files for several threads, and sizes around the first read.
+        for i in 0..pick.of(&[0, 0, 0, 200]) {
+            let path = folders[pick.below(folders.len())].join(format!("m{i}"));
+            fs::write(path, pick.of(LINES)).unwrap();
+        }
+        for size in [65_535, 65_536, 65_537] {
+            if pick.below(4) == 0 {
+                let mut text = b"nothing\n".repeat(size / 8 + 1);
+                text.truncate(size - 4);
+                text.extend(pick.of(&[&b"\nfoo"[..], b"foo\n", b"\0foo", b"\xffoo\n"]));
+                let path = folders[pick.below(folders.len())].join(size.to_string());
+                fs::write(path, text).unwrap();
+            }
+        }
+        for _ in 0..4 {
+            let at = &folders[pick.below(folders.len())];
+            let mut args = vec!["-r".to_owned()];
+            for option in [
+                "-n",
+                "-l",
+                "-h",
+                "-i",
+                "-x",
+                "-I",
+                "-F",
+                "-E",
+                "-A1",
+                "-C2",
+                "-R",
+                "--include=*.ts",
+                "--exclude=m1*",
+                "--exclude-dir=lib",
+                "-ebar",
+            ] {
+                if pick.below(if option == "-n" { 2 } else { 9 }) == 0 {
+                    args.push(option.to_owned());
+                }
+            }
+            args.extend(["-e".to_owned(), pick.of(PATTERNS).to_owned()]);
+            for _ in 0..pick.of(&[0, 1, 1, 2]) {
+                let path = &folders[pick.below(folders.len())];
+                args.push(match path.strip_prefix(at) {
+                    Ok(below) if pick.below(3) > 0 => format!("./{}", below.display()),
+                    _ => path.display().to_string(),
+                });
+            }
+            let locale = pick.of(&["C", "en_US.UTF-8"]);
+            let to_file = pick.below(2) == 0;
+            let answer = |program: &str, first: &[&str]| {
+                let place = home.join("answer");
+                let mut cmd = Command::new(program);
+                cmd.args(first).args(&args).current_dir(at).env_clear();
+                cmd.env("LC_ALL", locale).stdin(Stdio::null());
+                if to_file {
+                    cmd.stdout(fs::File::create(&place).unwrap());
+                }
+                let mut out = cmd.output().unwrap();
+                if to_file {
+                    out.stdout = fs::read(&place).unwrap();
+                }
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                (out.status.code(), text(&out.stdout), text(&out.stderr))
+            };
+            assert_eq!(
+                answer(env!("CARGO_BIN_EXE_jutils"), &["grep"]),
+                answer("/usr/bin/grep", &[]),
+                "case {case} {locale} file {to_file} at {} {args:?} in {}",
+                at.display(),
+                dir.keep().display()
+            );
+        }
+    }
 }
 
 /// Large text goes to another engine, which must not match across lines.

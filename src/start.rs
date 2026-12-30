@@ -46,7 +46,7 @@ jumps! {
         "fclose" "fdopen$DARWIN_EXTSN" "fdopendir" "fnmatch" "fork" "fprintf" "fputc" "fputs"
         "freelocale" "fwrite" "getcwd" "getenv" "gethostname" "getloadavg" "gettimeofday"
         "gmtime_r" "isatty" "killpg" "localtime_r" "memcmp" "memcpy" "memmove" "memset"
-        "memset_pattern16" "newlocale" "opendir" "pause" "posix_spawnp" "raise" "readdir"
+        "memset_pattern16" "nanosleep" "newlocale" "opendir" "pause" "posix_spawnp" "raise" "readdir"
         "realpath$DARWIN_EXTSN" "recv" "send" "sigaction" "sigaddset" "sigaltstack"
         "sigemptyset" "sigfillset" "sigismember" "signal" "snprintf" "strcoll_l" "strerror"
         "strerror_r" "strftime" "strlen" "strncmp" "sysconf" "tcgetattr" "tcgetpgrp" "tcsetattr"
@@ -80,8 +80,8 @@ jumps! {
         "_Unwind_SetIP";
     "/usr/lib/system/libdyld.dylib":
         "_NSGetExecutablePath" "_dyld_get_image_header" "_dyld_get_image_name"
-        "_dyld_get_image_vmaddr_slide" "_dyld_image_count" "_tlv_atexit" "dlclose" "dlerror"
-        "dlopen_preflight";
+        "_dyld_get_image_vmaddr_slide" "_dyld_image_count" "_tlv_atexit" "dladdr" "dlclose"
+        "dlerror" "dlopen_preflight";
     "/usr/lib/system/libsystem_malloc.dylib":
         "calloc" "free" "malloc" "posix_memalign" "realloc";
     "/usr/lib/system/libdispatch.dylib":

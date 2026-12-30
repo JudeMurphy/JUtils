@@ -402,24 +402,31 @@ fn recursive_closed_pipe_matches_with_or_without_contention() {
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    // Keep the lock independent of other tests running this binary.
-    let bin = root.join("jutils");
-    fs::copy(env!("CARGO_BIN_EXE_jutils"), &bin).unwrap();
+    let bin = env!("CARGO_BIN_EXE_jutils");
     let tree = root.join("tree");
     fs::create_dir(&tree).unwrap();
     for i in 0..65 {
         fs::write(tree.join(i.to_string()), if i == 0 { "hit\n" } else { "" }).unwrap();
     }
-    let lock = fs::File::open(&bin).unwrap();
+    // Large searches take turns with a lock on this file. A stopped one keeps it.
+    let lock = fs::File::open("/usr/bin/grep").unwrap();
     let mut failures = Vec::new();
+    let mut waiting = None;
     for busy in [false, true] {
         if busy {
-            lock.try_lock().unwrap();
+            lock.lock().unwrap();
+            let mut cmd = Command::new(bin);
+            cmd.env("LC_ALL", "C").args(["grep", "-rh", "hit"]);
+            let child = cmd.arg(&tree).stdout(std::process::Stdio::piped()).spawn();
+            waiting = Some(child.unwrap());
         }
-        for mode in ["default", "ignored", "blocked"] {
+        // Each waits half a second for the lock, so one of them is enough.
+        let modes = ["default", "ignored", "blocked"];
+        for mode in &modes[..if busy { 1 } else { 3 }] {
+            let mode = *mode;
             let (reader, writer) = std::io::pipe().unwrap();
             drop(reader);
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::new(bin);
             cmd.env("LC_ALL", "C")
                 .args(["grep", "-r", "hit"])
                 .arg(&tree)
@@ -459,6 +466,49 @@ fn recursive_closed_pipe_matches_with_or_without_contention() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+    let answer = waiting.unwrap().wait_with_output().unwrap();
+    assert_eq!(
+        (answer.status.code(), &*answer.stdout),
+        (Some(0), &b"hit\n"[..])
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn searches_at_the_same_time_answer_like_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..400 {
+        let folder = tmp.path().join(format!("tree/{}/{}", i % 7, i % 23));
+        fs::create_dir_all(&folder).unwrap();
+        let text = if i % 5 == 0 {
+            "hit\nmiss\nhit\n"
+        } else {
+            "miss\n"
+        };
+        fs::write(folder.join(format!("{i}.rs")), text).unwrap();
+    }
+    let start = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jutils"));
+        cmd.args(args).current_dir(tmp.path()).env("LC_ALL", "C");
+        cmd.stdout(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let searches = [
+        &["grep", "-rnF", "hit", "tree"][..],
+        &["rg", "-nF", "hit", "tree"],
+        &["search-many", "--root", "tree", "hit"],
+        &["understand", "--root", "tree", "hit"],
+    ];
+    let alone: Vec<_> = (searches.iter())
+        .map(|args| start(args).wait_with_output().unwrap())
+        .collect();
+    for (answer, lines) in alone.iter().zip([160, 160, 160, 1]) {
+        assert_eq!(answer.stdout.split(|&b| b == b'\n').count() - 1, lines);
+    }
+    let crowd: Vec<_> = (0..24).map(|i| start(searches[i % 4])).collect();
+    for (i, child) in crowd.into_iter().enumerate() {
+        let answer = child.wait_with_output().unwrap();
+        assert!(answer == alone[i % 4], "{:?}", searches[i % 4]);
+    }
 }
 
 #[cfg(target_os = "macos")]

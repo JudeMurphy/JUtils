@@ -1,5 +1,6 @@
 //! Folder searches with the answers of ripgrep, without starting it.
 //! None means that nothing was written and ripgrep itself has to answer.
+use crate::crowd::{THREADS, Turns};
 use crate::files::Outcome;
 use crate::lines::{Bounds, Syntax};
 use crate::named::{Output, choose};
@@ -477,6 +478,12 @@ impl Folder {
         }
     }
 
+    pub(crate) fn metadata(&self) -> Option<std::fs::Metadata> {
+        // SAFETY: the stream keeps its descriptor. This value never closes it.
+        let folder = unsafe { File::from_raw_fd(libc::dirfd(self.stream)) };
+        std::mem::ManuallyDrop::new(folder).metadata().ok()
+    }
+
     fn file(&self, name: &CStr) -> Option<File> {
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: the stream is open for as long as this value lives.
@@ -526,6 +533,7 @@ struct Search<'a> {
     /// Device and number of the file that takes the answer.
     target: Option<(u64, u64)>,
     limit: usize,
+    turns: Turns,
     queue: Mutex<Queue>,
     more: Condvar,
     failed: AtomicBool,
@@ -607,6 +615,7 @@ impl<'a> Search<'a> {
         found: &mut Vec<Found>,
     ) -> Option<()> {
         let name = CString::new(&path[..path.len().max(2) - 1]).ok()?;
+        let turn = self.turns.take();
         let mut folder = Folder::open(&name, libc::O_NOFOLLOW, shown.clone(), root)?;
         let mut present = Present::default();
         let mut entries = Vec::new();
@@ -624,6 +633,7 @@ impl<'a> Search<'a> {
                 _ => {}
             }
         }
+        drop(turn);
         let level = if self.ask.all {
             None
         } else {
@@ -677,12 +687,14 @@ impl<'a> Search<'a> {
         buffer: &mut Vec<u8>,
         found: &mut Vec<Found>,
     ) -> Option<()> {
+        let turn = self.turns.take();
         let mut file = folder.file(name)?;
         if self.is_target(&file)? {
             return Some(());
         }
         let size = read(&mut file, buffer)?;
         drop(file);
+        drop(turn);
         let shown = || [&folder.shown[..], name.to_bytes()].concat();
         if let Some(text) = self.text(&buffer[..size], &shown, false)? {
             self.keep(folder.root, shown(), text, found)?;
@@ -989,8 +1001,9 @@ pub(crate) fn run_with_head(
         limit: if folders.is_empty() {
             1
         } else {
-            cores().min(if crate::stages::rg_threads().is_some() { 5 } else { 6 })
+            cores().min(THREADS)
         },
+        turns: Turns::new(),
         queue: Mutex::default(),
         more: Condvar::new(),
         failed: AtomicBool::new(false),
@@ -1074,6 +1087,7 @@ pub(crate) fn run_with_head(
         search.queue.get_mut().unwrap().tasks = tasks;
         search.queue.get_mut().unwrap().threads = 1;
         std::thread::scope(|scope| search.work(scope));
+        search.turns.pause();
     }
     let nothing = ask.paths.is_empty() && !piped && !ask.files && !search.searched.into_inner();
     if nothing || search.failed.into_inner() {

@@ -4,8 +4,9 @@
 #[path = "ignored.rs"]
 mod ignored;
 use super::*;
+use crate::crowd::{Files, SMALL, Turns};
 use serde_json::json;
-use std::process::Command;
+use std::{ops::ControlFlow, process::Command};
 
 const MAX_FILE: u64 = 2 << 20;
 // /usr/bin/git only looks up one of these, which takes longer than the listing.
@@ -91,16 +92,18 @@ struct Listing {
     skipped: Vec<(String, &'static str)>,
 }
 
-fn paths(root: &str, source: bool) -> io::Result<Listing> {
+fn paths(root: &str, source: bool, turns: &Turns) -> io::Result<Listing> {
     validate_root(root)?;
     open(Path::new(root), true)?;
     let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
     let (base, below) = if explicit { (root, ".") } else { split(root) };
-    let (names, cut) = match ignored::files(base, below, &left_out()) {
+    let (names, cut) = match ignored::files(base, below, &left_out(), turns) {
         Some(got) => got,
         // shortcut: Git does not say which folders `left_out` took, count them when asked for.
-        None => (
-            listed(base, below)?
+        None => {
+            // Others can have the turn while Git works.
+            turns.pause();
+            let names = listed(base, below)?
                 .split(|&b| b == 0)
                 .filter(|s| !s.is_empty())
                 .filter(|s| {
@@ -109,21 +112,21 @@ fn paths(root: &str, source: bool) -> io::Result<Listing> {
                 })
                 .map(|raw| std::str::from_utf8(raw).map(str::to_owned))
                 .collect::<Result<_, _>>()
-                .map_err(|_| io::Error::other("non-UTF8 project path"))?,
-            Vec::new(),
-        ),
+                .map_err(|_| io::Error::other("non-UTF8 project path"))?;
+            (names, Vec::new())
+        }
     };
     let mut paths = Vec::new();
-    let full = |p: &str| match base {
+    let full = |p: String| match base {
         "." => PathBuf::from(p),
         _ => Path::new(base).join(p),
     };
     let mut skipped: Vec<_> = cut
-        .iter()
+        .into_iter()
         .filter(|p| !private(p))
         .map(|p| (format!("{}/", full(p).display()), "tool folder"))
         .collect();
-    for p in &names {
+    for p in names {
         if p.ends_with('/') {
             skipped.push((full(p).display().to_string(), "inner repository"));
             continue;
@@ -134,7 +137,7 @@ fn paths(root: &str, source: bool) -> io::Result<Listing> {
         }
         let ext = p.rsplit('.').next().unwrap_or("");
         if source
-            && !(symbols::supported(p)
+            && !(symbols::supported(&p)
                 || matches!(
                     ext,
                     "vue"
@@ -204,6 +207,29 @@ mod tests {
     }
 
     #[test]
+    fn files_of_every_size_are_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("x");
+        let mut data = b"old".to_vec();
+        for size in [
+            0,
+            1,
+            SMALL - 1,
+            SMALL,
+            SMALL + 1,
+            3 * SMALL,
+            MAX_FILE as usize,
+        ] {
+            let text: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &text).unwrap();
+            assert_eq!(read(&path, &mut data).unwrap(), None);
+            assert!(data == text, "{size}");
+        }
+        std::fs::write(&path, vec![b'x'; MAX_FILE as usize + 1]).unwrap();
+        assert_eq!(read(&path, &mut data).unwrap(), Some("size"));
+    }
+
+    #[test]
     fn private_directories_pruned_in_both_listings() {
         let dir = tempfile::tempdir().unwrap();
         let physical = dir.path().canonicalize().unwrap();
@@ -215,9 +241,14 @@ mod tests {
         }
         std::fs::write(dir.path().join(".gitignore"), "!src/KeYs/\n").unwrap();
         let want = ["src/keys2/a"];
-        assert_eq!(ignored::files(base, "src", &left_out()).unwrap().0, want);
+        assert_eq!(
+            ignored::files(base, "src", &left_out(), &Turns::new())
+                .unwrap()
+                .0,
+            want
+        );
         std::fs::write(dir.path().join(".gitignore"), "a\\ b\n!src/KeYs/\n").unwrap();
-        assert!(ignored::files(base, "src", &left_out()).is_none());
+        assert!(ignored::files(base, "src", &left_out(), &Turns::new()).is_none());
         use std::os::unix::fs::PermissionsExt;
         let private = dir.path().join("src/KeYs");
         let saved = private.metadata().unwrap().permissions();
@@ -230,7 +261,7 @@ mod tests {
     #[test]
     fn ignore_rules_mean_the_same_as_in_git() {
         // JUTILS_CASES=2000 for the long comparison.
-        let cases: usize = std::env::var("JUTILS_CASES").map_or(12, |v| v.parse().unwrap());
+        let cases: usize = std::env::var("JUTILS_CASES").map_or(100, |v| v.parse().unwrap());
         let mut seed = std::env::var("JUTILS_SEED").map_or(3u64, |v| v.parse().unwrap());
         let mut pick = |n: usize| {
             seed = seed
@@ -313,7 +344,8 @@ mod tests {
             for folder in &folders {
                 if pick(3) == 0 {
                     let text: Vec<_> = (0..1 + pick(4)).map(|_| RULES[pick(RULES.len())]).collect();
-                    std::fs::write(folder.join(".gitignore"), text.join("\n")).unwrap();
+                    let name = [".gitignore", ".GitIgnore"][usize::from(pick(3) == 0)];
+                    std::fs::write(folder.join(name), text.join("\n")).unwrap();
                 }
             }
             if pick(20) == 0 {
@@ -325,7 +357,7 @@ mod tests {
                 .strip_prefix(dir.path())
                 .unwrap();
             let root = root.to_str().filter(|r| !r.is_empty()).unwrap_or(".");
-            let Some((mut got, _)) = ignored::files(base, root, &left_out()) else {
+            let Some((mut got, _)) = ignored::files(base, root, &left_out(), &Turns::new()) else {
                 continue;
             };
             own += 1;
@@ -353,6 +385,17 @@ pub(super) fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static s
             return Err(e.into());
         }
     };
+    data.clear();
+    data.reserve(SMALL);
+    // SAFETY: read fills the start of the free room and says how much of it.
+    unsafe {
+        let n = libc::read(file.as_raw_fd(), data.as_mut_ptr().cast(), SMALL);
+        // One read shows a file as it was at one moment. A longer one is checked at the end.
+        if (0..SMALL as isize).contains(&n) {
+            data.set_len(n as usize);
+            return Ok(None);
+        }
+    }
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Ok(Some("special"));
@@ -360,6 +403,7 @@ pub(super) fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static s
     if meta.len() > MAX_FILE {
         return Ok(Some("size"));
     }
+    file.rewind()?;
     // The known size saves the extra reads that look for the end.
     data.resize(meta.len() as usize, 0);
     let mut end = 0;
@@ -410,24 +454,8 @@ pub(super) fn excluded(data: &[u8]) -> Option<&'static str> {
     }
     None
 }
-// One hand-over per file wakes a thread for every small read.
-pub(super) const GROUP: usize = 16;
-
-fn many_readers(files: usize) -> usize {
-    if files >= 1024 { 6 } else { 3 }
-}
-
-#[test]
-fn large_literal_search_shares_work_without_growing_the_queue() {
-    assert_eq!(many_readers(300), 3);
-    assert_eq!(many_readers(4378), 6);
-    assert!(many_readers(4378) * GROUP <= 96);
-}
-
 #[derive(Default)]
 pub(super) struct State {
-    pool: warm::Pool,
-    literals: warm::Memo<Vec<u8>>,
     machine: Option<(Vec<String>, aho_corasick::AhoCorasick)>,
     sources: warm::Memo<Hits>,
 }
@@ -446,7 +474,8 @@ pub(super) fn many(
 ) -> io::Result<u8> {
     let mut hit = false;
     let mut skipped = std::collections::BTreeMap::new();
-    let listing = paths(root, false)?;
+    let turns = Turns::new();
+    let listing = paths(root, false, &turns)?;
     for (_, reason) in &listing.skipped {
         *skipped.entry(*reason).or_insert(0usize) += 1;
     }
@@ -465,47 +494,59 @@ pub(super) fn many(
             .map_err(io::Error::other)?;
         state.machine = Some((keys.iter().map(|k| k.to_string()).collect(), machine));
     }
-    let machine = state.machine.as_ref().unwrap().1.clone();
-    let State { pool, literals, .. } = &mut *state;
-    literals.scan(
-        pool,
-        root,
-        keys,
-        &listing.paths,
-        many_readers(listing.paths.len()),
-        move |path, data| {
-            let mut bytes = Vec::new();
-            if machine.is_match(data) {
-                let doc = Document {
-                    path: path.to_owned(),
-                    data: data.to_vec(),
-                    ..Default::default()
-                };
-                doc.name(true)?;
-                doc.matching_lines(|s| machine.find(s).map(|x| x.start()), &mut bytes)?;
+    let machine = &state.machine.as_ref().unwrap().1;
+    let search = |path: &PathBuf, data: &mut Vec<u8>| -> io::Result<Result<Vec<u8>, _>> {
+        if let Some(reason) = read(path, data)?.or_else(|| excluded(data)) {
+            return Ok(Err(reason));
+        }
+        let mut bytes = Vec::new();
+        if machine.is_match(&*data) {
+            let doc = Document {
+                path: path.to_owned(),
+                data: data.to_vec(),
+                ..Default::default()
+            };
+            doc.name(true)?;
+            doc.matching_lines(|s| machine.find(s).map(|x| x.start()), &mut bytes)?;
+        }
+        Ok(Ok(bytes))
+    };
+    let mut show = |path: &Path, found: Result<Vec<u8>, &'static str>| {
+        let reason = match found {
+            Ok(bytes) => {
+                hit |= !bytes.is_empty();
+                return out.write_all(&bytes);
             }
-            let cost = bytes.capacity();
-            Ok((bytes, cost))
+            Err(reason) => reason,
+        };
+        *skipped.entry(reason).or_insert(0usize) += 1;
+        // Name only text that a reader could expect to find here.
+        match reason {
+            "size" => writeln!(out, "{}:0:skipped (>2 MiB)", path.display()),
+            "generated" => writeln!(out, "{}:0:skipped (generated)", path.display()),
+            _ => Ok(()),
+        }
+    };
+    let mut files = Files::new();
+    for path in listing.paths {
+        files.push(path);
+    }
+    let end = files.read(
+        &turns,
+        search,
+        |found| {
+            found
+                .as_ref()
+                .map_or(1, |found| found.as_ref().map_or(1, Vec::capacity))
         },
-        |path, result| {
-            match result {
-                Ok((bytes, _)) => {
-                    hit |= !bytes.is_empty();
-                    out.write_all(bytes)?;
-                }
-                Err(reason) => {
-                    *skipped.entry(reason).or_insert(0usize) += 1;
-                    // Name only text that a reader could expect to find here.
-                    match reason {
-                        "size" => writeln!(out, "{}:0:skipped (>2 MiB)", path.display())?,
-                        "generated" => writeln!(out, "{}:0:skipped (generated)", path.display())?,
-                        _ => (),
-                    }
-                }
-            }
-            Ok(())
+        |i, found| {
+            let done = found.map_or(Ok(()), |found| show(&files.all[i], found?));
+            done.map_or_else(ControlFlow::Break, ControlFlow::Continue)
         },
-    )?;
+    );
+    if let ControlFlow::Break(e) = end {
+        return Err(e);
+    }
     if !skipped.is_empty() {
         let counts: Vec<_> = skipped
             .iter()
@@ -524,7 +565,8 @@ impl Index {
         changes: &[(String, usize, usize)],
         run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let Listing { paths, skipped } = paths(root, true)?;
+        let turns = Turns::new();
+        let Listing { paths, skipped } = paths(root, true, &turns)?;
         let mut skipped: Vec<_> = skipped
             .into_iter()
             .filter(|(_, reason)| *reason == "inner repository")
@@ -566,14 +608,12 @@ impl Index {
             .2
             .lock()
             .map_err(|_| io::Error::other("index unavailable"))?;
-        let State { pool, sources, .. } = &mut *state;
-        let (reused, rescanned) = sources.scan(
-            pool,
+        let (reused, rescanned) = state.sources.scan(
             root,
             queries,
             &paths,
-            4,
-            move |_, data| {
+            &turns,
+            |_, data| {
                 let mut hits = Hits::default();
                 let mut cost = 0;
                 for (i, _, finder) in &filters {
