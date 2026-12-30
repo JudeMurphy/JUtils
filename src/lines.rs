@@ -376,6 +376,38 @@ impl Parser<'_> {
     }
 }
 
+/// Can this match nothing at all, and does a mark such as `^` decide that? An error where
+/// several ways lead there: macOS follows the first alone, so `(^|\b)foo` is only `^foo`.
+fn empty(ast: &Ast) -> Result<Option<bool>, ()> {
+    Ok(match ast {
+        Ast::Set(_) => None,
+        Ast::Assert(_) => Some(true),
+        Ast::Cat(parts) => {
+            let mut all = Some(false);
+            for part in parts {
+                all = all.zip(empty(part)?).map(|(a, b)| a || b);
+            }
+            all
+        }
+        Ast::Any(parts) => {
+            let mut found = None;
+            for part in parts {
+                found = match (found, empty(part)?) {
+                    (one, None) | (None, one) => one,
+                    (Some(false), Some(false)) => Some(false),
+                    _ => return Err(()),
+                };
+            }
+            found
+        }
+        Ast::Repeat(part, min, _) => match empty(part)? {
+            Some(true) => return Err(()),
+            Some(false) => Some(false),
+            None => (*min == 0).then_some(false),
+        },
+    })
+}
+
 /// Texts of which every match contains at least one, the longest there are.
 fn texts(ast: &Ast, fold: bool) -> Option<Vec<Vec<u8>>> {
     match ast {
@@ -514,7 +546,7 @@ impl Lines {
             } else {
                 p.alternatives()?
             };
-            if p.at != text.len() {
+            if p.at != text.len() || !ripgrep && empty(&ast).is_err() {
                 return None;
             }
             only_ascii |= p.only_ascii || syntax == Syntax::Fixed && fold;
@@ -760,6 +792,34 @@ impl Lines {
             let open = data.last().is_some_and(|&b| b != b'\n');
             return (open && self.end[usize::from(state)]).then_some(data.len());
         }
+    }
+}
+
+/// macOS follows only the first of several ways to match nothing, so it finds no `x foo` with
+/// `(^|\b)foo`.
+#[test]
+fn several_ways_to_match_nothing_are_left_to_macos() {
+    let new = |pattern, syntax| Lines::new(&[pattern], syntax, false, Bounds::Open, false);
+    for pattern in [
+        r"(^|\b)foo",
+        r"(\<)?foo",
+        r"\<|[ab]?",
+        r"$\B|^",
+        r"(a*|$)b",
+        r"x(\b)*",
+    ] {
+        assert!(new(pattern, Syntax::Extended).is_none(), "{pattern}");
+        assert!(new(pattern, Syntax::Ripgrep).is_some(), "{pattern}");
+    }
+    for pattern in [
+        r"(^|[^a-z])foo",
+        r"foo($|\()",
+        r"^ *$",
+        r"a*|b?",
+        r"(\ba|b\b)c",
+        r"^(a|b*)$",
+    ] {
+        assert!(new(pattern, Syntax::Extended).is_some(), "{pattern}");
     }
 }
 
