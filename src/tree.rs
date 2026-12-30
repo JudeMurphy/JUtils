@@ -176,6 +176,7 @@ impl<'a> Request<'a> {
             return None;
         }
         let (mut files, mut folders) = (Vec::new(), Vec::new());
+        let mut colored = false;
         for word in long {
             let (name, value) = word.split_once('=')?;
             // Without a locale of its own this process matches names byte by byte.
@@ -187,7 +188,7 @@ impl<'a> Request<'a> {
                     files.push((Rule::new(value)?, name == "--include"));
                 }
                 "--exclude-dir" => folders.push(Rule::new(value)?),
-                "--color" if value == "never" => {}
+                "--color" if value == "never" => colored = true,
                 _ => return None,
             }
         }
@@ -226,12 +227,18 @@ impl<'a> Request<'a> {
         } else {
             Bounds::Open
         };
-        let matcher = Self::matcher(&patterns, syntax, given('i'), bounds, utf8)?;
         let (mut bytes, mut broken) = (None, None);
+        let matcher = Self::matcher(
+            &patterns,
+            syntax,
+            given('i'),
+            bounds,
+            utf8.then_some(colored),
+        )?;
         if utf8 && matches!(matcher, Matcher::Lines(_)) {
-            bytes = Some(Self::matcher(&patterns, syntax, given('i'), bounds, false)?);
+            bytes = Some(Self::matcher(&patterns, syntax, given('i'), bounds, None)?);
         } else if utf8 {
-            broken = Some(Lines::like_grep(&patterns, syntax, false, bounds)?);
+            broken = Some(Lines::like_grep(&patterns, syntax, false, bounds, colored)?);
         }
         let (before, after) = (context(&short, 'B')?, context(&short, 'A')?);
         let mut single = vec![if given('h') { "-h" } else { "-H" }];
@@ -296,12 +303,13 @@ impl<'a> Request<'a> {
             || self.broken.as_ref().is_some_and(Lines::failed)
     }
 
+    /// `utf8` is there in a UTF-8 locale and says whether the call has a `--color`.
     pub(crate) fn matcher(
         patterns: &[&'a str],
         syntax: Syntax,
         fold: bool,
         bounds: Bounds,
-        utf8: bool,
+        utf8: Option<bool>,
     ) -> Option<Matcher<'a>> {
         if let &[pattern] = patterns
             && !fold
@@ -319,16 +327,17 @@ impl<'a> Request<'a> {
             // For literal alternatives the prefilter already decides the whole match.
             if syntax == Syntax::Ripgrep
                 && pattern.contains('|')
-                && pattern.split('|').all(|s| !s.is_empty() && crate::records::literal(s))
+                && pattern
+                    .split('|')
+                    .all(|s| !s.is_empty() && crate::records::literal(s))
             {
                 let terms = aho_corasick::AhoCorasick::new(pattern.split('|')).ok()?;
                 return Some(Matcher::Choices(terms));
             }
         }
-        Some(Matcher::Lines(if utf8 {
-            Lines::like_grep(patterns, syntax, fold, bounds)?
-        } else {
-            Lines::new(patterns, syntax, fold, bounds, false)?
+        Some(Matcher::Lines(match utf8 {
+            Some(color) => Lines::like_grep(patterns, syntax, fold, bounds, color)?,
+            None => Lines::new(patterns, syntax, fold, bounds, false)?,
         }))
     }
 

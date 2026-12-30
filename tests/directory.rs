@@ -455,7 +455,7 @@ fn recursive_closed_pipe_matches_with_or_without_contention() {
                 });
             }
             let out = cmd.output().unwrap();
-            let matches = if mode == "blocked" {
+            let matches = if mode != "default" {
                 out.status.code() == Some(2) && out.stderr == b"grep: stdout: Broken pipe\n"
             } else {
                 out.status.signal() == Some(libc::SIGPIPE) && out.stderr.is_empty()

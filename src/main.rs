@@ -131,6 +131,15 @@ fn execute(command: &mut Command) -> ExitCode {
             unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
     }
+    if stdio::sigpipe_ignored() {
+        let ignore = || {
+            // SAFETY: this process has no handler for the signal.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+            Ok(())
+        };
+        // SAFETY: signal may be called there. Rust sets the default before it.
+        unsafe { command.pre_exec(ignore) };
+    }
     let err = command.exec();
     let program = command.get_program();
     eprintln!("jutils: {}: {err}", program.to_string_lossy());
@@ -157,15 +166,6 @@ mod recursive {
     const WHOLE: usize = 64 << 20;
     // Results held back while a later path can still send the search to BSD grep.
     const STAGED: usize = 16 << 20;
-
-    pub(super) fn sigpipe_blocked() -> bool {
-        let mut mask = 0;
-        // SAFETY: a null input set only queries the calling thread's mask.
-        unsafe {
-            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
-                || libc::sigismember(&mask, libc::SIGPIPE) != 0
-        }
-    }
 
     struct Search<'a> {
         request: &'a Request<'a>,
@@ -1190,6 +1190,10 @@ fn main() -> ExitCode {
         }
         exec(format!("{prefix}{tool}").as_ref(), &args)
     };
+    // Each tool has its own words and codes for a closed pipe. ripgrep has none.
+    if !prefix.is_empty() && stdio::sigpipe_off() {
+        return native();
+    }
     let destination = match tool {
         "grep" | "rg" => stdout_metadata().ok(),
         _ => None,
@@ -1238,8 +1242,7 @@ fn main() -> ExitCode {
         && tree::recursive(a)
     {
         use std::os::fd::AsFd;
-        // Restoring SIGPIPE's disposition does not unblock an inherited mask.
-        if !fast || recursive::sigpipe_blocked() || (!c && !records::verified_utf8_locale()) {
+        if !fast || (!c && !records::verified_utf8_locale()) {
             return native();
         }
         let Some(dst) = &destination else {
@@ -1282,8 +1285,13 @@ fn main() -> ExitCode {
         ("rg", Some(a)) if fast => files::run(tool, a, c, &mut out)
             .map(|done| {
                 let status = done?;
-                if out.buffer().len() > folders::PRINTED {
-                    out.flush()?;
+                let text = out.buffer().to_vec();
+                let cut = folders::last_piece(&text);
+                if cut > 0 {
+                    let empty = BufWriter::with_capacity(folders::PRINTED, io::stdout().lock());
+                    let (mut stdout, _) = std::mem::replace(&mut out, empty).into_parts();
+                    stdout.write_all(&text[..cut])?;
+                    out.write_all(&text[cut..])?;
                 }
                 Ok(status)
             })
@@ -1439,7 +1447,7 @@ fn recursive_stage(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> 
     if tool != "grep"
         || !tree::recursive(args)
         || !files::standard_mode()
-        || recursive::sigpipe_blocked()
+        || stdio::sigpipe_off()
         || (!c && !records::verified_utf8_locale())
     {
         return None;

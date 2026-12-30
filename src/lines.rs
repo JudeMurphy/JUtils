@@ -96,7 +96,14 @@ unsafe impl Send for Expressions {}
 unsafe impl Sync for Expressions {}
 
 impl Expressions {
-    fn new(patterns: &[CString], syntax: Syntax, fold: bool, whole: bool) -> Option<Self> {
+    /// With `places` it looks for the end of a match too, and stops at a byte that is no text.
+    fn new(
+        patterns: &[CString],
+        syntax: Syntax,
+        fold: bool,
+        whole: bool,
+        places: bool,
+    ) -> Option<Self> {
         // The flags of macOS grep.
         const ENHANCED: libc::c_int = 0o400;
         let mut flags = libc::REG_NEWLINE
@@ -107,7 +114,7 @@ impl Expressions {
                 Syntax::Ripgrep => return None,
             };
         flags |= if fold { libc::REG_ICASE } else { 0 };
-        flags |= if whole { 0 } else { libc::REG_NOSUB };
+        flags |= if whole || places { 0 } else { libc::REG_NOSUB };
         // SAFETY: the name is a string that ends with NUL.
         let locale = unsafe {
             libc::newlocale(
@@ -326,6 +333,10 @@ impl Parser<'_> {
                 self.only_ascii |= self.fold;
                 if negated {
                     return Some(self.character(set));
+                }
+                if self.fold && self.utf8 {
+                    // The locale folds the Kelvin sign to `[k]` too, so this is no fixed text.
+                    return Some(Ast::Any(vec![Ast::Set(set)]));
                 }
                 Ast::Set(set)
             }
@@ -718,17 +729,19 @@ impl Lines {
     }
 
     /// Decides every line as macOS grep does in a UTF-8 locale, unless it has `failed`.
+    /// `color` says that there was a `--color`, whatever its value.
     pub(crate) fn like_grep(
         patterns: &[&str],
         syntax: Syntax,
         fold: bool,
         bounds: Bounds,
+        color: bool,
     ) -> Option<Self> {
         let mut lines = Self::new(patterns, syntax, fold, bounds, true)?;
         let patterns: Result<Vec<_>, _> = patterns.iter().map(|&p| CString::new(p)).collect();
         let (patterns, whole) = (patterns.ok()?, bounds == Bounds::Line);
         lines.system = Some(LazyLock::new(Box::new(move || {
-            Expressions::new(&patterns, syntax, fold, whole)
+            Expressions::new(&patterns, syntax, fold, whole, color)
         })));
         Some(lines)
     }
@@ -1021,7 +1034,7 @@ fn several_ways_to_match_nothing_are_left_to_macos() {
 fn a_hit_does_not_look_at_the_rest_of_a_large_file() {
     let mut text = b"id\n".to_vec();
     text.extend("\u{e9}\n".repeat(8 << 20).bytes());
-    let lines = Lines::like_grep(&["i[d]"], Syntax::Basic, false, Bounds::Open).unwrap();
+    let lines = Lines::like_grep(&["i[d]"], Syntax::Basic, false, Bounds::Open, false).unwrap();
     let time = || {
         let start = std::time::Instant::now();
         assert_eq!(lines.find(&text), Some(1));
@@ -1120,6 +1133,8 @@ fn lines_match_like_macos_grep() {
         "i",
         "[a-z]",
         "[^k]",
+        "[k]",
+        "[I]",
         "[[:alpha:]]",
         "[[:punct:]]",
         "\\bfoo\\b",
@@ -1187,10 +1202,10 @@ fn lines_match_like_macos_grep() {
             ("-G", Syntax::Basic),
             ("-F", Syntax::Fixed),
         ][pick(8).min(4) % 3];
-        let (fold, whole) = (pick(4) == 0, pick(8) == 0);
+        let (fold, whole, color) = (pick(4) == 0, pick(8) == 0, pick(4) == 0);
         let bounds = if whole { Bounds::Line } else { Bounds::Open };
         let lines = if utf8 {
-            Lines::like_grep(&[&pattern], syntax, fold, bounds)
+            Lines::like_grep(&[&pattern], syntax, fold, bounds, color)
         } else {
             Lines::new(&[&pattern], syntax, fold, bounds, false)
         };
@@ -1232,6 +1247,7 @@ fn lines_match_like_macos_grep() {
         cmd.env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" });
         cmd.args([flag, "-an"]);
         cmd.args(fold.then_some("-i")).args(whole.then_some("-x"));
+        cmd.args(color.then_some("--color=never"));
         let mut child = cmd
             .args(["-e", &pattern])
             .stdin(std::process::Stdio::piped())

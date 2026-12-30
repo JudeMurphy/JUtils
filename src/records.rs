@@ -1265,7 +1265,7 @@ pub(crate) fn rg_preview(
     } else {
         Syntax::Fixed
     };
-    let matcher = Request::matcher(&[needle], syntax, false, Bounds::Open, false)?;
+    let matcher = Request::matcher(&[needle], syntax, false, Bounds::Open, None)?;
     let (file, meta) = crate::files::regular_info(path)?;
     let start = if tail && meta.len() >= 16 << 20 {
         tail_start(&file, meta.len(), &matcher, limit)?

@@ -240,7 +240,7 @@ impl<'a> Judge<'a> {
         let plain = !ask.fold || ask.patterns.iter().all(|p| p.is_ascii());
         let judge = Self {
             matcher: plain
-                .then(|| Request::matcher(&ask.patterns, syntax, ask.fold, bounds, false))
+                .then(|| Request::matcher(&ask.patterns, syntax, ask.fold, bounds, None))
                 .flatten(),
             exact: OnceLock::new(),
             source: format!("{}(?:(?:{})){}", sides[0], parts.join(")|(?:"), sides[1]),
@@ -1069,6 +1069,26 @@ fn ripgrep_gets_few_threads_only_on_a_busy_mac() {
     assert_eq!(few_threads(100.0, 4), None);
 }
 
+/// Where the last piece of an answer starts. ripgrep fills a buffer of 8 KiB line by line and
+/// writes it while it searches. Only for the last one it does not look whether anybody reads.
+pub(crate) fn last_piece(text: &[u8]) -> usize {
+    // The first lines of a long answer change this place by some lines at most.
+    let far = text.len().saturating_sub(16 * PRINTED);
+    let (mut start, mut at) = (far, far);
+    for i in memchr::memchr_iter(b'\n', &text[far..]) {
+        let end = far + i + 1;
+        if end - start > PRINTED {
+            start = at;
+        }
+        // It writes a longer line at once.
+        if end - at >= PRINTED {
+            start = end;
+        }
+        at = end;
+    }
+    start
+}
+
 /// Nothing waits at this input, so ripgrep would search the current folder.
 pub(crate) fn quiet(fd: RawFd) -> bool {
     let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -1316,11 +1336,13 @@ pub(crate) fn run_in(
             } else if around && i > 0 && !ask.count {
                 out.write_all(b"--\n")?;
             }
-            out.write_all(&found.text)?;
-            if alone && seen(found) {
+            let cut = if alone { last_piece(&found.text) } else { 0 };
+            if cut > 0 {
+                out.write_all(&found.text[..cut])?;
                 out.flush()?;
             }
             alone = false;
+            out.write_all(&found.text[cut..])?;
         }
         Ok(u8::from(found.is_empty()))
     };

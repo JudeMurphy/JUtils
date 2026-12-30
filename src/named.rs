@@ -164,7 +164,13 @@ impl<'a> Ask<'a> {
             Bounds::Open
         };
         Some(Self {
-            matcher: Request::matcher(&patterns, syntax, given('i'), bounds, utf8)?,
+            matcher: Request::matcher(
+                &patterns,
+                syntax,
+                given('i'),
+                bounds,
+                utf8.then_some(!long.is_empty()),
+            )?,
             paths,
             utf8,
             invert: given('v'),

@@ -476,6 +476,71 @@ fn large_files_answer_like_ripgrep() {
     }
 }
 
+/// Rare ways in which macOS grep reads letters and broken text.
+#[test]
+fn recursive_searches_fold_and_color_like_macos_grep() {
+    let dir = tempfile::tempdir().unwrap();
+    // The Kelvin sign, a capital i with a dot, a long s, and the first byte of a character.
+    let text = b"\xe2\x84\xaaiss\nkiss\n\xc4\xb0d\n\xc5\xbfo\n\tI\xc3\nI\xc3\t\nx\n";
+    fs::write(dir.path().join("file"), text).unwrap();
+    let grep = |program: &str, first: &[&str], args: &[&str], locale: &str| {
+        let mut cmd = Command::new(program);
+        cmd.args(first).args(args).arg(".").current_dir(dir.path());
+        let done = cmd.env_clear().env("LC_ALL", locale).output().unwrap();
+        (
+            done.status.code(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+        )
+    };
+    for pattern in [
+        "[k]iss", "kiss", "[K]iss", "[i]d", "[I]d", "id", "[s]o", "[a-z]iss", "[^x]d", "\\W", "I",
+        "\\w",
+    ] {
+        for options in [&["-rn"][..], &["-rni"], &["-rniE"]] {
+            for color in [None, Some("--color=never")] {
+                for locale in ["C", "en_US.UTF-8"] {
+                    let args: Vec<_> = options
+                        .iter()
+                        .copied()
+                        .chain(color)
+                        .chain([pattern])
+                        .collect();
+                    assert_eq!(
+                        grep(env!("CARGO_BIN_EXE_jutils"), &["grep"], &args, locale),
+                        grep("/usr/bin/grep", &[], &args, locale),
+                        "{args:?} {locale}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// This reader takes nothing and leaves when the program waits for it.
+const FULL: u64 = u64::MAX;
+
+/// Waits until the program ends or a pipe has no more room for it.
+fn until_full(reader: &std::io::PipeReader, child: &mut std::process::Child) {
+    use std::os::fd::AsRawFd;
+    let (mut before, mut same) = (0, 0);
+    // The system can give a pipe less room than 64 KiB, so nothing new for 50 ms counts too.
+    while same < 50 && before < 65_536 && child.try_wait().unwrap().is_none() {
+        let mut now: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one number.
+        assert_eq!(
+            unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut now) },
+            0
+        );
+        same = if now > 0 && now == before {
+            same + 1
+        } else {
+            0
+        };
+        before = now;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// A search with one thread stops at the first piece that nobody reads and does not count the
 /// file it is in. Several threads count a file before they write it.
 #[test]
@@ -486,6 +551,9 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
     for (name, rows) in [
         ("few", 9),
         ("piece", 585),
+        // The last piece is the first one that finds no room in the pipe, and one row more.
+        ("nine", 9 * 585),
+        ("ten", 9 * 585 + 1),
         ("many", 40_000),
         ("two/a", 40_000),
         ("two/b", 9),
@@ -496,6 +564,11 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
         &["row", "few"],
         // Its 8,190 bytes are the last piece, which ripgrep does not look after.
         &["row", "piece"],
+        &["row", "nine"],
+        &["row", "ten"],
+        &["-c", "row", "ten"],
+        &["r.w", "nine"],
+        &["-n", "r[o]w", "nine"],
         &["row", "many"],
         &["-n", "r.w", "many"],
         &["-c", "row", "many"],
@@ -511,7 +584,11 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
         &["none", "many"],
     ];
     for args in cases {
-        for bytes in [0, 100] {
+        for bytes in [0, 100, FULL] {
+            // How far ripgrep gets with these before its reader leaves is a matter of luck.
+            if bytes == 100 && (args.contains(&"nine") || args.contains(&"ten")) {
+                continue;
+            }
             let run = |program: &str, first: &[&str]| {
                 let (reader, writer) = std::io::pipe().unwrap();
                 // Either gone before the start, or while the program waits for it.
@@ -527,8 +604,12 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
                     .spawn()
                     .unwrap();
                 if let Some(reader) = reader {
-                    let mut text = Vec::new();
-                    reader.take(bytes).read_to_end(&mut text).unwrap();
+                    if bytes == FULL {
+                        until_full(&reader, &mut child);
+                    } else {
+                        let mut text = Vec::new();
+                        reader.take(bytes).read_to_end(&mut text).unwrap();
+                    }
                 }
                 let mut errors = String::new();
                 let stderr = child.stderr.as_mut().unwrap();

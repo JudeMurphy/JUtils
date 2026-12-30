@@ -1643,3 +1643,55 @@ fn a_count_replaces_the_lines_and_date_takes_every_form() {
         assert_eq!(got, ask("/bin/date", words, "C"), "{words:?}");
     }
 }
+
+/// A caller that ignores or blocks SIGPIPE wants an error. Each tool has its own words and code.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_closed_pipe_is_an_error_where_the_signal_is_off() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("t")).unwrap();
+    fs::write(dir.path().join("t/f"), "needle\nb\na\n").unwrap();
+    let run = |program: &str, first: &[&str], args: &[&str], block: bool| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = Command::new(program);
+        cmd.args(first).args(args).current_dir(dir.path());
+        cmd.env_clear().env("LC_ALL", "C").stdout(writer);
+        // SAFETY: both functions may be called there.
+        unsafe {
+            cmd.pre_exec(move || {
+                if block {
+                    let mut set = 0;
+                    libc::sigaddset(&mut set, libc::SIGPIPE);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                } else {
+                    libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                }
+                Ok(())
+            });
+        }
+        let done = cmd.output().unwrap();
+        (done.status, String::from_utf8(done.stderr).unwrap())
+    };
+    for args in [
+        &["/usr/bin/grep", "-rn", "needle", "t"][..],
+        &["/usr/bin/grep", "-n", "needle", "t/f"],
+        &["/bin/cat", "t/f"],
+        &["/usr/bin/head", "-n", "2", "t/f"],
+        &["/usr/bin/tail", "-n", "2", "t/f"],
+        &["/usr/bin/sed", "-n", "1,2p", "t/f"],
+        &["/usr/bin/sort", "t/f"],
+        &["/usr/bin/wc", "-l", "t/f"],
+        &["/bin/ls", "t"],
+        &["/usr/bin/find", "t"],
+    ] {
+        let name = args[0].rsplit('/').next().unwrap();
+        for block in [false, true] {
+            let want = run(args[0], &[], &args[1..], block);
+            assert!(want.0.code().is_some(), "{want:?}");
+            let got = run(env!("CARGO_BIN_EXE_jutils"), &[name], &args[1..], block);
+            assert_eq!(got, want, "{args:?} {block}");
+        }
+    }
+}

@@ -5,9 +5,11 @@ mod start;
 
 #[cfg(target_os = "macos")]
 use std::ffi::c_char;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static CLOSED: AtomicU8 = AtomicU8::new(0);
+/// Rust ignores SIGPIPE before main, so only here it is known whether the caller did.
+static IGNORED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 #[used]
@@ -27,6 +29,13 @@ static CAPTURE: extern "C" fn(i32, *const *const c_char, *const *const c_char) =
             }
         }
         CLOSED.store(mask, Ordering::Relaxed);
+        let mut pipe = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: without a new action this only fills in the present one.
+        let ignored = unsafe {
+            libc::sigaction(libc::SIGPIPE, std::ptr::null(), pipe.as_mut_ptr()) == 0
+                && pipe.assume_init().sa_sigaction == libc::SIG_IGN
+        };
+        IGNORED.store(ignored, Ordering::Relaxed);
     }
     capture
 };
@@ -34,6 +43,22 @@ static CAPTURE: extern "C" fn(i32, *const *const c_char, *const *const c_char) =
 /// The host must propagate each closure when launching external programs.
 pub fn inherited_closed(fd: i32) -> bool {
     (0..=2).contains(&fd) && CLOSED.load(Ordering::Relaxed) & (1 << fd) != 0
+}
+
+/// The caller ignores SIGPIPE, and a program that takes over has to do the same.
+pub fn sigpipe_ignored() -> bool {
+    IGNORED.load(Ordering::Relaxed)
+}
+
+/// The caller wants an error for a closed pipe instead of an end by a signal.
+pub fn sigpipe_off() -> bool {
+    let mut mask = 0;
+    // SAFETY: a null input set only queries the calling thread's mask.
+    sigpipe_ignored()
+        || unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
+                || libc::sigismember(&mask, libc::SIGPIPE) != 0
+        }
 }
 
 /// Delegate nonblocking or inaccessible output so the utility reports its own errors.
