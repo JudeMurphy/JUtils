@@ -141,8 +141,11 @@ fn wait(place: &Arc<File>) -> bool {
     let (tell, told) = mpsc::sync_channel(0);
     let place = place.clone();
     let ask = move || {
-        // Nobody may listen any more.
-        if place.lock().is_ok() && tell.send(()).is_err() {
+        // Nobody may listen any more. The turn ends with its last owner, so this thread gives
+        // the file away.
+        if place.lock().is_ok()
+            && let Err(mpsc::SendError(place)) = tell.send(place)
+        {
             let _ = place.unlock();
         }
     };
@@ -513,6 +516,9 @@ mod tests {
                 small.pause();
             });
             assert!(large.take().is_none());
+            // The thread that asked has given the file away with the turn.
+            let turn = large.turn.lock().unwrap();
+            assert_eq!(Arc::strong_count(turn.place.as_ref().unwrap()), 1);
         });
         drop(large);
         assert!(free(name), "the end of a search ends its turn");
