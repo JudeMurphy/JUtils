@@ -1,7 +1,7 @@
 //! The arguments of a recursive grep. None leaves the search to macOS grep.
 use crate::lines::{Bounds, Lines, Syntax};
 use memchr::{memchr, memmem::Finder, memrchr};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 
 /// Keep ripgrep's pipe status for large CLI searches that can stop early.
 pub(crate) const RG_FILE_LIMIT: usize = 64 << 20;
@@ -77,8 +77,41 @@ pub(crate) struct Request<'a> {
     pub(crate) text_only: bool,
     /// Options and patterns for one file in macOS grep.
     pub(crate) single: Vec<&'a str>,
-    files: Vec<(CString, bool)>,
-    folders: Vec<CString>,
+    files: Vec<(Rule, bool)>,
+    folders: Vec<Rule>,
+}
+
+/// A rule for names, such as `*.rs`.
+enum Rule {
+    /// `*` and plain text, so only the end counts.
+    End(Vec<u8>),
+    Other(CString),
+}
+
+impl Rule {
+    fn new(text: &str) -> Option<Self> {
+        Some(match text.strip_prefix('*') {
+            Some(end) if !end.contains(['*', '?', '[', '\\']) => Self::End(end.into()),
+            _ => Self::Other(CString::new(text).ok()?),
+        })
+    }
+
+    /// Fits the path or its last part.
+    fn fits(&self, path: &[u8]) -> bool {
+        let rule = match self {
+            Self::End(end) => return path.ends_with(end),
+            Self::Other(rule) => rule,
+        };
+        let Ok(path) = CString::new(path) else {
+            return false;
+        };
+        let path = path.as_bytes_with_nul();
+        let name = memrchr(b'/', path).map_or(0, |i| i + 1);
+        [path, &path[name..]].iter().any(|name| {
+            // SAFETY: both strings end with NUL and stay alive for the call.
+            unsafe { libc::fnmatch(rule.as_ptr(), name.as_ptr().cast(), 0) == 0 }
+        })
+    }
 }
 
 /// Option letters that take a value.
@@ -151,9 +184,9 @@ impl<'a> Request<'a> {
             }
             match name {
                 "--include" | "--exclude" => {
-                    files.push((CString::new(value).ok()?, name == "--include"));
+                    files.push((Rule::new(value)?, name == "--include"));
                 }
-                "--exclude-dir" => folders.push(CString::new(value).ok()?),
+                "--exclude-dir" => folders.push(Rule::new(value)?),
                 "--color" if value == "never" => {}
                 _ => return None,
             }
@@ -301,38 +334,27 @@ impl<'a> Request<'a> {
 
     /// The last rule that fits decides, as in macOS grep.
     pub(crate) fn wants_file(&self, path: &[u8]) -> bool {
-        if self.files.is_empty() {
-            return true;
-        }
-        let Ok(path) = CString::new(path) else {
-            return false;
-        };
-        let bytes = path.to_bytes_with_nul();
-        let name = memrchr(b'/', bytes).map_or(0, |i| i + 1);
-        let name = CStr::from_bytes_with_nul(&bytes[name..]).unwrap_or(&path);
         self.files
             .iter()
             .rev()
-            .find(|(rule, _)| fits(rule, &path) || fits(rule, name))
+            .find(|(rule, _)| rule.fits(path))
             .map_or(!self.files.iter().any(|&(_, include)| include), |r| r.1)
     }
 
     pub(crate) fn wants_folder(&self, path: &[u8]) -> bool {
-        if self.folders.is_empty() {
-            return true;
-        }
-        let name = memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
-        let (Ok(path), Ok(name)) = (CString::new(path), CString::new(name)) else {
-            return false;
-        };
-        !self
-            .folders
-            .iter()
-            .any(|rule| fits(rule, &path) || fits(rule, &name))
+        !self.folders.iter().any(|rule| rule.fits(path))
     }
 }
 
-fn fits(rule: &CStr, name: &CStr) -> bool {
-    // SAFETY: both strings end with NUL and stay alive for the call.
-    unsafe { libc::fnmatch(rule.as_ptr(), name.as_ptr(), 0) == 0 }
+#[test]
+fn plain_endings_fit_like_fnmatch() {
+    for text in r" * ** *.ts *ts *.test.ts */x.ts *x a.* x.ts *.t? *\.ts *.[ct]s".split(' ') {
+        for path in " src/a.ts a.ts .ts src/.ts x.ts src/x.ts a.tsx a.ts/b a.test.ts x".split(' ') {
+            let slow = Rule::Other(CString::new(text).unwrap());
+            let rule = Rule::new(text).unwrap();
+            let path = path.as_bytes();
+            assert_eq!(rule.fits(path), slow.fits(path), "{text} {path:?}");
+        }
+    }
+    assert!(matches!(Rule::new("*.ts"), Some(Rule::End(_))));
 }
