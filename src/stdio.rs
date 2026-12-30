@@ -53,10 +53,12 @@ pub fn sigpipe_ignored() -> bool {
 /// The caller wants an error for a closed pipe instead of an end by a signal.
 pub fn sigpipe_off() -> bool {
     let mut mask = 0;
-    // SAFETY: a null input set only queries the calling thread's mask.
+    // SAFETY: fcntl reads a flag of the pipe, and a null input set only queries the calling
+    // thread's mask.
     sigpipe_ignored()
         || unsafe {
-            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
+            libc::fcntl(1, libc::F_GETNOSIGPIPE) > 0
+                || libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) != 0
                 || libc::sigismember(&mask, libc::SIGPIPE) != 0
         }
 }

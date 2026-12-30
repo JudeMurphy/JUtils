@@ -437,6 +437,44 @@ fn rare_settings_mean_the_same_as_in_git() {
 }
 
 /// The first stage of a batch, alone and in front of filters that stop early.
+/// Git lifts a block of SIGPIPE and takes its default, whatever the caller has set.
+#[test]
+fn a_closed_pipe_ends_a_read_as_it_ends_git() {
+    use std::os::unix::process::CommandExt as _;
+    let place = Place {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    fs::create_dir(place.repo()).unwrap();
+    place.git(&["init", "-q", "-b", "main"]);
+    place.commit("one", "1700000000 +0000");
+    for how in ["default", "ignored", "blocked"] {
+        let run = |program: &str, first: &[&str]| {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut cmd = Command::new(program);
+            cmd.args(first).args(["rev-parse", "HEAD"]);
+            cmd.current_dir(place.repo()).stdout(writer);
+            // SAFETY: these functions may be called there.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if how == "ignored" {
+                        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                    } else if how == "blocked" {
+                        let pipe = 1 << (libc::SIGPIPE - 1);
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &pipe, std::ptr::null_mut());
+                    }
+                    Ok(())
+                });
+            }
+            let done = cmd.output().unwrap();
+            (done.status, String::from_utf8(done.stderr).unwrap())
+        };
+        let want = run("/usr/bin/git", &[]);
+        assert!(want.0.code().is_none(), "{want:?}");
+        assert_eq!(run(env!("CARGO_BIN_EXE_jutils"), &["git"]), want, "{how}");
+    }
+}
+
 #[test]
 fn a_batch_reads_commits_and_files_without_git() {
     let place = Place::new();

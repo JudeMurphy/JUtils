@@ -74,7 +74,7 @@ impl Turn {
             }
             self.end();
             // The time went to a slow disk or a hard pattern. Turns do not help there.
-            if kernel() - before < time / 2 {
+            if kernel().saturating_sub(before) < time / 2 {
                 return ALL;
             }
             // The next program needs a moment to come.
@@ -747,19 +747,30 @@ pub(crate) mod tests {
 
     #[test]
     fn without_a_place_or_work_in_the_kernel_there_are_no_turns() {
+        // Other tests work in the kernel all the time, so this one gets a process of its own.
+        if std::env::var_os("JUTILS_TEST_ALONE").is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name =
+                format!("{module}::without_a_place_or_work_in_the_kernel_there_are_no_turns");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env("JUTILS_TEST_ALONE", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
         let turns = nowhere();
         assert!((0..10_000).all(|_| turns.take().is_none()));
-        // As on a slow disk: time passes, but not in the kernel. Another test can be there.
+        // As on a slow disk: time passes, but not in the kernel.
         let (_dir, places) = places();
-        let gave_up = (0..50).any(|_| {
-            let turns = Turns::at(places);
-            assert!((0..=FIRST).all(|_| turns.take().is_none()));
-            assert!(!free(places));
-            thread::sleep(TURN * 5);
-            assert!((0..10_000).all(|_| turns.take().is_none()));
-            free(places)
-        });
-        assert!(gave_up);
+        let turns = Turns::at(places);
+        assert!((0..=FIRST).all(|_| turns.take().is_none()));
+        assert!(!free(places));
+        thread::sleep(TURN * 5);
+        assert!((0..10_000).all(|_| turns.take().is_none()));
+        assert!(free(places));
     }
 
     /// The folders of a tree by number. What they hold is a file or a later folder.

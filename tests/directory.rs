@@ -198,6 +198,49 @@ fn recursive_write_limit_keeps_grep_diagnostics() {
     }
 }
 
+/// macOS grep reads this file, because the line with the match is too long for a search here. It
+/// gets SIGPIPE, which the caller ignores.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_closed_pipe_is_reported_for_a_file_that_macos_grep_reads() {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a"), "needle\n").unwrap();
+    let mut file = fs::File::create(dir.path().join("b")).unwrap();
+    // NUL makes a file binary only in its first 32 KiB.
+    file.write_all(&[b'x'; 40 << 10]).unwrap();
+    file.seek(SeekFrom::Start(65 << 20)).unwrap();
+    file.write_all(b"needle\n").unwrap();
+    let run = |program: &str, first: &[&str]| {
+        let mut cmd = Command::new(program);
+        cmd.args(first).args(["-rn", "needle", "a", "b"]);
+        cmd.current_dir(&dir).env("LC_ALL", "C");
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        // SAFETY: signal may be called there.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        let mut reader = BufReader::with_capacity(16, child.stdout.take().unwrap());
+        reader.read_line(&mut line).unwrap();
+        drop(reader);
+        let mut errors = String::new();
+        let stderr = child.stderr.as_mut().unwrap();
+        stderr.read_to_string(&mut errors).unwrap();
+        (line, child.wait().unwrap().code(), errors)
+    };
+    // macOS says "Undefined error: 0" here, because something else has failed in between.
+    let (line, code, _) = run("/usr/bin/grep", &[]);
+    let own = run(env!("CARGO_BIN_EXE_jutils"), &["grep"]);
+    assert_eq!(own, (line, code, "grep: stdout: Broken pipe\n".to_owned()));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn recursive_sparse_miss_keeps_resident_memory_bounded() {

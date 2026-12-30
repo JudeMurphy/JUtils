@@ -1652,7 +1652,8 @@ fn a_closed_pipe_is_an_error_where_the_signal_is_off() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("t")).unwrap();
     fs::write(dir.path().join("t/f"), "needle\nb\na\n").unwrap();
-    let run = |program: &str, first: &[&str], args: &[&str], block: bool| {
+    fs::write(dir.path().join("t/.env"), "needle\n").unwrap();
+    let run = |program: &str, first: &[&str], args: &[&str], how: &'static str| {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let mut cmd = Command::new(program);
@@ -1661,12 +1662,14 @@ fn a_closed_pipe_is_an_error_where_the_signal_is_off() {
         // SAFETY: both functions may be called there.
         unsafe {
             cmd.pre_exec(move || {
-                if block {
+                if how == "blocked" {
                     let mut set = 0;
                     libc::sigaddset(&mut set, libc::SIGPIPE);
                     libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-                } else {
+                } else if how == "ignored" {
                     libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                } else {
+                    libc::fcntl(1, libc::F_SETNOSIGPIPE, 1);
                 }
                 Ok(())
             });
@@ -1674,6 +1677,7 @@ fn a_closed_pipe_is_an_error_where_the_signal_is_off() {
         let done = cmd.output().unwrap();
         (done.status, String::from_utf8(done.stderr).unwrap())
     };
+    let bin = env!("CARGO_BIN_EXE_jutils");
     for args in [
         &["/usr/bin/grep", "-rn", "needle", "t"][..],
         &["/usr/bin/grep", "-n", "needle", "t/f"],
@@ -1687,11 +1691,37 @@ fn a_closed_pipe_is_an_error_where_the_signal_is_off() {
         &["/usr/bin/find", "t"],
     ] {
         let name = args[0].rsplit('/').next().unwrap();
-        for block in [false, true] {
-            let want = run(args[0], &[], &args[1..], block);
+        for how in ["ignored", "blocked", "a pipe that sends none"] {
+            let want = run(args[0], &[], &args[1..], how);
             assert!(want.0.code().is_some(), "{want:?}");
-            let got = run(env!("CARGO_BIN_EXE_jutils"), &[name], &args[1..], block);
-            assert_eq!(got, want, "{args:?} {block}");
+            let got = run(bin, &[name], &args[1..], how);
+            assert_eq!(got, want, "{args:?} {how}");
+            if args[1] == "-rn" {
+                assert_eq!(run(bin, &["batch", name], &args[1..], how), want, "{how}");
+            }
         }
+    }
+    // A search of folders leaves private files out, also where macOS grep once took over.
+    for first in [&[][..], &["batch"]] {
+        let mut cmd = Command::new(bin);
+        cmd.args(first).args(["grep", "-rn", "needle", "t"]);
+        // SAFETY: signal may be called there.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let done = cmd.current_dir(dir.path()).env("LC_ALL", "C").output();
+        assert_eq!(done.unwrap().stdout, b"t/f:1:needle\n", "{first:?}");
+    }
+    // Rust gives up with a message and an abort when it cannot print.
+    for (bin, arg) in [
+        (bin, "--help"),
+        (bin, "--version"),
+        (env!("CARGO_BIN_EXE_jutils-agent"), "--version"),
+    ] {
+        let done = run(bin, &[], &[arg], "ignored");
+        assert_eq!((done.0.code(), done.1.as_str()), (Some(0), ""), "{arg}");
     }
 }

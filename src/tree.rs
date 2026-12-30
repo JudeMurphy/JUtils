@@ -255,6 +255,7 @@ impl<'a> Request<'a> {
         ] {
             single.extend(given(c).then_some(word));
         }
+        single.extend(colored.then_some("--color=never"));
         single.push(match syntax {
             Syntax::Extended | Syntax::Ripgrep => "-E",
             Syntax::Fixed => "-F",
@@ -366,4 +367,12 @@ fn plain_endings_fit_like_fnmatch() {
         }
     }
     assert!(matches!(Rule::new("*.ts"), Some(Rule::End(_))));
+}
+
+#[test]
+fn a_file_that_goes_to_macos_grep_alone_keeps_its_options() {
+    let args = ["-rniI", "--color=never", "-C2", "a|b", "t"];
+    let request = Request::new(&args, false).unwrap();
+    let want = "-H -C 2 -n -i -I --color=never -G -e a|b --";
+    assert_eq!(request.single.join(" "), want);
 }

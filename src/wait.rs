@@ -2,7 +2,7 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -198,7 +198,7 @@ fn run(args: &[OsString]) -> io::Result<bool> {
     }
     let ready = match args {
         [m] if m == "--help" => {
-            println!("{HELP}");
+            let _ = writeln!(io::stdout(), "{HELP}");
             Ok(true)
         }
         [m, p] if m == "file" => watch_file(Path::new(p), None, deadline),

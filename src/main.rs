@@ -100,9 +100,13 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
         } else {
             history::answer(&args, apple)?
         };
-        // A closed pipe ends the program as it ends Git.
+        // A closed pipe ends the program as it ends Git, which lifts a block of the signal too.
         // SAFETY: no other thread runs here.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        unsafe {
+            let pipe = 1 << (libc::SIGPIPE - 1);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &pipe, std::ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL)
+        };
         let mut out = io::stdout();
         return Some(match out.write_all(&answer).and_then(|()| out.flush()) {
             Ok(()) => ExitCode::SUCCESS,
@@ -812,7 +816,7 @@ mod recursive {
                                 unsafe {
                                     libc::raise(libc::SIGPIPE);
                                 }
-                                return Some(Ok(2));
+                                return Some(Err(std::io::ErrorKind::BrokenPipe.into()));
                             }
                             Ok(_) => status = 2,
                             Err(e) => return Some(Err(e)),
@@ -1082,7 +1086,7 @@ fn main() -> ExitCode {
         "failures" | "changes" | "edit" | "replace"
             if !gnu && args.len() == 1 && args[0] == "--help" =>
         {
-            println!("{HELP}");
+            let _ = writeln!(io::stdout(), "{HELP}");
             return ExitCode::SUCCESS;
         }
         #[cfg(target_os = "macos")]
@@ -1128,11 +1132,11 @@ fn main() -> ExitCode {
             };
         }
         "--version" => {
-            println!("jutils {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(io::stdout(), "jutils {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         "--help" | "-h" => {
-            println!("{HELP}");
+            let _ = writeln!(io::stdout(), "{HELP}");
             return ExitCode::SUCCESS;
         }
         "ls" | "cat" | "pwd" | "realpath" | "cp" | "mkdir" | "rm" => "/bin/",
@@ -1190,8 +1194,12 @@ fn main() -> ExitCode {
         }
         exec(format!("{prefix}{tool}").as_ref(), &args)
     };
-    // Each tool has its own words and codes for a closed pipe. ripgrep has none.
-    if !prefix.is_empty() && stdio::sigpipe_off() {
+    let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
+    // Each tool has its own words and codes for a closed pipe. ripgrep has none, and macOS grep
+    // would show what private files hold, which a search of folders leaves out.
+    let off = tool != "rg" && stdio::sigpipe_off();
+    let stays = || tool == "grep" && parsed.as_deref().is_some_and(tree::recursive);
+    if off && !prefix.is_empty() && !stays() {
         return native();
     }
     let destination = match tool {
@@ -1207,7 +1215,7 @@ fn main() -> ExitCode {
             return native();
         }
         // Keep Rust's ignored SIGPIPE. Like rg, a closed reader ends the search without a message.
-    } else {
+    } else if !off {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
@@ -1218,7 +1226,6 @@ fn main() -> ExitCode {
             .iter()
             .all(|key| env::var_os(key).is_none_or(|v| v.is_empty() || v == "C" || v == "POSIX")),
     };
-    let parsed: Option<Vec<_>> = args.iter().map(|s| s.to_str()).collect();
     let standard = files::standard_mode();
     // Keep file mutations out of read-only batches, including all fallback routes.
     if matches!(tool, "cp" | "mkdir" | "rm") {
@@ -1288,7 +1295,7 @@ fn main() -> ExitCode {
                 let text = out.buffer().to_vec();
                 let cut = folders::last_piece(&text);
                 if cut > 0 {
-                    let empty = BufWriter::with_capacity(folders::PRINTED, io::stdout().lock());
+                    let empty = BufWriter::with_capacity(folders::PRINTED + 1, io::stdout().lock());
                     let (mut stdout, _) = std::mem::replace(&mut out, empty).into_parts();
                     stdout.write_all(&text[..cut])?;
                     out.write_all(&text[cut..])?;
@@ -1326,7 +1333,11 @@ fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode 
         // ripgrep only counts the files before the one whose lines nobody read.
         Err(e) if gone(&e) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("{tool}: {e}");
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                eprintln!("{tool}: stdout: Broken pipe");
+            } else {
+                eprintln!("{tool}: {e}");
+            }
             ExitCode::from(if matches!(tool, "grep" | "rg") { 2 } else { 1 })
         }
     }
@@ -1447,7 +1458,6 @@ fn recursive_stage(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> 
     if tool != "grep"
         || !tree::recursive(args)
         || !files::standard_mode()
-        || stdio::sigpipe_off()
         || (!c && !records::verified_utf8_locale())
     {
         return None;

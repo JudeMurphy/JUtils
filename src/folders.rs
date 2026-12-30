@@ -1071,6 +1071,8 @@ fn ripgrep_gets_few_threads_only_on_a_busy_mac() {
 
 /// Where the last piece of an answer starts. ripgrep fills a buffer of 8 KiB line by line and
 /// writes it while it searches. Only for the last one it does not look whether anybody reads.
+/// shortcut: it writes path and number of a line apart, so a piece can also start behind them.
+/// That matters only for the exit code after a reader that left at a full pipe.
 pub fn last_piece(text: &[u8]) -> usize {
     // The first lines of a long answer change this place by some lines at most.
     let far = text.len().saturating_sub(16 * PRINTED);

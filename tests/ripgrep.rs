@@ -556,7 +556,11 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
     ] {
         fs::write(dir.path().join(name), "a row of text\n".repeat(rows)).unwrap();
     }
+    // Each piece of these fills the buffer of ripgrep to the last byte.
+    let full = format!("a row {}\n", "x".repeat(57));
+    fs::write(dir.path().join("nine full"), full.repeat(9 * 128)).unwrap();
     let cases: &[&[&str]] = &[
+        &["row", "nine full"],
         &["row", "few"],
         // Its 8,190 bytes are the last piece, which ripgrep does not look after.
         &["row", "piece"],
@@ -582,7 +586,7 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
     for args in cases {
         for bytes in [0, 100, FULL] {
             // How far ripgrep gets with these before its reader leaves is a matter of luck.
-            if bytes == 100 && (args.contains(&"nine") || args.contains(&"ten")) {
+            if bytes == 100 && args.iter().any(|a| a.starts_with("nine") || *a == "ten") {
                 continue;
             }
             let run = |program: &str, first: &[&str]| {

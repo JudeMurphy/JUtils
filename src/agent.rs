@@ -509,11 +509,11 @@ fn start() -> io::Result<()> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!("{}", invalid());
+                let _ = writeln!(io::stdout(), "{}", invalid());
                 return Ok(());
             }
             Some("--version") => {
-                println!("jutils-agent {}", env!("CARGO_PKG_VERSION"));
+                let _ = writeln!(io::stdout(), "jutils-agent {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             Some("--mcp") if !mcp && git.is_none() => mcp = true,
