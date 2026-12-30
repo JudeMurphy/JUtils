@@ -2012,7 +2012,8 @@ fn recursive_pipe_sees_the_last_file_replaced_by_a_symlink() {
     let c = Case::new();
     let tree = c.dir.path().join("tree");
     fs::create_dir(&tree).unwrap();
-    for i in 0..401 {
+    // The readers are at most 1,024 files ahead of the answer.
+    for i in 0..1026 {
         fs::write(tree.join(format!("f{i:04}")), b"miss\n").unwrap();
     }
     let mut entries = fs::read_dir(&tree).unwrap();
