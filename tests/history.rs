@@ -189,34 +189,125 @@ fn commits_are_read_like_git_loose_packed_and_as_differences() {
     place.same(&place.home().join("cut"), &["log", "--oneline", "-9"]);
 }
 
+/// Adds empty commits on a branch of their own. Git keeps fewer than 100 of them as single files.
+fn import(place: &Place, branch: &str, count: usize) {
+    let commits: String = (0..count)
+        .map(|i| {
+            let time = 1_700_001_000 + i;
+            let text = format!("{branch} {i}");
+            let from = format!("commit refs/heads/{branch}\ncommitter A <a@example.com> {time}");
+            format!("{from} +0000\ndata {}\n{text}\n", text.len())
+        })
+        .collect();
+    let stream = place.home().join("stream");
+    fs::write(&stream, commits).unwrap();
+    let done = Command::new("/usr/bin/git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(place.repo())
+        .stdin(fs::File::open(stream).unwrap())
+        .status();
+    assert!(done.unwrap().success());
+}
+
+/// From 16,384 objects on a short name has 8 letters. Git counts only those in packs.
+#[test]
+fn single_files_do_not_lengthen_the_short_names() {
+    let place = Place::new();
+    let args = ["rev-parse", "--short", "HEAD"];
+    let letters = |count: usize| {
+        place.same(&place.repo(), &args);
+        assert_eq!(place.git(&args).len(), count);
+    };
+    import(&place, "packed", 8_150);
+    // The second pack holds the objects of the first one again, and they count twice.
+    place.git(&["repack", "-q", "-a"]);
+    import(&place, "single", 90);
+    let counts = place.git(&["count-objects", "-v"]);
+    let count = |name: &str| -> usize {
+        let mut lines = counts.lines();
+        let count = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+        count.unwrap().parse().unwrap()
+    };
+    let packed = count("in-pack");
+    assert!(packed < 16_384 && packed + count("count") >= 16_384);
+    letters(7);
+    import(&place, "more", 200);
+    letters(8);
+    // With one index for all packs they count once.
+    place.git(&["multi-pack-index", "write"]);
+    assert_eq!(place.git(&args).len(), 7);
+    place.left_to_git(&args, None);
+}
+
 #[test]
 fn short_names_grow_until_they_are_the_only_ones() {
     let place = Place::new();
     place.git(&["config", "core.abbrev", "4"]);
     // With 700 objects several of them start with the same four letters.
-    let tree = place.git(&["write-tree"]);
-    let names: String = (0..700)
-        .map(|i| {
-            format!(
-                "commit refs/heads/many\ncommitter A <a@example.com> {} +0000\ndata 4\nc{i:03}\n",
-                1_700_001_000 + i
-            )
-        })
-        .collect();
-    assert!(!tree.is_empty());
-    fs::write(place.home().join("stream"), names).unwrap();
-    let done = Command::new("/usr/bin/git")
-        .args(["fast-import", "--quiet"])
-        .current_dir(place.repo())
-        .stdin(fs::File::open(place.home().join("stream")).unwrap())
-        .status()
-        .unwrap();
-    assert!(done.success());
-    let args = ["log", "--oneline", "-700", "many"];
-    place.same(&place.repo(), &args);
-    let lines = place.own(&place.repo(), &args, None).stdout;
-    let lines = String::from_utf8(lines).unwrap();
-    assert!(lines.lines().any(|line| line.find(' ') > Some(4)));
+    import(&place, "many", 700);
+    let ids = place.git(&["rev-list", "many"]);
+    let mut ids: Vec<_> = ids.lines().collect();
+    ids.sort_unstable();
+    let mut pairs = ids.windows(2);
+    let pair = pairs.find(|pair| pair[0][..4] == pair[1][..4]).unwrap();
+    let first = (5..).find(|&n| pair[0][..n] != pair[1][..n]).unwrap();
+    let compare = || {
+        let args = ["log", "--oneline", "-700", "many"];
+        place.same(&place.repo(), &args);
+        let lines = place.own(&place.repo(), &args, None).stdout;
+        let lines = String::from_utf8(lines).unwrap();
+        assert!(lines.lines().any(|line| line.find(' ') > Some(4)));
+        // Git says that the start of a name has two meanings.
+        place.left_to_git(&["rev-parse", &pair[0][..4]], None);
+        for id in pair {
+            place.same(&place.repo(), &["rev-parse", &id[..first]]);
+        }
+    };
+    compare();
+    // The same with a file for each object.
+    let folder = place.repo().join(".git/objects/pack");
+    let packs = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap());
+    let away = place.home().join("away");
+    fs::create_dir(&away).unwrap();
+    for entry in packs {
+        fs::rename(entry.path(), away.join(entry.file_name())).unwrap();
+    }
+    for entry in fs::read_dir(&away).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|end| end == "pack") {
+            let done = Command::new("/usr/bin/git")
+                .args(["unpack-objects", "-q"])
+                .current_dir(place.repo())
+                .stdin(fs::File::open(path).unwrap())
+                .status();
+            assert!(done.unwrap().success());
+        }
+    }
+    compare();
+}
+
+/// A repository can hold 256 folders of objects, and macOS opens folders one after the other for
+/// all programs. A short name needs only the one that holds names like it.
+#[test]
+fn a_short_name_opens_only_the_folder_that_can_hold_equal_ones() {
+    let place = Place::new();
+    let objects = place.repo().join(".git/objects");
+    let id = place.git(&["rev-parse", "HEAD"]);
+    let mut closed = Vec::new();
+    for entry in fs::read_dir(&objects).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().len() == 2 && !path.ends_with(&id[..2]) {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            closed.push(path);
+        }
+    }
+    assert!(closed.len() > 5);
+    place.same(&place.repo(), &["rev-parse", "--short", "HEAD"]);
+    // The parents are in the other folders.
+    place.left_to_git(&["log", "--oneline", "-1"], None);
+    for path in closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 /// Each of these can change the answer, the messages or the exit code.

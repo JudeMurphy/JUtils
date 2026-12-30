@@ -158,7 +158,7 @@ fn row<'a>(objects: &Objects, &(entry, change, attributes): &Work<'a>) -> Option
         Change::Deleted => None,
         _ => Some(content(entry, attributes)?),
     };
-    let (kind, old) = objects.read(&entry.id(), 0)?;
+    let (kind, old) = objects.read(&entry.id())?;
     if kind != BLOB {
         return None;
     }

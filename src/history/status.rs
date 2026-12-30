@@ -325,13 +325,20 @@ fn shown(out: &mut Vec<u8>, letters: &str, path: &str) {
     out.extend_from_slice(format!("{letters} {quote}{path}{quote}\n").as_bytes());
 }
 
-pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
-    let mut locks = match std::env::var("GIT_OPTIONAL_LOCKS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("1" | "true") => true,
-        Ok("0" | "false") => false,
-        _ => return None,
-    };
-    let (mut folder, mut rest) = (PathBuf::from("."), args);
+/// What the arguments after `git` ask for.
+pub(crate) struct Form {
+    folder: PathBuf,
+    /// Git may write its index.
+    locks: bool,
+    /// The numbers of changed lines instead of the names.
+    stat: bool,
+    /// Paths as seen from the folder.
+    relative: bool,
+}
+
+/// None for everything else than the forms known here.
+pub(crate) fn form(args: &[&str]) -> Option<Form> {
+    let (mut folder, mut rest, mut locks) = (PathBuf::from("."), args, true);
     loop {
         rest = match rest {
             ["--no-optional-locks", tail @ ..] => {
@@ -352,22 +359,41 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         ["status", "--short" | "-s"] => (false, true),
         _ => return None,
     };
-    if !usual_environment() || std::env::var_os("DEVELOPER_DIR").is_some() {
+    Some(Form {
+        folder,
+        locks,
+        stat,
+        relative,
+    })
+}
+
+pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
+    let Form {
+        folder,
+        mut locks,
+        stat,
+        relative,
+    } = form(args)?;
+    match std::env::var("GIT_OPTIONAL_LOCKS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("1" | "true") => {}
+        Ok("0" | "false") => locks = false,
+        _ => return None,
+    }
+    let vars = Variables::new(std::env::vars_os());
+    if !vars.usual() || vars.get("DEVELOPER_DIR").is_some() {
         return None;
     }
     let columns = match std::env::var("COLUMNS") {
         Ok(text) if stat => text.parse().ok().filter(|n| (1..10_000).contains(n))?,
         _ => 80,
     };
-    let git = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|p| p.join("git"))
-        .find(|p| p.is_file())?;
+    let git = vars.git()?;
     let apple = git == Path::new("/usr/bin/git");
     if !apple && git != Path::new("/opt/homebrew/bin/git") {
         return None;
     }
     let folder = fs::canonicalize(folder).ok()?;
-    let repo = Repository::open(&folder, false, true)?;
+    let repo = Repository::open(&folder, &git, &vars, true)?;
     let top = &repo.tree;
     // Only bypass Apple's developer-tool launcher for the same selected Git.
     // Leave developer overrides, custom filters and submodule helpers to PATH.
@@ -437,9 +463,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         .flat_map(|part| part.changes.drain(..))
         .collect();
     changes.sort_unstable_by_key(|change| change.0);
-    let own = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("git"),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".config/git"),
+    let own = match vars.get("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Path::new(dir).join("git"),
+        None => Path::new(vars.get("HOME")?).join(".config/git"),
     };
     let mut attributes = None;
     let mut content_of = |entry: Entry<'_>| {

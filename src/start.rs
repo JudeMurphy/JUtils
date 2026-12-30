@@ -267,7 +267,7 @@ fn a_function_is_found_wherever_it_lives() {
     let child = unsafe { libc::fork() };
     if child == 0 {
         unsafe {
-            (&raw mut (*(&raw mut FIRST)).to).write_volatile(std::ptr::null_mut());
+            (&raw mut FIRST.to).write_volatile(std::ptr::null_mut());
             libc::_exit(0)
         }
     }

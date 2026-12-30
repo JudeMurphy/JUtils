@@ -7,6 +7,12 @@ mod collate;
 mod diff;
 mod files;
 mod filters;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // Starting Git belongs to the standalone command.
+mod git_config;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The state of the files needs threads and moves the current folder.
+mod history;
 #[allow(dead_code)] // Folders belong to the standalone command.
 mod lines;
 #[cfg(target_os = "macos")]
@@ -37,6 +43,25 @@ use std::{fs, io, path::Path};
 /// Let the shell defer explicit native commands before opening a private input.
 pub fn private_path(path: &[u8]) -> bool {
     path.split(|&b| b == b'/').any(files::privacy::component)
+}
+
+/// What this Git would print for the arguments after its name, read from the repository alone.
+/// The folder and the exported variables are those of the shell.
+#[cfg(target_os = "macos")]
+pub fn git(
+    cwd: &Path,
+    program: &Path,
+    variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    args: &[&str],
+) -> Option<Vec<u8>> {
+    history::answer_in(cwd, program, &history::Variables::new(variables), args)
+}
+
+/// Whether the standalone command can answer these arguments of Git, which are about the state of
+/// the files. It hands over to the first Git on PATH when it finds that it can not.
+#[cfg(target_os = "macos")]
+pub fn git_state(args: &[&str]) -> bool {
+    history::status::form(args).is_some()
 }
 
 /// Prepare a complete read before committing any output. The host checks command
@@ -728,4 +753,78 @@ fn ls_answers_like_the_program() {
     }
     fs::remove_dir_all(&dir).unwrap();
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The shell can stand in another folder and have other variables than its process.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let program = Path::new("/usr/bin/git");
+    let real = |args: &[&str]| {
+        let done = Command::new(program)
+            .args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{args:?} {done:?}");
+        done.stdout
+    };
+    let own = |cwd: &str, args: &[&str], extra: Option<(&str, &str)>| {
+        let home = ("HOME", dir.to_str().unwrap());
+        let variables = [home].into_iter().chain(extra);
+        let variables = variables.map(|(key, value)| (key.into(), value.into()));
+        git(&dir.join(cwd), program, variables, args)
+    };
+    real(&["init", "-q", "one/two"]);
+    fs::write(dir.join("one/two/file"), "text\n").unwrap();
+    real(&["-C", "one/two", "add", "file"]);
+    let name = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+    let commit = ["-C", "one/two", "commit", "-qm", "first"];
+    real(&[&name[..], &commit].concat());
+    for args in [
+        &["log", "--oneline", "-1"][..],
+        &["rev-parse", "HEAD"],
+        &["show", "HEAD:file"],
+    ] {
+        let whole = Some(real(&[&["-C", "one/two"], args].concat()));
+        assert_eq!(own("one/two", args, None), whole);
+        assert_eq!(own("one", &[&["-C", "two"], args].concat(), None), whole);
+        for extra in [
+            ("GIT_DIR", "x"),
+            ("DEVELOPER_DIR", "/x"),
+            ("HOME", ""),
+            ("GIT_CONFIG_GLOBAL", dir.join("own").to_str().unwrap()),
+        ] {
+            fs::write(dir.join("own"), "[log]\ndecorate = full\n").unwrap();
+            // The last value of a variable is not looked for, a shell has only one.
+            let one = if extra.0 == "HOME" {
+                git(
+                    &dir.join("one/two"),
+                    program,
+                    [(extra.0.into(), extra.1.into())].into_iter(),
+                    args,
+                )
+            } else {
+                own("one/two", args, Some(extra))
+            };
+            assert_eq!(one, None, "{extra:?}");
+        }
+        assert_eq!(own("one", args, None), None);
+    }
+    for (args, known) in [
+        ("status --short", true),
+        ("-C one --no-pager diff --stat", true),
+        ("--no-optional-locks status -s", true),
+        ("status", false),
+        ("diff", false),
+        ("log --oneline -1", false),
+    ] {
+        assert_eq!(git_state(&args.split(' ').collect::<Vec<_>>()), known, "{args}");
+    }
 }
