@@ -33,6 +33,9 @@ const TOTAL_LIMIT: usize = 64 << 20;
 const PIECE: usize = 64 << 10;
 /// From this size on ripgrep's engine is worth its start.
 const LARGE: usize = 1 << 20;
+/// ripgrep writes pieces of this size. It does not look at what happens to the last one, which
+/// it writes when its search is over.
+pub(crate) const PRINTED: usize = 8 << 10;
 /// Files that a thread takes at a time. Threads in one folder wait for each other.
 const GROUP: usize = 128;
 
@@ -57,6 +60,8 @@ struct Ask<'a> {
     around: usize,
     before: Option<usize>,
     after: Option<usize>,
+    threads: usize,
+    sorted: bool,
 }
 
 impl<'a> Ask<'a> {
@@ -88,6 +93,7 @@ impl<'a> Ask<'a> {
                         if value != if name == "color" { "never" } else { "path" } {
                             return None;
                         }
+                        ask.sorted |= name == "sort";
                         continue;
                     }
                     _ if value.is_some() => return None,
@@ -191,8 +197,8 @@ impl<'a> Ask<'a> {
             'A' => self.after = Some(count()?),
             'B' => self.before = Some(count()?),
             'C' => self.around = count()?,
-            // The answer does not depend on the number of threads.
-            _ => drop(count()?),
+            // Only the status without a reader depends on the number of threads.
+            _ => self.threads = count()?,
         }
         Some(())
     }
@@ -974,6 +980,8 @@ pub(crate) fn run_with_head(
         }
         folders.push((root, path));
     }
+    // ripgrep searches these with one thread, which writes while it searches.
+    let mut alone = ask.sorted || ask.threads == 1 || folders.is_empty() && roots.len() < 2;
     // Explicit files and pipe input never consult directory ignore rules or start workers.
     let current = std::env::current_dir().ok()?;
     let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
@@ -1112,10 +1120,19 @@ pub(crate) fn run_with_head(
                 out.write_all(b"--\n")?;
             }
             out.write_all(&found.text)?;
+            if alone && found.shown.len() + found.text.len() > PRINTED {
+                out.flush()?;
+            }
+            alone = false;
         }
         Ok(u8::from(found.is_empty()))
     };
-    Some(write())
+    let done: io::Result<u8> = write();
+    Some(match done {
+        // Several threads count a file before they write it. One thread counts it afterwards.
+        Err(e) if !alone && e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        done => done,
+    })
 }
 
 #[test]

@@ -1029,7 +1029,7 @@ fn main() -> ExitCode {
         if !dst.is_file() && !dst.file_type().is_fifo() && !is_dev_null(dst) {
             return native();
         }
-        // Keep Rust's ignored SIGPIPE. Like rg, a closed reader after a match is success.
+        // Keep Rust's ignored SIGPIPE. Like rg, a closed reader ends the search without a message.
     } else {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -1107,6 +1107,13 @@ fn main() -> ExitCode {
         ("pipe", Some(a)) if writable => records::pipeline(a, c, &mut out),
         #[cfg(target_os = "macos")]
         ("rg", Some(a)) if fast => files::run(tool, a, c, &mut out)
+            .map(|done| {
+                let status = done?;
+                if out.buffer().len() > folders::PRINTED {
+                    out.flush()?;
+                }
+                Ok(status)
+            })
             .or_else(|| folders::run(a, folders::quiet(0), None, &mut out)),
         (_, Some(a)) if fast => files::run(tool, a, c, &mut out),
         _ => None,
@@ -1128,9 +1135,15 @@ fn main() -> ExitCode {
 }
 
 fn finish(tool: &str, result: io::Result<u8>, out: &mut impl Write) -> ExitCode {
-    match result.and_then(|status| out.flush().map(|_| status)) {
+    let gone = |e: &io::Error| tool == "rg" && e.kind() == io::ErrorKind::BrokenPipe;
+    let done = result.and_then(|status| match out.flush() {
+        Err(e) if gone(&e) => Ok(status),
+        done => done.map(|()| status),
+    });
+    match done {
         Ok(n) => ExitCode::from(n),
-        Err(e) if tool == "rg" && e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        // ripgrep only counts the files before the one whose lines nobody read.
+        Err(e) if gone(&e) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("{tool}: {e}");
             ExitCode::from(if matches!(tool, "grep" | "rg") { 2 } else { 1 })

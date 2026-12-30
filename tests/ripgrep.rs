@@ -476,6 +476,68 @@ fn large_files_answer_like_ripgrep() {
     }
 }
 
+/// A search with one thread stops at the first piece that nobody reads and does not count the
+/// file it is in. Several threads count a file before they write it.
+#[test]
+fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("two")).unwrap();
+    for (name, rows) in [
+        ("few", 9),
+        ("many", 40_000),
+        ("two/a", 40_000),
+        ("two/b", 9),
+    ] {
+        fs::write(dir.path().join(name), "a row of text\n".repeat(rows)).unwrap();
+    }
+    let cases: &[&[&str]] = &[
+        &["row", "few"],
+        &["row", "many"],
+        &["-n", "r.w", "many"],
+        &["-c", "row", "many"],
+        &["-l", "row", "many"],
+        &["row"],
+        &["row", "many", "few"],
+        &["-j1", "row", "many", "few"],
+        &["-j1", "row", "few", "many"],
+        &["-j1", "-j4", "row", "many", "few"],
+        &["row", "two"],
+        &["--sort", "path", "row", "two"],
+        &["none", "many"],
+    ];
+    for args in cases {
+        for bytes in [0, 100] {
+            let run = |program: &str, first: &[&str]| {
+                let (reader, writer) = std::io::pipe().unwrap();
+                // Either gone before the start, or while the program waits for it.
+                let reader = Some(reader).filter(|_| bytes > 0);
+                let mut child = Command::new(program)
+                    .args(first)
+                    .args(*args)
+                    .current_dir(&dir)
+                    .env_remove("RIPGREP_CONFIG_PATH")
+                    .stdin(fs::File::open(dir.path().join("many")).unwrap())
+                    .stdout(writer)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                if let Some(reader) = reader {
+                    let mut text = Vec::new();
+                    reader.take(bytes).read_to_end(&mut text).unwrap();
+                }
+                let mut errors = String::new();
+                let stderr = child.stderr.as_mut().unwrap();
+                stderr.read_to_string(&mut errors).unwrap();
+                (child.wait().unwrap().code(), errors)
+            };
+            let want = run(&rg, &["--no-config"]);
+            let got = run(env!("CARGO_BIN_EXE_jutils"), &["rg"]);
+            assert_eq!(got, want, "{args:?} after {bytes} bytes");
+        }
+    }
+}
+
 #[test]
 fn rg_list_leaves_shared_stdin_at_the_first_matching_chunk() {
     use std::io::{Seek, SeekFrom};
