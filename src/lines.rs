@@ -622,6 +622,29 @@ enum Before {
     Other,
 }
 
+/// Goes through a text that begins with a line. A search for all hits asks again behind each
+/// one, so no question may look at the whole rest of a large file.
+pub(crate) struct Look {
+    /// Where the next piece starts.
+    pub(crate) at: usize,
+    ahead: usize,
+}
+
+impl Look {
+    pub(crate) fn from(at: usize) -> Self {
+        Self { at, ahead: 256 }
+    }
+
+    /// A few whole lines, and each time more than before.
+    pub(crate) fn next<'a>(&mut self, data: &'a [u8]) -> Option<&'a [u8]> {
+        let rest = data.get(self.at..).filter(|rest| !rest.is_empty())?;
+        let far = rest.get(self.ahead..).and_then(|far| memchr(b'\n', far));
+        let end = far.map_or(rest.len(), |i| self.ahead + i + 1);
+        self.ahead = (2 * self.ahead).min(64 << 10);
+        Some(&rest[..end])
+    }
+}
+
 impl Lines {
     /// A line matches when one of the patterns does.
     /// With `utf8` the answer holds for valid text, and with `only_ascii` for ASCII alone.
@@ -913,32 +936,34 @@ impl Lines {
         if self.system.is_none() {
             return self.scan(data);
         }
-        let mut at = 0;
-        loop {
-            let rest = &data[at..];
+        let mut look = Look::from(0);
+        while let Some(piece) = look.next(data) {
             let odd = if self.only_ascii {
-                rest.iter().position(|b| !b.is_ascii())
+                piece.iter().position(|b| !b.is_ascii())
             } else {
-                std::str::from_utf8(rest).err().map(|e| e.valid_up_to())
+                std::str::from_utf8(piece).err().map(|e| e.valid_up_to())
             };
-            let Some(odd) = odd.map(|i| at + i) else {
-                break;
-            };
-            let start = memrchr(b'\n', &data[at..odd]).map_or(at, |i| at + i + 1);
-            if let Some(i) = self.scan(&data[at..start]) {
-                return Some(at + i);
+            let start = odd.map_or(piece.len(), |odd| {
+                memrchr(b'\n', &piece[..odd]).map_or(0, |i| i + 1)
+            });
+            if let Some(i) = self.scan(&piece[..start]) {
+                return Some(look.at + i);
             }
+            let Some(odd) = odd else {
+                look.at += start;
+                continue;
+            };
             let Some(system) = self.system() else {
                 self.failed.store(true, Relaxed);
                 return None;
             };
-            let end = memchr(b'\n', &data[odd..]).map_or(data.len(), |i| odd + i);
-            if system.matches(&data[start..end]) {
-                return Some(start);
+            let end = memchr(b'\n', &piece[odd..]).map_or(piece.len(), |i| odd + i);
+            if system.matches(&piece[start..end]) {
+                return Some(look.at + start);
             }
-            at = data.len().min(end + 1);
+            look.at += end + 1;
         }
-        self.scan(&data[at..]).map(|i| at + i)
+        None
     }
 
     fn scan(&self, data: &[u8]) -> Option<usize> {
@@ -989,6 +1014,21 @@ fn several_ways_to_match_nothing_are_left_to_macos() {
     ] {
         assert!(new(pattern, Syntax::Extended).is_some(), "{pattern}");
     }
+}
+
+/// Each hit looked through the whole rest of the file. 12,000 of them took 1.4 s, not 0.03.
+#[test]
+fn a_hit_does_not_look_at_the_rest_of_a_large_file() {
+    let mut text = b"id\n".to_vec();
+    text.extend("\u{e9}\n".repeat(8 << 20).bytes());
+    let lines = Lines::like_grep(&["i[d]"], Syntax::Basic, false, Bounds::Open).unwrap();
+    let time = || {
+        let start = std::time::Instant::now();
+        assert_eq!(lines.find(&text), Some(1));
+        start.elapsed()
+    };
+    let best = (0..5).map(|_| time()).min().unwrap();
+    assert!(best < std::time::Duration::from_millis(1), "{best:?}");
 }
 
 #[test]

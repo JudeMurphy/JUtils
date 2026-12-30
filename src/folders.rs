@@ -2,7 +2,7 @@
 //! None means that nothing was written and ripgrep itself has to answer.
 use crate::crowd::{OnCrash, THREADS, Turns};
 use crate::files::Outcome;
-use crate::lines::{Bounds, Syntax};
+use crate::lines::{Bounds, Look, Syntax};
 use crate::named::{Output, choose};
 use crate::rules::{Choice, Level, Present, Rules};
 use crate::tree::{Matcher, Request};
@@ -346,19 +346,22 @@ impl<'a> Judge<'a> {
         }
         let exact = self.exact()?;
         let find = |rows: &[u8]| {
-            let mut at = 0;
-            while at < rows.len() {
-                let hit = exact.find(&rows[at..])?;
-                let start = memrchr(b'\n', &rows[at..at + hit.start()]).map_or(at, |i| at + i + 1);
-                if start == rows.len() {
-                    return None;
-                }
-                let end = memchr(b'\n', &rows[start..]).map_or(rows.len(), |i| start + i);
+            let mut look = Look::from(0);
+            while let Some(piece) = look.next(rows) {
+                let hit = exact.find(piece).map(|hit| hit.range());
+                let start = hit.as_ref().map_or(piece.len(), |hit| {
+                    memrchr(b'\n', &piece[..hit.start]).map_or(0, |i| i + 1)
+                });
+                let Some(hit) = hit.filter(|_| start < piece.len()) else {
+                    look.at += piece.len();
+                    continue;
+                };
+                let end = memchr(b'\n', &piece[start..]).map_or(piece.len(), |i| start + i);
                 // A match that goes on in the next line does not count.
-                if at + hit.end() <= end || exact.is_match(&rows[start..end]) {
-                    return Some(start);
+                if hit.end <= end || exact.is_match(&piece[start..end]) {
+                    return Some(look.at + start);
                 }
-                at = end + 1;
+                look = Look::from(look.at + end + 1);
             }
             None
         };
@@ -407,6 +410,61 @@ fn count_byte_lines(rows: &[u8], byte: u8) -> u64 {
         }
     }
     count + u64::from(pending)
+}
+
+/// A match that can go on over line ends went to the last hit of the file, once for each line.
+/// 26,000 lines took more than 20 s.
+#[test]
+fn a_match_over_line_ends_costs_no_more_than_its_line() {
+    let ask = Ask::new(&["--no-config", "^[^#]*ERROR", "file"]).unwrap();
+    let judge = Judge {
+        matcher: None,
+        ..Judge::new(&ask).unwrap()
+    };
+    let row = |i| {
+        format!(
+            "{i} {} a longer row of a log\n",
+            if i % 20 == 0 { "ERROR" } else { "" }
+        )
+    };
+    let rows: String = (0..8000).map(row).collect();
+    let time = || {
+        let start = Instant::now();
+        assert_eq!(judge.count(rows.as_bytes(), false), Some(400));
+        start.elapsed()
+    };
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 100 });
+    assert!((0..5).any(|_| time() < limit));
+}
+
+#[test]
+fn a_line_matches_as_if_it_were_alone() {
+    let mut random = rand_mt::Mt64::new(20261230);
+    for pattern in [
+        "^$", r"^\s*$", r"\s+b", "[^b]*a", "a$|^b", r"\Bb\b", r"a\s*", "(?:)",
+    ] {
+        let ask = Ask::new(&["--no-config", pattern, "file"]).unwrap();
+        let judge = Judge {
+            matcher: None,
+            ..Judge::new(&ask).unwrap()
+        };
+        for size in (0..2000).step_by(41) {
+            let rows: Vec<u8> = (0..size)
+                .map(|_| b"ab  \n"[random.next_u64() as usize % 5])
+                .collect();
+            let mut at = 0;
+            let mut want = Vec::new();
+            for line in rows.split_inclusive(|&b| b == b'\n') {
+                let text = line.strip_suffix(b"\n").unwrap_or(line);
+                if judge.exact().unwrap().is_match(text) {
+                    want.push((at, at + text.len()));
+                }
+                at += line.len();
+            }
+            let found = judge.lines(&rows, false, usize::MAX);
+            assert_eq!(found, Some(want), "{pattern} {rows:?}");
+        }
+    }
 }
 
 #[test]
