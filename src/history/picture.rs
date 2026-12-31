@@ -9,6 +9,8 @@ use std::os::unix::ffi::OsStringExt;
 /// The files with attributes, read when a change needs them.
 pub(super) struct Attributes<'a> {
     entries: &'a Entries<'a>,
+    /// The folder with the files, as seen from the current one.
+    top: PathBuf,
     fold: bool,
     /// Those of the repository, then those of the user and of the machine.
     first: Vec<Line>,
@@ -97,6 +99,7 @@ impl<'a> Attributes<'a> {
         repo: &Repository,
         own: &Path,
         machine: &[PathBuf],
+        top: PathBuf,
     ) -> Option<Self> {
         let read = |path: &Path| attributes(&small(path)?.unwrap_or_default(), repo.ignore_case);
         let mut last = Vec::new();
@@ -107,6 +110,7 @@ impl<'a> Attributes<'a> {
         let first = read(&repo.common.join("info/attributes"))?;
         Some(Self {
             entries,
+            top,
             fold: repo.ignore_case,
             first,
             last,
@@ -140,7 +144,7 @@ impl<'a> Attributes<'a> {
             let folder = &path[..start];
             if !self.folders.contains_key(folder) {
                 let file = format!("{folder}.gitattributes");
-                let data = local(Path::new(&file))?;
+                let data = local(&self.top.join(&file))?;
                 // Without the file Git takes the one in its index.
                 let tracked = |at| entries.file(at, b".gitattributes").is_some();
                 if data.is_none() && entries.home(&file).is_some_and(tracked) {

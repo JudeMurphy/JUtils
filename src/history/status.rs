@@ -627,15 +627,6 @@ impl Call {
         Some(format!("{from}{end}"))
     }
 
-    /// The folder with the settings of the user.
-    fn personal(&self) -> Option<PathBuf> {
-        let set = self.vars.get("XDG_CONFIG_HOME");
-        Some(match set.filter(|dir| !dir.is_empty()) {
-            Some(dir) => Path::new(dir).join("git"),
-            None => Path::new(self.vars.get("HOME")?).join(".config/git"),
-        })
-    }
-
     pub(super) fn attributes<'a>(&self, entries: &'a Entries<'a>) -> Option<Attributes<'a>> {
         let machine = match self.program {
             Some(git) => vec![
@@ -644,8 +635,18 @@ impl Call {
             ],
             None => vec!["/opt/homebrew/etc/gitattributes".into()],
         };
-        Attributes::new(entries, &self.repo, &self.personal()?, &machine)
+        let own = personal(&self.vars)?;
+        Attributes::new(entries, &self.repo, &own, &machine, PathBuf::new())
     }
+}
+
+/// The folder with the settings of the user.
+pub(super) fn personal(vars: &Variables) -> Option<PathBuf> {
+    let set = vars.get("XDG_CONFIG_HOME");
+    Some(match set.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Path::new(dir).join("git"),
+        None => Path::new(vars.get("HOME")?).join(".config/git"),
+    })
 }
 
 /// `selected` is the program for a call that goes to Git.
@@ -797,7 +798,7 @@ pub(crate) fn read_for(
         let read = |path: PathBuf| Rules::read(&small(&path)?.unwrap_or_default(), fold);
         let everywhere = [
             read(repo.common.join("info/exclude"))?,
-            read(call.personal()?.join("ignore"))?,
+            read(personal(&call.vars)?.join("ignore"))?,
         ];
         for path in Ignored::new(entries, fold, everywhere).untracked(others)? {
             shown(&mut out, "??", &path);

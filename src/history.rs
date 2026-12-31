@@ -13,12 +13,16 @@ use std::sync::OnceLock;
 pub(crate) mod difference;
 mod edits;
 mod entries;
+mod graph;
 pub(crate) mod grep;
 mod ignored;
 mod patch;
 mod patterns;
 mod picture;
 mod places;
+pub(crate) mod race;
+mod reader;
+pub(crate) mod search;
 mod state;
 pub(crate) mod status;
 
@@ -149,6 +153,11 @@ fn enters(common: &Path) -> bool {
 
 /// A small text file. The outer None is an error, the inner one a missing file.
 fn small(path: &Path) -> Option<Option<Vec<u8>>> {
+    Some(kept(path)?.map(|(text, _)| text))
+}
+
+/// The same with the open file.
+fn kept(path: &Path) -> Option<Option<(Vec<u8>, File)>> {
     let (file, len) = match opened(path) {
         Ok(found) => found,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -159,8 +168,11 @@ fn small(path: &Path) -> Option<Option<Vec<u8>>> {
     let len = len.min(LARGEST as u64);
     // With room to spare one call reads it all and the next one finds the end.
     let mut data = Vec::with_capacity(len as usize + 32);
-    file.take(LARGEST as u64).read_to_end(&mut data).ok()?;
-    (data.len() < LARGEST).then_some(Some(data))
+    (&file)
+        .take(LARGEST as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() < LARGEST).then_some(Some((data, file)))
 }
 
 /// Whether something has this name, as Git asks it. None is an error that Git ends with.
@@ -300,10 +312,34 @@ impl Pack {
     fn record(&self, at: u64, most: usize) -> Option<(Record, Vec<u8>)> {
         let (file, end) = self.data()?;
         // Room for a whole commit.
-        let mut head = [0; 1024];
-        let n = usize::try_from(end.checked_sub(at)?).ok()?.min(head.len());
-        file.read_exact_at(&mut head[..n], at).ok()?;
-        let head = &head[..n];
+        let mut start = [0; 1024];
+        let n = usize::try_from(end.checked_sub(at)?).ok()?.min(start.len());
+        file.read_exact_at(&mut start[..n], at).ok()?;
+        let start = &start[..n];
+        let head = Head::read(start, at, most)?;
+        let at = at + head.start as u64;
+        let most = head.most().min(usize::try_from(end - at).ok()?);
+        if let Some(data) = start.get(head.start..head.start + most) {
+            return head.record(data);
+        }
+        let mut more = vec![0; most];
+        file.read_exact_at(&mut more, at).ok()?;
+        head.record(&more)
+    }
+}
+
+/// The first bytes of an object in a pack.
+struct Head {
+    record: Record,
+    /// Where its data starts.
+    start: usize,
+    /// The length of its data without compression.
+    size: usize,
+}
+
+impl Head {
+    /// `at` is the place of the object in its pack. None also for more than `most` bytes.
+    fn read(head: &[u8], at: u64, most: usize) -> Option<Self> {
         let mut next = 0;
         let mut byte = || {
             next += 1;
@@ -336,23 +372,22 @@ impl Pack {
             }
             _ => return None,
         };
-        if size > most {
-            return None;
-        }
-        // Data that does not get smaller grows by less than this.
-        let start = at + next as u64;
-        let most = (size + size / 1000 + 128).min(usize::try_from(end - start).ok()?);
-        let mut more = Vec::new();
-        let data = match head.get(next..next + most) {
-            Some(data) => data,
-            None => {
-                more.resize(most, 0);
-                file.read_exact_at(&mut more, start).ok()?;
-                &more
-            }
-        };
-        let (data, _) = inflate(data, size.max(1))??;
-        (data.len() == size).then_some((record, data))
+        (size <= most).then_some(Self {
+            record,
+            start: next,
+            size,
+        })
+    }
+
+    /// Data that does not get smaller grows by less than this.
+    fn most(&self) -> usize {
+        self.size + self.size / 1000 + 128
+    }
+
+    fn record(self, data: &[u8]) -> Option<(Record, Vec<u8>)> {
+        let data = &data[..data.len().min(self.most())];
+        let (data, _) = inflate(data, self.size.max(1))??;
+        (data.len() == self.size).then_some((self.record, data))
     }
 }
 
@@ -405,6 +440,32 @@ fn patched(base: &[u8], delta: &[u8], most: usize) -> Option<Vec<u8>> {
         out.extend_from_slice(base.get(from..from + len)?);
     }
     (out.len() == after).then_some(out)
+}
+
+/// An object as it is in a file of its own.
+fn unpacked(whole: &[u8], most: usize) -> Option<(u8, Vec<u8>)> {
+    let mut room = (whole.len() * 4).max(4096);
+    let data = loop {
+        if room > most {
+            return None;
+        }
+        match inflate(whole, room)? {
+            // Git takes no object with something behind its end.
+            Some((data, used)) => break (used == whole.len()).then_some(data)?,
+            None => room *= 2,
+        }
+    };
+    let end = memchr::memchr(0, &data)?;
+    let (kind, size) = std::str::from_utf8(&data[..end]).ok()?.split_once(' ')?;
+    let kind = match kind {
+        "commit" => COMMIT,
+        "tree" => TREE,
+        "blob" => BLOB,
+        "tag" => TAG,
+        _ => return None,
+    };
+    let body = &data[end + 1..];
+    (size.parse() == Ok(body.len())).then(|| (kind, body.to_vec()))
 }
 
 struct Objects {
@@ -521,31 +582,8 @@ impl Objects {
     /// An object that has a file of its own.
     fn outside(&self, id: &Id, most: usize) -> Option<(u8, Vec<u8>)> {
         let name = text(id);
-        let whole = small(&self.folder.join(&name[..2]).join(&name[2..]))??;
-        let mut room = (whole.len() * 4).max(4096);
-        let data = loop {
-            if room > most {
-                return None;
-            }
-            match inflate(&whole, room)? {
-                // Git takes no object with something behind its end.
-                Some((data, used)) => break (used == whole.len()).then_some(data)?,
-                None => room *= 2,
-            }
-        };
-        let end = memchr::memchr(0, &data)?;
-        let (kind, size) = std::str::from_utf8(&data[..end]).ok()?.split_once(' ')?;
-        let kind = match kind {
-            "commit" => COMMIT,
-            "tree" => TREE,
-            "blob" => BLOB,
-            "tag" => TAG,
-            _ => return None,
-        };
-        let body = &data[end + 1..];
-        (size.parse() == Ok(body.len())).then(|| (kind, body.to_vec()))
+        unpacked(&small(&self.folder.join(&name[..2]).join(&name[2..]))??, most)
     }
-
     /// The names of the objects outside of packs that start with this byte.
     fn loose(&self, first: u8) -> Option<&[Id]> {
         let read = || {
@@ -698,8 +736,9 @@ struct Repository {
     own: PathBuf,
     common: PathBuf,
     packed: RefCell<Packed>,
-    /// The history of a shallow clone ends with these commits.
+    /// The history of a shallow clone ends with these commits, and this is their list.
     last: Vec<Id>,
+    list: Option<File>,
     /// Opened with the first object, a name alone needs none.
     objects: OnceCell<Option<Objects>>,
     abbrev: Option<usize>,
@@ -1018,14 +1057,16 @@ impl Repository {
             }
         }
         let packed = RefCell::new(Packed::read(&common)?);
-        let last = small(&common.join("shallow"))?.unwrap_or_default();
+        let (last, list) = kept(&common.join("shallow"))?.unzip();
+        // Git ends with an error at an empty line.
         let last = last
-            .split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(hex)
+            .unwrap_or_default()
+            .split_inclusive(|&b| b == b'\n')
+            .map(|line| hex(line.strip_suffix(b"\n").unwrap_or(line)))
             .collect::<Option<_>>()?;
         Some(Self {
             last,
+            list,
             tree: tree.to_owned(),
             objects: OnceCell::new(),
             own,
@@ -1451,31 +1492,103 @@ impl Commit {
     fn read(id: Id, data: Vec<u8>) -> Option<Self> {
         let message = memchr::memmem::find(&data, b"\n\n")? + 2;
         let mut parents = Vec::new();
-        let mut date = None;
         let mut lines = data[..message - 1].split(|&b| b == b'\n');
         lines.next()?.strip_prefix(b"tree ")?;
-        for line in lines {
-            if let Some(parent) = line.strip_prefix(b"parent ") {
-                parents.push(hex(parent)?);
-            } else if let Some(line) = line.strip_prefix(b"committer ") {
-                let end = memchr::memrchr(b'>', line)?;
-                let rest = std::str::from_utf8(line.get(end + 2..)?).ok()?;
-                date = Some(rest.split(' ').next()?.parse().ok()?);
-            } else if line.starts_with(b"encoding ") {
-                // Git turns such a text into UTF-8.
-                return None;
-            }
+        let mut line = lines.next()?;
+        while let Some(parent) = line.strip_prefix(b"parent ") {
+            parents.push(hex(parent)?);
+            line = lines.next()?;
         }
-        if data.contains(&0) {
+        // Git reads the date only at this place, and a commit without it is the oldest one.
+        line.strip_prefix(b"author ")?;
+        let line = lines.next()?.strip_prefix(b"committer ")?;
+        let end = memchr::memrchr(b'>', line)?;
+        let date = std::str::from_utf8(line.get(end + 2..)?).ok()?;
+        let date = date.split(' ').next().filter(|date| !date.starts_with('+'))?;
+        let date = date.parse().ok()?;
+        // Git turns a text with an encoding into UTF-8.
+        if lines.any(|line| line.starts_with(b"encoding ")) || data.contains(&0) {
             return None;
         }
         Some(Self {
             id,
             parents,
-            date: date?,
+            date,
             data,
             message,
         })
+    }
+
+    /// What stands behind the first paragraph.
+    fn body(&self) -> &[u8] {
+        let mut rest = &self.data[self.message..];
+        // Empty lines, those of the subject, and empty lines again.
+        for empty in [true, false, true] {
+            while !rest.is_empty() {
+                let end = memchr::memchr(b'\n', rest).map_or(rest.len(), |end| end + 1);
+                if rest[..end].iter().all(|b| space(*b)) != empty {
+                    break;
+                }
+                rest = &rest[end..];
+            }
+        }
+        rest
+    }
+
+    /// The date of the author or committer, in the time zone of their line. None for an unusual one.
+    fn date(&self, who: &[u8], form: u8, out: &mut Vec<u8>) -> Option<()> {
+        let mut lines = self.data[..self.message - 1].split(|&b| b == b'\n');
+        let line = lines.find_map(|line| line.strip_prefix(who))?;
+        let end = memchr::memrchr(b'>', line)?;
+        let date = std::str::from_utf8(line[end + 1..].strip_prefix(b" ")?).ok()?;
+        let (date, zone) = date.split_once(' ')?;
+        let (sign, zone) = zone.split_at_checked(1)?;
+        let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+        let good = zone.len() == 4 && digits(zone) && (1..=11).contains(&date.len()) && digits(date);
+        if !good || !line[..end].contains(&b'<') || lines.any(|line| line.starts_with(who)) {
+            return None;
+        }
+        let zone: i64 = match (sign, zone.parse().ok()?) {
+            ("+", zone) => zone,
+            ("-", zone) => -zone,
+            _ => return None,
+        };
+        let there = date.parse::<i64>().ok()? + (zone / 100 * 60 + zone % 100) * 60;
+        // Git ends at a day before 1970. A year has four digits in these forms.
+        if !(0..253_402_300_800).contains(&there) {
+            return None;
+        }
+        let mut parts = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: gmtime_r fills the parts when it returns them.
+        let parts = unsafe {
+            if libc::gmtime_r(&there, parts.as_mut_ptr()).is_null() {
+                return None;
+            }
+            parts.assume_init()
+        };
+        let (year, month) = (parts.tm_year + 1900, parts.tm_mon + 1);
+        let day = format!("{year:04}-{month:02}-{:02}", parts.tm_mday);
+        let time = format!("{:02}:{:02}:{:02}", parts.tm_hour, parts.tm_min, parts.tm_sec);
+        let text = match form {
+            b't' => date.to_owned(),
+            b'd' => {
+                const DAYS: &str = "SunMonTueWedThuFriSat";
+                const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+                let name = |all: &'static str, i: i32| &all[i as usize * 3..][..3];
+                let (day, month) = (name(DAYS, parts.tm_wday), name(MONTHS, parts.tm_mon));
+                format!("{day} {month} {} {time} {year} {zone:+05}", parts.tm_mday)
+            }
+            b'i' => format!("{day} {time} {zone:+05}"),
+            // Before 2.45 Git wrote +00:00 and not Z.
+            b'I' if zone == 0 => return None,
+            b'I' => {
+                let (sign, zone) = (if zone < 0 { '-' } else { '+' }, zone.abs());
+                format!("{day}T{time}{sign}{:02}:{:02}", zone / 100, zone % 100)
+            }
+            _ => day,
+        };
+        out.extend_from_slice(text.as_bytes());
+        Some(())
     }
 
     /// The first paragraph in one line.
@@ -1502,29 +1615,93 @@ fn space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-/// `--format` with the few parts that stand for one commit without its people.
-fn formatted(repo: &Repository, commit: &Commit, len: usize, format: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = format;
-    while let Some(at) = rest.find('%') {
-        out.extend_from_slice(&rest.as_bytes()[..at]);
-        let letter = *rest.as_bytes().get(at + 1)?;
-        match letter {
-            b'H' => out.extend_from_slice(text(&commit.id).as_bytes()),
-            b'h' => out.extend_from_slice(repo.short(&commit.id, len)?.as_bytes()),
-            b's' => commit.subject(&mut out),
-            b'n' => out.push(b'\n'),
-            b'%' => out.push(b'%'),
-            _ => return None,
+/// Whether all parts of a format are among those that `Style::write` knows.
+fn known(format: &str) -> bool {
+    let mut rest = format.bytes();
+    while rest.any(|b| b == b'%') {
+        let known = match rest.next() {
+            Some(b'a' | b'c') => matches!(rest.next(), Some(b'd' | b's' | b'i' | b'I' | b't')),
+            next => matches!(next, Some(b'H' | b'h' | b's' | b'b' | b'B' | b'n' | b'%')),
+        };
+        if !known {
+            return false;
         }
-        rest = &rest[at + 2..];
     }
-    out.extend_from_slice(rest.as_bytes());
-    Some(out)
+    true
+}
+
+/// How `log` writes a commit.
+#[derive(Default)]
+struct Style<'a> {
+    format: Option<&'a str>,
+    /// Dates as year, month and day.
+    days: bool,
+}
+
+impl<'a> Style<'a> {
+    /// None for an option that is not known here.
+    fn add(&mut self, arg: &'a str) -> Option<()> {
+        if arg == "--date=short" {
+            self.days = true;
+            return Some(());
+        }
+        let value = arg
+            .strip_prefix("--format=")
+            .or_else(|| arg.strip_prefix("--pretty="));
+        let format = match value {
+            None if arg == "--oneline" => "%h %s",
+            // A word is the name of a form, `format:` ends without a new line.
+            Some(value) if value.contains('%') && !value.starts_with("format:") => {
+                value.strip_prefix("tformat:").unwrap_or(value)
+            }
+            _ => return None,
+        };
+        (known(format) && self.format.replace(format).is_none()).then_some(())
+    }
+
+    /// The length of a short name, when there is one.
+    fn length(&self, repo: &Repository) -> Option<usize> {
+        if self.format?.contains("%h") {
+            repo.length()
+        } else {
+            Some(0)
+        }
+    }
+
+    /// One commit. Only the parts that need no other object and no names of people are known.
+    fn write(&self, repo: &Repository, commit: &Commit, len: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut rest = self.format?;
+        while let Some(at) = rest.find('%') {
+            out.extend_from_slice(&rest.as_bytes()[..at]);
+            let mut size = 2;
+            match &rest.as_bytes()[at + 1..] {
+                [b'H', ..] => out.extend_from_slice(text(&commit.id).as_bytes()),
+                [b'h', ..] => out.extend_from_slice(repo.short(&commit.id, len)?.as_bytes()),
+                [b's', ..] => commit.subject(&mut out),
+                [b'b', ..] => out.extend_from_slice(commit.body()),
+                [b'B', ..] => out.extend_from_slice(&commit.data[commit.message..]),
+                [b'n', ..] => out.push(b'\n'),
+                [b'%', ..] => out.push(b'%'),
+                [who @ (b'a' | b'c'), form @ (b'd' | b's' | b'i' | b'I' | b't'), ..] => {
+                    let who: &[u8] = if *who == b'a' { b"author " } else { b"committer " };
+                    // `%ad` takes its form from `--date`, the others have one.
+                    let form = if self.days && *form == b'd' { b's' } else { *form };
+                    commit.date(who, form, &mut out)?;
+                    size = 3;
+                }
+                _ => return None,
+            }
+            rest = &rest[at + size..];
+        }
+        out.extend_from_slice(rest.as_bytes());
+        out.push(b'\n');
+        Some(out)
+    }
 }
 
 fn log(repo: &Repository, folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let (mut count, mut format, mut start) = (None, None, None);
+    let (mut count, mut style, mut start) = (None, Style::default(), None);
     let mut rest = args.iter();
     while let Some(&arg) = rest.next() {
         let number = match arg {
@@ -1534,21 +1711,9 @@ fn log(repo: &Repository, folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
                 .or_else(|| arg.strip_prefix("-n"))
                 .or_else(|| arg.strip_prefix('-').filter(|n| !n.starts_with('-'))),
         };
-        let value = arg
-            .strip_prefix("--format=")
-            .or_else(|| arg.strip_prefix("--pretty=tformat:"));
         if let Some(number) = number {
             let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
             count = Some(number.parse::<usize>().ok().filter(|_| digits)?);
-        } else if arg == "--oneline" && format.is_none() {
-            format = Some("%h %s");
-        } else if let Some(value) = value.filter(|_| format.is_none()) {
-            let value = value.strip_prefix("tformat:").unwrap_or(value);
-            // A word is the name of a form, `format:` ends without a new line.
-            if !value.contains('%') || value.starts_with("format:") {
-                return None;
-            }
-            format = Some(value);
         } else if !arg.starts_with('-') && start.is_none() {
             // A file of this name would need `--`.
             if !missing(&folder.join(arg)) {
@@ -1556,17 +1721,12 @@ fn log(repo: &Repository, folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
             }
             start = Some(arg);
         } else {
-            return None;
+            style.add(arg)?;
         }
     }
     // Without an end Git shows the first lines earlier.
     let count = count.filter(|n| (1..=1000).contains(n))?;
-    let format = format?;
-    let len = if format.contains("%h") {
-        repo.length()?
-    } else {
-        0
-    };
+    let len = style.length(repo)?;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     // Newest first, and equal dates in the order in which they came.
@@ -1578,8 +1738,7 @@ fn log(repo: &Repository, folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
             break;
         }
         let commit = waiting.remove(0);
-        out.extend(formatted(repo, &commit, len, format)?);
-        out.push(b'\n');
+        out.extend(style.write(repo, &commit, len)?);
         // Git ends with an error when it cannot read one of them, also after the last commit.
         for &parent in &commit.parents {
             if seen.insert(parent) {

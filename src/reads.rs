@@ -2,6 +2,9 @@
 const SESSION: bool = false;
 const EMBEDDED: bool = true;
 mod alternatives;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // Writing and starting Git belong to the standalone command.
+mod caller;
 #[allow(dead_code)] // Only the standalone command follows the caller's locale.
 mod collate;
 #[cfg(target_os = "macos")]
@@ -96,13 +99,15 @@ pub fn git(
     answer.map(|answer| (0, answer))
 }
 
-/// Whether these arguments of Git are about the state of the files, in a form that the standalone
-/// command knows. It hands over to the first Git on PATH when it finds that it can not answer.
+/// Whether these arguments of Git are about the state of the files or a search in the history, in a
+/// form that the standalone command knows. It hands over to the first Git on PATH when it finds that
+/// it can not answer.
 #[cfg(target_os = "macos")]
 pub fn git_state(args: &[&str]) -> bool {
     history::status::form(args).is_some()
         || history::difference::form(args).is_some()
         || history::grep::form(args).is_some()
+        || history::search::form(args).is_some()
 }
 
 /// What ripgrep would print for the arguments after its name, for a shell in the folder `cwd`.
@@ -1037,6 +1042,8 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
         ("diff HEAD~1 -- src", true),
         ("diff --word-diff", false),
         ("log --oneline -1", false),
+        ("log --oneline -Sword -- src", true),
+        ("log --oneline -Sword --all", false),
     ] {
         assert_eq!(git_state(&args.split(' ').collect::<Vec<_>>()), known, "{args}");
     }

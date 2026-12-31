@@ -8,6 +8,7 @@ const EMBEDDED: bool = false;
 #[unsafe(link_section = "__TEXT,__jutils_read2")]
 static READ_ABI: u8 = 1;
 mod alternatives;
+mod caller;
 mod collate;
 #[cfg(target_os = "macos")]
 mod crowd;
@@ -60,7 +61,12 @@ mod tree;
 mod wait;
 
 #[cfg(target_os = "macos")]
+use caller::written;
+#[cfg(target_os = "macos")]
+use history::search::Form;
+#[cfg(target_os = "macos")]
 use recursive::is_dev_null;
+use caller::command;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, IsTerminal, Seek, Write};
@@ -104,6 +110,9 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
     if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
         let args: Vec<_> = raw.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
+        if let Some(form) = history::search::form(&args) {
+            return search(&form, &args, apple);
+        }
         let mut selected = None;
         let answer = if apple {
             None
@@ -119,31 +128,30 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
             (None, Some(program)) => return Some(exec(OsStr::new(program), raw)),
             (None, None) => (0, history::answer(&args, apple)?),
         };
-        // A closed pipe ends the program as it ends Git, which lifts a block of the signal too.
-        // SAFETY: no other thread runs here.
-        unsafe {
-            let pipe = 1 << (libc::SIGPIPE - 1);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &pipe, std::ptr::null_mut());
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL)
-        };
-        let mut out = io::stdout();
-        return Some(match out.write_all(&answer).and_then(|()| out.flush()) {
-            Ok(()) => ExitCode::from(code),
-            Err(e) => {
-                eprintln!("fatal: write failure on standard output: {e}");
-                ExitCode::from(128)
-            }
-        });
+        return Some(ExitCode::from(if written(&answer) { code } else { 128 }));
     }
     None
 }
 
-fn exec(program: &OsStr, args: &[OsString]) -> ExitCode {
-    execute(
-        Command::new(program)
-            .arg0(std::path::Path::new(program).file_name().unwrap_or(program))
-            .args(args),
-    )
+/// A search in the history. None leaves it to Git.
+#[cfg(target_os = "macos")]
+fn search(form: &Form<'_>, args: &[&str], apple: bool) -> Option<ExitCode> {
+    let program = if apple { git_config::apple_git() } else { "git" }.as_ref();
+    let find = || history::search::narrow(form, program);
+    if !form.own() {
+        if !stdio::inherited_closed(0) && !stdio::inherited_closed(2) {
+            history::race::race(command(program, args), find);
+        }
+        return None;
+    }
+    Some(match find()? {
+        Some(mut git) => execute(&mut git),
+        None => ExitCode::SUCCESS,
+    })
+}
+
+fn exec(program: &OsStr, args: &[impl AsRef<OsStr>]) -> ExitCode {
+    execute(&mut command(program, args))
 }
 
 fn execute(command: &mut Command) -> ExitCode {

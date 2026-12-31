@@ -117,6 +117,8 @@ On macOS, `jutils git status --short`, `status -sb`, `status --porcelain` and `g
 
 On macOS, `jutils git grep` searches the tracked files of the working tree without starting Git, with the same lines, order and exit status. It covers `-n -i -I -h -l -c -q -E -F -e -A -B -C` and paths such as `-- src '*.ts' ':!*.test.ts'`. It also searches one commit, as in `git grep -n word HEAD -- src`. Name a folder or a file type when you know it. `-w`, `-v`, `-o` and `-P` go to Git. It is no batch command, and Git alone opens tracked files with private names.
 
+To find when a text came or went use `jutils git log --oneline -S 'TEXT' -- PATH`, or `-G 'PATTERN'` for changed lines. JUtils finds the commits on several cores, and the output is the one of Git. `--oneline` and `--format='%h %as %s'` are fastest. `--stat` and `-p` need a Git that writes them. With `-1` or `| head -5` it stops at the first hits. A pattern needs two plain letters in a row in each alternative, so write `foo *bar` and not `foo[[:space:]]*bar`. Ranges, `--all`, `--since`, `-i`, `--follow` and `--decorate` leave the whole search to Git, which takes several times as long.
+
 Standalone calls can delegate to native tools and execute side effects. Keep writes and other Git commands outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
 
 ## Group supported reads
