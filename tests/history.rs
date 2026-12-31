@@ -10,18 +10,40 @@ struct Place {
 }
 
 impl Place {
-    /// A repository with a merge, a tag, equal dates and unusual messages.
-    fn new() -> Self {
+    /// An empty repository. The Git on PATH is the real one here.
+    fn empty() -> Self {
         let place = Self {
             dir: tempfile::tempdir().unwrap(),
         };
-        // Homebrew installs Git like this. Whoever gets here has started Git.
-        let git = place.home().join("Cellar/git/2.99/bin/git");
+        fs::create_dir(place.repo()).unwrap();
+        place.git(&["init", "-q", "-b", "main"]);
+        place
+    }
+
+    /// Homebrew installs Git like this. Whoever gets here has started Git.
+    fn fake(&self) {
+        let git = self.home().join("Cellar/git/2.99/bin/git");
         fs::create_dir_all(git.parent().unwrap()).unwrap();
         fs::write(&git, "#!/bin/sh\necho started\nexit 77\n").unwrap();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::create_dir_all(place.repo().join("sub")).unwrap();
-        place.git(&["init", "-q", "-b", "main"]);
+    }
+
+    /// Two commits and one file.
+    fn small() -> Self {
+        let place = Self::empty();
+        place.fake();
+        fs::write(place.repo().join("a.txt"), "a\n").unwrap();
+        place.git(&["add", "a.txt"]);
+        place.commit("one", "1700000000 +0000");
+        place.commit("two", "1700000100 +0000");
+        place
+    }
+
+    /// A repository with a merge, a tag, equal dates and unusual messages.
+    fn new() -> Self {
+        let place = Self::empty();
+        place.fake();
+        fs::create_dir(place.repo().join("sub")).unwrap();
         for (message, date) in [
             ("one", "1700000000 +0000"),
             ("two\nin two lines\n\nbody", "1700000100 +0000"),
@@ -286,6 +308,27 @@ fn short_names_grow_until_they_are_the_only_ones() {
     compare();
 }
 
+/// Folders without some rights. They get them back also when a test fails, else nobody can remove
+/// what it leaves behind.
+struct Closed(Vec<PathBuf>);
+
+impl Closed {
+    fn new(folders: Vec<PathBuf>, mode: u32) -> Self {
+        for folder in &folders {
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        Self(folders)
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        for folder in &self.0 {
+            let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
 /// A repository can hold 256 folders of objects, and macOS opens folders one after the other for
 /// all programs. A short name needs only the one that holds names like it.
 #[test]
@@ -293,21 +336,14 @@ fn a_short_name_opens_only_the_folder_that_can_hold_equal_ones() {
     let place = Place::new();
     let objects = place.repo().join(".git/objects");
     let id = place.git(&["rev-parse", "HEAD"]);
-    let mut closed = Vec::new();
-    for entry in fs::read_dir(&objects).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().unwrap().len() == 2 && !path.ends_with(&id[..2]) {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-            closed.push(path);
-        }
-    }
-    assert!(closed.len() > 5);
+    let folders = fs::read_dir(&objects).unwrap();
+    let mut folders: Vec<_> = folders.map(|entry| entry.unwrap().path()).collect();
+    folders.retain(|path| path.file_name().unwrap().len() == 2 && !path.ends_with(&id[..2]));
+    assert!(folders.len() > 5);
+    let _closed = Closed::new(folders, 0o000);
     place.same(&place.repo(), &["rev-parse", "--short", "HEAD"]);
     // The parents are in the other folders.
     place.left_to_git(&["log", "--oneline", "-1"], None);
-    for path in closed {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
 }
 
 /// Each of these can change the answer, the messages or the exit code.
@@ -425,14 +461,16 @@ fn rare_settings_mean_the_same_as_in_git() {
     fs::write(&config, usual).unwrap();
     // Git opens it from the top folder.
     fs::write(repo.join("own"), "[core]\nabbrev = 12\n").unwrap();
+    fs::create_dir(repo.join("home")).unwrap();
+    fs::copy(repo.join("own"), repo.join("home/.gitconfig")).unwrap();
     place.left_to_git(&short, Some(("GIT_CONFIG_GLOBAL", "own")));
     place.left_to_git(&short, Some(("XDG_CONFIG_HOME", "own")));
+    place.left_to_git(&short, Some(("HOME", "home")));
     place.same(&repo, &short);
     // A folder that Git cannot open makes no repository.
-    let objects = repo.join(".git/objects");
-    fs::set_permissions(&objects, fs::Permissions::from_mode(0o600)).unwrap();
+    let closed = Closed::new(vec![repo.join(".git/objects")], 0o600);
     place.left_to_git(&["branch", "--show-current"], None);
-    fs::set_permissions(&objects, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(closed);
     place.same(&repo, &["branch", "--show-current"]);
 }
 
@@ -555,4 +593,224 @@ fn damaged_files_are_left_to_git() {
         }
         fs::write(&file, &good).unwrap();
     }
+}
+
+/// More digits than a name has. The first one of them ended the program.
+#[test]
+fn a_name_with_too_many_digits_is_left_to_git() {
+    let place = Place::small();
+    let id = place.git(&["rev-parse", "HEAD"]);
+    for more in ["0", "f", "0~1", &id] {
+        let word = format!("{id}{more}");
+        for args in [
+            &["rev-parse", &word][..],
+            &["log", "--oneline", "-1", &word],
+            &["cat-file", "-p", &word],
+        ] {
+            place.left_to_git(args, None);
+        }
+    }
+    place.left_to_git(&["show", &format!("{id}0:a.txt")], None);
+    for len in [2, 3] {
+        place.left_to_git(&["rev-parse", &id[..len]], None);
+    }
+    for word in [&id[..39], &id, &format!("{id}~1"), &format!("{id}:a.txt")] {
+        place.same(&place.repo(), &["rev-parse", word]);
+    }
+}
+
+/// An object as a pack holds it. `from` says where a difference starts.
+fn packed(kind: u8, from: &[u8], data: &[u8]) -> Vec<u8> {
+    let size = data.len();
+    let start = [
+        0x80 | kind << 4 | (size & 15) as u8,
+        0x80 | (size >> 4) as u8,
+        (size >> 11) as u8,
+    ];
+    // One block of zlib that is not compressed, and the sum of its bytes.
+    let len = u16::try_from(size).unwrap();
+    let (mut a, mut b) = (1, 0);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    [
+        &start[..],
+        from,
+        b"\x78\x01\x01",
+        &len.to_le_bytes(),
+        &(!len).to_le_bytes(),
+        data,
+        &(b << 16 | a).to_be_bytes(),
+    ]
+    .concat()
+}
+
+/// `git index-pack` takes such a pack. It ended the program.
+#[test]
+fn an_object_twice_in_one_pack_has_the_short_name_of_git() {
+    unsafe extern "C" {
+        fn CC_SHA1(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
+    }
+    let place = Place::empty();
+    place.commit("one", "1700000000 +0000");
+    let commit = place.real(&place.repo(), &["cat-file", "commit", "HEAD"], "");
+    let commit = packed(1, &[], &commit.stdout);
+    let mut pack = [b"PACK\0\0\0\x02\0\0\0\x02", &commit[..], &commit].concat();
+    let mut sum = [0; 20];
+    // SAFETY: the input is alive, and the result has 20 bytes.
+    unsafe { CC_SHA1(pack.as_ptr(), pack.len() as u32, sum.as_mut_ptr()) };
+    pack.extend(sum);
+    fs::write(place.repo().join(".git/objects/pack/pack-1.pack"), pack).unwrap();
+    place.git(&["index-pack", ".git/objects/pack/pack-1.pack"]);
+    assert!(place.git(&["count-objects", "-v"]).contains("in-pack: 2\n"));
+    place.same(&place.repo(), &["log", "--oneline", "-1"]);
+    place.same(&place.repo(), &["rev-parse", "--short", "HEAD"]);
+}
+
+/// Git ends with an error at each of these or reads it in another way.
+#[test]
+fn what_git_does_not_accept_is_left_to_it() {
+    let place = Place::small();
+    let git = place.repo().join(".git");
+    let show = ["show", "HEAD:a.txt"];
+    let with = |path: &Path, change: &dyn Fn(&mut Vec<u8>)| {
+        println!("{}", path.display());
+        let old = fs::read(path).ok();
+        let mut data = old.clone().unwrap_or_default();
+        change(&mut data);
+        if old.is_some() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(path, data).unwrap();
+        place.left_to_git(&show, None);
+        match old {
+            Some(old) => fs::write(path, old).unwrap(),
+            None => fs::remove_file(path).unwrap(),
+        }
+        place.same(&place.repo(), &show);
+    };
+    // A space behind the name of a section, a shared folder without a name, more than an object.
+    with(&git.join("config"), &|text| text.extend(b"[user ]\n"));
+    with(&git.join("commondir"), &|_| {});
+    let id = place.git(&["rev-parse", "HEAD"]);
+    let commit = git.join("objects").join(&id[..2]).join(&id[2..]);
+    with(&commit, &|data| data.push(b'x'));
+    // The branch as a symbolic link, from `core.preferSymlinkRefs` or to any other place.
+    let head = git.join("HEAD");
+    let target = git.join("refs/heads/main");
+    for target in [Path::new("refs/heads/main"), &target] {
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink(target, &head).unwrap();
+        place.left_to_git(&["branch", "--show-current"], None);
+        place.left_to_git(&["rev-parse", "main"], None);
+    }
+    fs::remove_file(&head).unwrap();
+    fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    // Another number of objects in a pack than in its index, and an index that is too long for its
+    // four objects. Git knows a table of 8 bytes for each but the first.
+    place.git(&["repack", "-adq"]);
+    let file = |end: &str| {
+        let files = fs::read_dir(git.join("objects/pack")).unwrap();
+        let mut files = files.map(|entry| entry.unwrap().path());
+        files
+            .find(|path| path.extension().is_some_and(|e| e == end))
+            .unwrap()
+    };
+    with(&file("pack"), &|data| data[11] = 9);
+    let index = file("idx");
+    let longer = |more: usize| {
+        move |data: &mut Vec<u8>| {
+            let sums = data.len() - 40;
+            data.splice(sums..sums, vec![0; more]);
+        }
+    };
+    with(&index, &longer(100));
+    with(&index, &longer(4 * 8));
+    let mut data = fs::read(&index).unwrap();
+    longer(3 * 8)(&mut data);
+    fs::write(&index, data).unwrap();
+    place.same(&place.repo(), &show);
+}
+
+/// Numbers in a pack that no Git writes. They must not end the program or take all its memory.
+#[test]
+fn a_pack_made_on_purpose_is_left_to_git() {
+    let place = Place::small();
+    let folder = place.repo().join(".git/objects/pack");
+    let id = place.git(&["rev-parse", "HEAD"]);
+    let bytes = |id: &str| -> Vec<u8> {
+        let pairs = (0..40).step_by(2).map(|at| &id[at..at + 2]);
+        pairs
+            .map(|pair| u8::from_str_radix(pair, 16).unwrap())
+            .collect()
+    };
+    let first = bytes(&id)[0];
+    let start = |count: u32| {
+        let ends = (0..=255).flat_map(|byte| if byte < first { 0 } else { count }.to_be_bytes());
+        [b"\xfftOc\0\0\0\x02".to_vec(), ends.collect()].concat()
+    };
+    // The commit in a pack of its own. Its checksums are wrong, but Git too only compares them with
+    // each other.
+    let forge = |before: &[u8], object: &[u8]| {
+        let at = 12 + before.len() as u32;
+        let index = [
+            &start(1)[..],
+            &bytes(&id),
+            &[0; 4],
+            &at.to_be_bytes(),
+            &[0; 40],
+        ];
+        let pack = [b"PACK\0\0\0\x02\0\0\0\x01", before, object, &[0; 20]];
+        fs::write(folder.join("pack-1.idx"), index.concat()).unwrap();
+        fs::write(folder.join("pack-1.pack"), pack.concat()).unwrap();
+    };
+    let log = ["log", "--format=%s", "-1"];
+    let text = place
+        .real(&place.repo(), &["cat-file", "commit", "HEAD"], "")
+        .stdout;
+    let mut whole = vec![1, 0x80 | text.len() as u8, (text.len() >> 7) as u8];
+    for part in text.chunks(127) {
+        whole.push(part.len() as u8);
+        whole.extend(part);
+    }
+    // First a good one: it starts with the object before it.
+    let before = packed(1, &[], b"x");
+    let back = before.len() as u8;
+    forge(&before, &packed(6, &[back], &whole));
+    place.same(&place.repo(), &log);
+    // The same distance after the largest number.
+    let far = [&[0x80][..], &[0xfe; 8], &[0xff, back]].concat();
+    forge(&before, &packed(6, &far, &whole));
+    place.left_to_git(&log, None);
+    // Small steps that ask for a large text again and again, more than the object may hold.
+    let mut steps = vec![0x80, 125, 10];
+    steps.extend([0xb0, 0x80, 0x3e].repeat(20_000));
+    let large = packed(1, &[], &[b'x'; 16_000]);
+    forge(&large, &packed(6, &[0xfc, 14], &steps));
+    place.left_to_git(&log, None);
+    // A batch starts Git beside itself, so its memory is known in the end. The other programs of these
+    // tests stay far below.
+    let args = ["batch", "git", "log", "--format=%s", "-1"];
+    place.jutils(&place.repo(), &args, None);
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: the call fills the memory.
+    let largest = unsafe {
+        assert_eq!(
+            libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()),
+            0
+        );
+        usage.assume_init().ru_maxrss
+    };
+    assert!(largest < 100 << 20, "{largest} bytes");
+    // A list of names that is larger than any memory could be.
+    let index = fs::File::create(folder.join("pack-1.idx")).unwrap();
+    std::io::Write::write_all(&mut &index, &start(500_000)).unwrap();
+    index.set_len(8 + 1024 + 500_000 * 28 + 40).unwrap();
+    place.left_to_git(&["rev-parse", "--short", "HEAD"], None);
+    // A place behind the end of all numbers in the index of several packs.
+    forge(&before, &packed(6, &[back], &whole));
+    let joined = [b"MIDX\x01\x01\x01\0\0\0\0\0OIDF".to_vec(), vec![0xff; 8]].concat();
+    fs::write(folder.join("multi-pack-index"), joined).unwrap();
+    place.left_to_git(&["rev-parse", "--short", "HEAD"], None);
 }

@@ -583,8 +583,13 @@ fn unusual_settings_are_left_to_git() {
         fs::write(&attributes, format!("{line}\n")).unwrap();
         place.left_to_git(STAT);
     }
-    fs::remove_file(attributes).unwrap();
+    fs::remove_file(&attributes).unwrap();
     place.all_same();
+    // Another size is a change whatever a filter makes of the file, so nobody looks at its content.
+    fs::write(&attributes, "* filter=x\n").unwrap();
+    place.same(&place.repo(), STATUS);
+    place.change("same", "SAME\n");
+    place.left_to_git(STATUS);
 }
 
 /// The bytes are those of the commit, but the size is not the one that Git has noted.
@@ -609,47 +614,105 @@ fn a_file_with_converted_line_ends_is_no_change() {
     }
 }
 
-/// Forms that Git reads in its own way.
+/// Forms that Git reads in its own way. Each has a folder of its own, so one question is enough for
+/// many of them.
 #[test]
 fn rare_patterns_and_attributes_mean_the_same_as_in_git() {
-    for git in gits() {
-        let place = usual(git);
-        for name in ["f9.txt", "f5.txt", "f0.txt", "f-.txt", "fa.txt", "fB.txt"] {
-            place.write(name, "x\n");
+    let ranges = ["9-0", "0-9-", "a-A", "A-a", "b-A", "B-A"];
+    let long = |spaces: usize| format!("-diff{}", " ".repeat(spaces));
+    // The last one is a byte shorter than the lines that Git leaves out.
+    let words = ["-diff=x", "!diff=x", "diff=", &long(2034)];
+    let check = |git| {
+        let place = Place::new(git);
+        for (i, range) in ranges.iter().enumerate() {
+            place.write(&format!("r{i}/.gitignore"), format!("f[{range}].txt\n"));
         }
-        for fold in [true, false] {
-            if !fold {
-                place.run(&["config", "--unset", "core.ignorecase"]);
-            }
-            for (i, range) in ["9-0", "0-9-", "a-A", "A-a", "b-A", "B-A"]
-                .iter()
-                .enumerate()
-            {
-                // Git knows a new text of the same length only by its time.
-                place.write(".gitignore", format!("f[{range}].txt\n"));
-                old(&place.repo().join(".gitignore"), i as i64);
-                place.run(&["commit", "-q", "-m", range, ".gitignore"]);
-                place.same(&place.repo(), STATUS);
+        for (i, word) in words.iter().enumerate() {
+            let line = format!("top.txt {word}\n");
+            place.write(&format!("w{i}/.gitattributes"), line);
+            place.write(&format!("w{i}/top.txt"), "one\n");
+        }
+        place.write("top.txt", "one\n");
+        place.commit();
+        for i in 0..ranges.len() {
+            for name in ["f9", "f5", "f0", "f-", "fa", "fB"] {
+                place.write(&format!("r{i}/{name}.txt"), "x\n");
             }
         }
+        place.same(&place.repo(), STATUS);
+        place.run(&["config", "--unset", "core.ignorecase"]);
+        place.same(&place.repo(), STATUS);
         place.run(&["config", "core.ignorecase", "true"]);
-        place.change("top.txt", "changed\n");
-        for line in [
-            "top.txt -diff=x".to_owned(),
-            "top.txt !diff=x".to_owned(),
-            "top.txt --diff".to_owned(),
-            "top.txt diff=".to_owned(),
-            "top.txt -diff linguist-\u{e9}".to_owned(),
-            "top.txt diff=a\0 -diff".to_owned(),
-            // One byte less than the longest line that Git leaves out, and that one.
-            format!("top.txt -diff{}", " ".repeat(2034)),
-            format!("top.txt -diff{}", " ".repeat(2035)),
-        ] {
-            place.write(".gitattributes", format!("{line}\n"));
-            let own = place.own(&place.repo(), STAT);
-            assert_eq!(own, place.real(&place.repo(), STAT), "{}", line.trim_end());
+        for i in 0..words.len() {
+            place.change(&format!("w{i}/top.txt"), "changed\n");
         }
+        place.same(&place.repo(), STAT);
+        // Git complains about these or reads them in another way.
+        place.change("top.txt", "changed\n");
+        for word in [
+            "--diff",
+            "-diff linguist-\u{e9}",
+            "diff=a\0 -diff",
+            &long(2035),
+        ] {
+            place.write(".gitattributes", format!("top.txt {word}\n"));
+            place.left_to_git(STAT);
+        }
+    };
+    std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
+}
+
+/// After a crash or on a full disk the tree of the last commit can be empty, cut or gone.
+#[test]
+fn a_commit_without_its_tree_is_not_clean() {
+    let place = Place::new(APPLE);
+    place.write("a", "a\n");
+    place.commit();
+    let repo = place.repo();
+    let id = show(&place.real(&repo, &["rev-parse", "HEAD^{tree}"]));
+    let objects = repo.join(".git/objects");
+    let file = objects.join(&id[..2]).join(id[2..].trim_end());
+    let whole = fs::read(&file).unwrap();
+    place.same(&repo, STATUS);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    for data in [Some(&whole[..whole.len() / 2]), Some(&whole[..0]), None] {
+        match data {
+            Some(data) => fs::write(&file, data).unwrap(),
+            None => fs::remove_file(&file).unwrap(),
+        }
+        let own = place.own(&repo, STATUS);
+        assert_eq!(own, place.real(&repo, STATUS));
+        assert_eq!(own.status.code(), Some(128));
     }
+}
+
+/// Git takes a folder for a repository only when it can read these parts of it.
+#[test]
+fn a_damaged_repository_below_is_shown_like_git() {
+    let place = Place::new(APPLE);
+    place.write("a", "a\n");
+    place.commit();
+    let repo = place.repo();
+    let done = place.real(&repo, &["init", "-q", "inner"]);
+    assert!(done.status.success());
+    place.same(&repo, STATUS);
+    let git = repo.join("inner/.git");
+    let answers = || (place.own(&repo, STATUS), place.real(&repo, STATUS));
+    let rights = |mode| fs::set_permissions(git.join("objects"), fs::Permissions::from_mode(mode));
+    rights(0o000).unwrap();
+    let (own, real) = answers();
+    // Before a check can fail, else nobody can remove the folder.
+    rights(0o755).unwrap();
+    assert_eq!((show(&own), &own), (String::new(), &real));
+    fs::write(git.join("commondir"), "").unwrap();
+    let (own, real) = answers();
+    assert_eq!((own.status.code(), &own), (Some(128), &real));
+    fs::remove_file(git.join("commondir")).unwrap();
+    // A link to another place than a branch.
+    fs::rename(git.join("HEAD"), git.join("other")).unwrap();
+    symlink(git.join("other"), git.join("HEAD")).unwrap();
+    let (own, real) = answers();
+    assert_eq!((show(&own), &own), (String::new(), &real));
 }
 
 /// A named pipe has no end and often not even a start.

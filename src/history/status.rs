@@ -447,7 +447,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         // Nothing is staged when the index holds the tree of the last commit.
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
         let staged = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
-        (entries.tree == Some(staged)).then_some(())
+        // Git reads that tree too and ends when it cannot.
+        let same = entries.tree == Some(staged) && repo.objects()?.read(&staged)?.0 == TREE;
+        same.then_some(())
     };
     // The largest folders first, so that no thread is left with one at the end.
     let mut order: Vec<_> = (0..folders).collect();

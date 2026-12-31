@@ -29,7 +29,7 @@ type Uncompress = unsafe extern "C" fn(
     out: *mut u8,
     size: *mut libc::c_ulong,
     data: *const u8,
-    len: libc::c_ulong,
+    len: *mut libc::c_ulong,
 ) -> libc::c_int;
 
 /// Linking zlib would load it for every other command too.
@@ -42,29 +42,24 @@ fn uncompress() -> Option<Uncompress> {
             if zlib.is_null() {
                 return None;
             }
-            let found = libc::dlsym(zlib, c"uncompress".as_ptr());
+            let found = libc::dlsym(zlib, c"uncompress2".as_ptr());
             (!found.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, Uncompress>(found))
         }
     })
 }
 
-/// None in the second place means that the output needs more room.
-fn inflate(data: &[u8], room: usize) -> Option<Option<Vec<u8>>> {
+/// The output, and how many bytes of the data belong to it. None in the second place means that the
+/// output needs more room.
+fn inflate(data: &[u8], room: usize) -> Option<Option<(Vec<u8>, usize)>> {
     let mut out = vec![0; room];
     let mut size = room as libc::c_ulong;
+    let mut used = data.len() as libc::c_ulong;
     let uncompress = uncompress()?;
     // SAFETY: both lengths are those of the buffers.
-    match unsafe {
-        uncompress(
-            out.as_mut_ptr(),
-            &mut size,
-            data.as_ptr(),
-            data.len() as libc::c_ulong,
-        )
-    } {
+    match unsafe { uncompress(out.as_mut_ptr(), &mut size, data.as_ptr(), &mut used) } {
         0 => {
             out.truncate(size as usize);
-            Some(Some(out))
+            Some(Some((out, used as usize)))
         }
         // Z_BUF_ERROR
         -5 => Some(None),
@@ -172,8 +167,9 @@ impl Pack {
         let count = ends[255] as u64;
         let whole = 8 + 1024 + count * 28 + 40;
         let good = start == b"\xfftOc\0\0\0\x02" && ends.is_sorted();
-        // Places behind the first 2 GiB have a table of their own.
-        (good && (whole..=whole + count * 8).contains(&len)).then(|| Self {
+        // Places behind the first 2 GiB have a table of their own, but never the first object.
+        let most = whole + count.saturating_sub(1) * 8;
+        (good && (whole..=most).contains(&len)).then(|| Self {
             index,
             path: path.with_extension("pack"),
             ends,
@@ -191,7 +187,12 @@ impl Pack {
         let first = usize::from(first);
         let low = first.checked_sub(1).map_or(0, |before| self.ends[before]);
         let names = self.names[first].get_or_init(|| {
-            let mut names = vec![0; (self.ends[first] - low) * 20];
+            let size = (self.ends[first] - low) * 20;
+            // A file with a hole can claim more names than the memory holds.
+            if size > LARGEST {
+                return None;
+            }
+            let mut names = vec![0; size];
             let at = 8 + 1024 + low as u64 * 20;
             self.index.read_exact_at(&mut names, at).ok()?;
             Some(names)
@@ -224,7 +225,7 @@ impl Pack {
             // The checksum of a pack is its end, and stands in its index too.
             let (mut sum, mut known) = ([0; 20], [0; 20]);
             file.read_exact_at(&mut sum, end.checked_sub(20)?).ok()?;
-            let at = self.index.metadata().ok()?.len() - 40;
+            let at = self.index.metadata().ok()?.len().checked_sub(40)?;
             self.index.read_exact_at(&mut known, at).ok()?;
             let fits = head[..] == [*b"PACK", [0, 0, 0, 2], count].concat() && sum == known;
             fits.then_some((file, end))
@@ -256,7 +257,7 @@ impl Pack {
                 let mut back = u64::from(b & 0x7f);
                 while b & 0x80 != 0 {
                     b = byte()?;
-                    back = (back + 1).checked_mul(128)? | u64::from(b & 0x7f);
+                    back = back.checked_add(1)?.checked_mul(128)? | u64::from(b & 0x7f);
                 }
                 Record::From(at.checked_sub(back).filter(|_| back > 0)?)
             }
@@ -282,7 +283,7 @@ impl Pack {
                 &more
             }
         };
-        let data = inflate(data, size.max(1))??;
+        let (data, _) = inflate(data, size.max(1))??;
         (data.len() == size).then_some((record, data))
     }
 }
@@ -307,6 +308,10 @@ fn patched(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(after);
     while let Some(b) = rest.next() {
+        // Without this a few bytes could ask for all the memory there is.
+        if out.len() > after {
+            return None;
+        }
         if b & 0x80 == 0 {
             let old = out.len();
             out.extend(rest.by_ref().take(usize::from(b)));
@@ -416,14 +421,15 @@ impl Objects {
     /// An object that has a file of its own.
     fn outside(&self, id: &Id) -> Option<(u8, Vec<u8>)> {
         let name = text(id);
-        let data = small(&self.folder.join(&name[..2]).join(&name[2..]))??;
-        let mut room = (data.len() * 4).max(4096);
+        let whole = small(&self.folder.join(&name[..2]).join(&name[2..]))??;
+        let mut room = (whole.len() * 4).max(4096);
         let data = loop {
             if room > LARGEST {
                 return None;
             }
-            match inflate(&data, room)? {
-                Some(data) => break data,
+            match inflate(&whole, room)? {
+                // Git takes no object with something behind its end.
+                Some((data, used)) => break (used == whole.len()).then_some(data)?,
                 None => room *= 2,
             }
         };
@@ -489,20 +495,22 @@ impl Objects {
             let near = at.checked_sub(1).into_iter().chain([after]);
             for name in near.filter_map(|at| names.get(at)) {
                 let same = name.iter().zip(id).take_while(|(a, b)| a == b).count();
-                let half = name[same] >> 4 == id[same] >> 4;
+                // A pack can hold an object twice. Git then looks beside one of them only.
+                let half = name.get(same)? >> 4 == id[same] >> 4;
                 len = len.max(same * 2 + usize::from(half) + 1);
             }
         }
         Some(len)
     }
 
-    /// The only object whose name starts like this.
+    /// The only object whose name starts like this. None also for what cannot be such a start.
     fn only(&self, start: &str) -> Option<Id> {
-        let first = u8::from_str_radix(&start[..2], 16).ok()?;
-        let digits: Vec<_> = start
-            .chars()
-            .filter_map(|digit| digit.to_digit(16))
-            .collect();
+        let first = u8::from_str_radix(start.get(..2)?, 16).ok()?;
+        let digits = start.chars().map(|digit| digit.to_digit(16));
+        let digits = digits.collect::<Option<Vec<_>>>()?;
+        if digits.len() > 40 {
+            return None;
+        }
         let like = |id: &&Id| {
             digits.iter().enumerate().all(|(i, digit)| {
                 let half = [id[i / 2] >> 4, id[i / 2] & 15][i % 2];
@@ -531,11 +539,30 @@ fn joined(file: &File) -> Option<usize> {
         if row[..4] == *b"OIDF" {
             let at = u64::from_be_bytes(row[4..].try_into().ok()?);
             let mut count = [0; 4];
-            file.read_exact_at(&mut count, at + 255 * 4).ok()?;
+            let last = at.checked_add(255 * 4)?;
+            file.read_exact_at(&mut count, last).ok()?;
             return Some(u32::from_be_bytes(count) as usize);
         }
     }
     None
+}
+
+/// What `HEAD` says. None for a symbolic link, the old form of a branch.
+fn head(own: &Path) -> Option<Vec<u8>> {
+    let path = own.join("HEAD");
+    if fs::symlink_metadata(&path).ok()?.is_symlink() {
+        return None;
+    }
+    small(&path)?
+}
+
+/// The folder that all working trees of a repository share. Git ends at an empty name.
+fn common(own: &Path) -> Option<PathBuf> {
+    let Some(line) = small(&own.join("commondir"))? else {
+        return Some(own.to_owned());
+    };
+    let line = line.trim_ascii_end();
+    (!line.is_empty()).then(|| own.join(OsStr::from_bytes(line)))
 }
 
 struct Repository {
@@ -627,7 +654,8 @@ fn settings(
             }
             let sub = head[name.len()..].trim_start_matches(' ');
             let quoted = sub.len() > 1 && sub.starts_with('"') && sub.ends_with('"');
-            if !sub.is_empty() && (!quoted || sub.matches('"').count() != 2) {
+            // Behind a space Git wants a second name.
+            if head != name && (!quoted || sub.matches('"').count() != 2) {
                 return None;
             }
             section = name.to_ascii_lowercase();
@@ -777,10 +805,7 @@ impl Repository {
             let line = data.strip_prefix(b"gitdir: ")?.trim_ascii_end();
             tree.join(OsStr::from_bytes(line))
         };
-        let common = match small(&own.join("commondir"))? {
-            None => own.clone(),
-            Some(line) => own.join(OsStr::from_bytes(line.trim_ascii_end())),
-        };
+        let common = common(&own)?;
         // Git trusts only the files of the caller here.
         if meta.uid() != user {
             return None;
@@ -827,7 +852,7 @@ impl Repository {
             )?;
         }
         // Git looks for these before it takes a folder as a repository.
-        let head = small(&own.join("HEAD"))??;
+        let head = head(&own)?;
         let head = head.trim_ascii_end();
         if !head.starts_with(b"ref: refs/") && hex(head).is_none() || !enters(&common) {
             return None;

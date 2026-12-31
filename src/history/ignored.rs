@@ -171,12 +171,8 @@ fn nested(folder: &Path) -> Option<bool> {
             line.strip_prefix(b"gitdir: ")?.trim_ascii_end(),
         ))
     };
-    let head = small(&own.join("HEAD"))??;
+    let head = head(&own)?;
     let head = head.trim_ascii_end();
-    let common = match small(&own.join("commondir"))? {
-        None => own,
-        Some(line) => own.join(OsStr::from_bytes(line.trim_ascii_end())),
-    };
     let clear = head.starts_with(b"ref: refs/") || hex(head).is_some();
-    (clear && enters(&common)).then_some(true)
+    (clear && enters(&common(&own)?)).then_some(true)
 }
