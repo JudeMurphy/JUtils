@@ -93,20 +93,20 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
     if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
         let args: Vec<_> = raw.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
-        let mut code = 0;
-        let answer = if !apple && history::grep::form(&args).is_some() {
-            let answer;
-            (code, answer) = history::grep::read(&args)?;
-            answer
-        } else if !apple && (args.contains(&"status") || args.ends_with(&["diff", "--stat"])) {
-            let mut selected = None;
-            match (history::status::read(&args, &mut selected), selected) {
-                (Some(answer), _) => answer,
-                (None, Some(program)) => return Some(exec(OsStr::new(program), raw)),
-                (None, None) => history::answer(&args, apple)?,
-            }
+        let mut selected = None;
+        let answer = if apple {
+            None
+        } else if history::grep::form(&args).is_some() {
+            history::grep::read(&args)
+        } else if history::difference::form(&args).is_some() {
+            history::difference::read(&args, &mut selected)
         } else {
-            history::answer(&args, apple)?
+            history::status::read(&args, &mut selected).map(|answer| (0, answer))
+        };
+        let (code, answer) = match (answer, selected) {
+            (Some(answer), _) => answer,
+            (None, Some(program)) => return Some(exec(OsStr::new(program), raw)),
+            (None, None) => (0, history::answer(&args, apple)?),
         };
         // A closed pipe ends the program as it ends Git, which lifts a block of the signal too.
         // SAFETY: no other thread runs here.

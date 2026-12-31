@@ -10,10 +10,12 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub(crate) mod difference;
 mod edits;
 mod entries;
 pub(crate) mod grep;
 mod ignored;
+mod patch;
 mod patterns;
 mod picture;
 mod places;
@@ -1047,6 +1049,53 @@ impl Repository {
         }
         let count = |side: u8| sides.values().filter(|known| **known == side).count();
         Some((count(1), count(2)))
+    }
+
+    /// The last commit that both histories have. None when there is not exactly one.
+    fn base(&self, one: Id, other: Id) -> Option<Id> {
+        const BOTH: u8 = 3;
+        // Leads up to a commit that both have.
+        const OLD: u8 = 4;
+        if one == other {
+            return Some(one);
+        }
+        let mut sides = std::collections::HashMap::from([(one, 1u8), (other, 2)]);
+        let mut waiting = std::collections::BinaryHeap::new();
+        for id in [one, other] {
+            let commit = self.commit(id)?;
+            waiting.push((commit.date, id, commit.parents));
+        }
+        let mut found = Vec::new();
+        while waiting.iter().any(|(_, id, _)| sides[id] & OLD == 0) {
+            let (date, id, parents) = waiting.pop()?;
+            let mut side = sides[&id];
+            if side == BOTH {
+                found.push(id);
+                side |= OLD;
+            }
+            for parent in parents {
+                let known = sides.get(&parent).copied().unwrap_or(0);
+                if known | side == known {
+                    continue;
+                }
+                let commit = self.commit(parent)?;
+                // The clock went back between the two.
+                if commit.date > date {
+                    return None;
+                }
+                sides.insert(parent, known | side);
+                waiting.push((commit.date, parent, commit.parents));
+            }
+            if sides.len() > 3000 {
+                return None;
+            }
+        }
+        found.retain(|id| sides[id] & OLD == 0);
+        found.dedup();
+        match found[..] {
+            [base] => Some(base),
+            _ => None,
+        }
     }
 
     /// The line of `status --short --branch` in front of the files.

@@ -336,7 +336,16 @@ const LOG_LONG: &[&str] = &[
     "pickaxe-regex",
 ];
 
-fn git(mut args: &[&str]) -> Option<Command> {
+/// A Git read that is approved here.
+struct Read<'a, 'b> {
+    folders: Vec<&'a str>,
+    command: &'a str,
+    /// The options that it always gets here, and those of the caller.
+    fixed: &'static [&'static str],
+    args: &'b [&'a str],
+}
+
+fn approved<'a, 'b>(mut args: &'b [&'a str]) -> Option<Read<'a, 'b>> {
     // Settings from `git -c` of a caller win over the overrides below.
     if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return None;
@@ -350,7 +359,7 @@ fn git(mut args: &[&str]) -> Option<Command> {
         args = rest;
     }
     let (&sub, args) = args.split_first()?;
-    let (g, fixed): (Grammar, &[&str]) = match sub {
+    let (g, fixed): (Grammar, &'static [&'static str]) = match sub {
         "status" => (
             Grammar {
                 letters: "sbzu",
@@ -462,16 +471,25 @@ fn git(mut args: &[&str]) -> Option<Command> {
         _ => return None,
     };
     let p = parse(args, &g)?;
-    if !p.formats.iter().all(|f| plain_format(f)) {
-        return None;
-    }
+    let known = p.formats.iter().all(|f| plain_format(f));
+    known.then_some(Read {
+        folders: dirs,
+        command: sub,
+        fixed,
+        args,
+    })
+}
+
+fn git(args: &[&str]) -> Option<Command> {
+    let read = approved(args)?;
+    let (dirs, sub) = (read.folders, read.command);
     let mut cmd = Command::new("git");
     for dir in &dirs {
         cmd.args(["-C", dir]);
     }
     cmd.args(["--no-pager", "--no-optional-locks", sub])
-        .args(fixed)
-        .args(args)
+        .args(read.fixed)
+        .args(read.args)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     let filters = if matches!(sub, "status" | "diff") {
@@ -527,10 +545,13 @@ pub(crate) fn has_filter(stage: &[&str]) -> bool {
 
 /// The changed files as Git shows them. This starts no program, so no settings are read for one.
 fn state(args: &[&str]) -> Option<Vec<u8>> {
-    const QUIET: &str = "--no-optional-locks";
-    // The caller cannot say this in a batch, where it is always so.
-    (!args.contains(&QUIET))
-        .then(|| crate::history::status::read(&[&[QUIET], args].concat(), &mut None))?
+    use crate::history::{difference, status};
+    if approved(args)?.command == "diff" {
+        let (code, answer) = difference::read(args, &mut None)?;
+        return (code == 0).then_some(answer);
+    }
+    // In a batch it is always so.
+    status::read(&[&["--no-optional-locks"], args].concat(), &mut None)
 }
 
 /// The whole output of the first stage. None starts its program.

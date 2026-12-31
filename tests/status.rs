@@ -16,7 +16,8 @@ const HOMEBREW: &str = "/opt/homebrew/bin/git";
 const STATUS: &[&str] = &["status", "--porcelain"];
 const SHORT: &[&str] = &["status", "--short"];
 const STAT: &[&str] = &["diff", "--stat"];
-const ALL: [&[&str]; 3] = [STATUS, SHORT, STAT];
+const TEXT: &[&str] = &["diff"];
+const ALL: [&[&str]; 4] = [STATUS, SHORT, STAT, TEXT];
 
 fn gits() -> impl Iterator<Item = &'static str> {
     [APPLE, HOMEBREW]
@@ -396,6 +397,8 @@ fn a_batch_reads_changes_without_git() {
         run("batch git -C src status --porcelain :: rg -F new :: wc -l").trim(),
         "1"
     );
+    let text = place.real(&repo, &["diff", "-U1", "--", "top.txt"]);
+    assert_eq!(run("batch git diff -U1 -- top.txt"), show(&text));
     let last = format!("{}\n", stat.lines().last().unwrap());
     assert_eq!(run("batch git diff --stat :: tail -n 1"), last);
     // Words that a batch does not take stay out of it.
@@ -491,6 +494,11 @@ fn private_files_and_folders_are_opened_by_git_alone() {
     place.left_to_git(STAT);
     place.change(".env.example", "b\n");
     ALL.iter().for_each(|form| place.left_to_git(form));
+    // The names of staged files need no content.
+    place.run(&["add", ".env.example"]);
+    place.same(&place.repo(), &["diff", "--cached", "--name-only"]);
+    place.left_to_git(&["diff", "--cached"]);
+    place.left_to_git(&["diff", "--cached", "--stat"]);
 }
 
 /// A form without an answer here starts Git, and the caller sees no difference.
@@ -512,11 +520,22 @@ fn every_other_form_is_left_to_git() {
         &["status", "--porcelain", "-z"],
         &["status", "--porcelain", "--ignored"],
         &["status", "--porcelain", "src"],
-        &["diff"],
-        &["diff", "--stat", "HEAD"],
-        &["diff", "--stat", "--cached"],
-        &["diff", "--stat", "src"],
         &["diff", "--stat=60"],
+        &["diff", "--numstat"],
+        &["diff", "--stat", "-p"],
+        &["diff", "-w"],
+        &["diff", "-U"],
+        &["diff", "src", "--stat"],
+        &["diff", "nothere"],
+        &["diff", "HEAD", "nothere"],
+        &["diff", "top.txt/"],
+        &["diff", "top.txt/x"],
+        &["diff", "--quiet", "HEAD", "top.txt/x"],
+        &["diff", "top.txt", &"x".repeat(300)],
+        &["diff", "nothere", "--"],
+        &["diff", "HEAD:top.txt", "HEAD:same"],
+        &["diff", "--cached", "HEAD", "HEAD"],
+        &["-C", "src", "diff", "--", "../../x"],
         &["-c", "core.quotepath=off", "status", "--porcelain"],
         &["-C", "none", "status", "--porcelain"],
     ] {
@@ -526,9 +545,9 @@ fn every_other_form_is_left_to_git() {
     assert_eq!(compare(&place.repo().join("src"), SHORT), " M ../top.txt\n");
 }
 
-/// Adds commits with one or two parents or none, some of them in one second. All have the same file.
-/// `back` in 20 are older than their parents.
-fn history(place: &Place, seed: &mut Seed, back: usize) -> Vec<String> {
+/// Adds commits with one or two parents or none, some of them in one second. All have the same file,
+/// and with `more` each adds another one. `back` in 20 are older than their parents.
+fn history(place: &Place, seed: &mut Seed, back: usize, more: bool) -> Vec<String> {
     let mut text = String::new();
     let mut dates = vec![1_700_000_000];
     for i in 1..=80 {
@@ -542,6 +561,9 @@ fn history(place: &Place, seed: &mut Seed, back: usize) -> Vec<String> {
                 from += &format!("merge :{other}\n");
                 date = date.max(dates[other]);
             }
+        }
+        if more {
+            from += &format!("M 100644 inline {i}\ndata 0\n");
         }
         if seed.below(20) < back {
             date -= 40;
@@ -644,7 +666,7 @@ fn the_line_of_the_branch_is_the_one_of_git() {
         // The branch on the server is gone.
         same(&place);
         let mut seed = Seed::new(back as u64 + 1);
-        let ids = history(&place, &mut seed, back);
+        let ids = history(&place, &mut seed, back, false);
         fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
         for _ in 0..25 {
             for name in ["heads/main", "remotes/origin/main"] {
@@ -677,6 +699,246 @@ fn the_line_of_the_branch_is_the_one_of_git() {
             }
         }
     });
+}
+
+/// Three dots stand for the last commit that both have. There can be several of them or none.
+#[test]
+fn a_difference_from_the_common_commit_is_the_one_of_git() {
+    let check = |git: &'static str, back: usize| {
+        let place = Place::new(git);
+        let repo = place.repo();
+        place.write("sub/a.txt", "a\n");
+        place.commit();
+        let mut seed = Seed::new(back as u64 + 5);
+        let ids = history(&place, &mut seed, back, true);
+        let mut known = 0;
+        for _ in 0..25 {
+            let [one, two] = [(); 2].map(|()| &ids[seed.below(ids.len())][..]);
+            let range = format!("{one}...{two}");
+            let args = ["diff", "--name-only", &range];
+            let own = place.native(&repo, &args);
+            known += usize::from(own.is_some());
+            let own = own.unwrap_or_else(|| place.own(&repo, &args));
+            assert_eq!(own, place.real(&repo, &args), "{git} {range}");
+        }
+        assert!(known >= 8, "{known}");
+    };
+    std::thread::scope(|scope| {
+        for git in gits() {
+            for back in [0, 2] {
+                scope.spawn(move || check(git, back));
+            }
+        }
+    });
+}
+
+/// Commits, the index and the files, in the forms that agents use, each with its exit code.
+#[test]
+fn a_difference_between_two_states_is_the_one_of_git() {
+    let check = |git: &'static str| {
+        let place = usual(git);
+        let repo = place.repo();
+        let words = |line: &'static str| line.split(' ').collect::<Vec<_>>();
+        let same = |line| place.same(&repo, &words(line));
+        let left = |line| {
+            let args = words(line);
+            place.left_to_git(&args);
+            assert_eq!(place.own(&repo, &args), place.real(&repo, &args), "{line}");
+        };
+        place.run(&["tag", "start"]);
+        // Two branches from this commit.
+        place.write(
+            "src/deep/er/code.rs",
+            "fn a() {}\nfn other() {}\n".repeat(20),
+        );
+        place.write("side.txt", "side\n");
+        place.commit();
+        place.run(&["branch", "side"]);
+        place.run(&["reset", "-q", "--soft", "start"]);
+        // A line without an end, and lines of functions that Git cuts inside of a sign.
+        let long = format!(
+            "fn {}(\u{e9}\u{e9}\u{e9}\u{e9}) {{\n1\n2\n3\n4\n5\n",
+            "a".repeat(71)
+        );
+        place.write("top.txt", "one\ntwo\nthree\nfour");
+        place.write("long.rs", &long);
+        place.write("latin.rs", b"fn caf\xe9 x\n1\n2\n3\n4\n5\n");
+        place.write("src/image.png", b"\x89PNG\0\0\x01\x02");
+        place.commit();
+        place.write("same", "same\nstaged\n");
+        place.write("long.rs", long + "staged\n");
+        place.write("new file.txt", "new\n");
+        place.write("nothing", "");
+        place.run(&["add", "-A"]);
+        place.change("same", "changed\n");
+        place.change("latin.rs", b"fn caf\xe9 x\n1\n2\n3\n4\n5\n6\n");
+        place.change("src/empty", "no longer\n");
+        place.change("many/007.txt", "seven\n");
+        let run = repo.join("src/run.sh");
+        fs::set_permissions(run, fs::Permissions::from_mode(0o755)).unwrap();
+        place.link("link", "same");
+        for line in [
+            "diff",
+            "diff -p",
+            "diff -U0",
+            "diff --unified=1 HEAD",
+            "diff -U100 start",
+            "diff HEAD",
+            "diff --cached",
+            "diff --staged --stat",
+            "diff --cached --name-status",
+            "diff --cached start",
+            "diff --stat HEAD",
+            "diff --name-only",
+            "diff --name-status HEAD",
+            "diff start side",
+            "diff start..side",
+            "diff --stat start...",
+            "diff --name-only main...side",
+            "diff HEAD~1 HEAD",
+            "diff HEAD HEAD",
+            "diff --exit-code",
+            "diff --exit-code --stat HEAD HEAD",
+            "diff --quiet",
+            "diff --quiet --cached",
+            "diff --quiet HEAD -- top.txt",
+            "diff --quiet HEAD -- top.txt same",
+            "diff -- src",
+            "diff src",
+            "diff --stat HEAD src many",
+            "diff --stat HEAD --exit-code -- *.txt",
+            "diff --stat start -- :!src",
+            "diff HEAD -- nothere",
+            "-C src diff --stat",
+            "-C src diff HEAD -- . ../same",
+            "--no-pager diff --no-color --no-ext-diff",
+            "--no-optional-locks diff --cached -- same",
+        ] {
+            same(line);
+        }
+        // Several threads for one call, and one for each when others are at work.
+        let index = File::open(repo.join(".git/index")).unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::flock(index.as_raw_fd(), libc::LOCK_EX) }, 0);
+        same("diff HEAD");
+        // Git writes a part of its answer into this file before it reads it.
+        let target = repo.join("many/008.txt");
+        let mut own = place.sandbox(&repo, &["git", "diff"]);
+        own.stdout(File::create(target).unwrap());
+        assert_eq!(own.status().unwrap().code(), Some(126));
+        // A new file can be one that is gone. That matters only when somebody wants its name.
+        fs::remove_file(repo.join("some/007.txt")).unwrap();
+        for line in [
+            "diff",
+            "diff --quiet HEAD",
+            "diff --no-renames HEAD",
+            "diff --no-renames --name-status start",
+            "diff --stat HEAD -- some same",
+        ] {
+            same(line);
+        }
+        left("diff HEAD");
+        left("diff --name-status start");
+        // A word with two meanings.
+        place.run(&["branch", "src"]);
+        left("diff src");
+        same("diff src -- src");
+        // Git shows this as two changes.
+        place.link("same", "top.txt");
+        left("diff");
+        left("diff --name-status HEAD -- same");
+        // Git looks at the attributes of a file for the exit code alone too, and can complain.
+        place.write(".gitattributes", "!top.txt text\n");
+        left("diff --quiet start HEAD -- top.txt");
+        same("diff --name-only start HEAD -- top.txt");
+        // A file that was only touched behind one that differs. Git writes its index then.
+        old(&repo.join("many/009.txt"), 5);
+        left("diff --quiet HEAD -- many");
+        // A commit that has lost its files.
+        let tree = show(&place.real(&repo, &["rev-parse", "side^{tree}"]));
+        let object = repo
+            .join(".git/objects")
+            .join(&tree[..2])
+            .join(tree[2..].trim_end());
+        fs::remove_file(object).unwrap();
+        left("diff side side");
+    };
+    std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
+}
+
+/// Git writes about every mistake in a new line. Only when there is none the answer comes from here.
+#[test]
+fn a_check_finds_every_mistake_that_git_finds() {
+    const CHECK: &[&str] = &["diff", "--check"];
+    let place = Place::new(APPLE);
+    let old = "a\nb \n \tc\n======= d\n\nend\n\n";
+    place.write("text", old);
+    place.write("binary", "a\n");
+    place.write("gone", "a \n");
+    place.commit();
+    place.change("binary", b"a \n\0");
+    fs::remove_file(place.repo().join("gone")).unwrap();
+    for (text, clean) in [
+        (format!("new\n{old}"), true),
+        ("no end".to_owned(), true),
+        ("\ta\n\t  b\n".to_owned(), true),
+        ("a\tb \tc\n".to_owned(), true),
+        ("<<<<<<<a\n========\n======\n".to_owned(), true),
+        ("a\n\nb\n\n".to_owned(), true),
+        ("a \n".to_owned(), false),
+        ("a\t\n".to_owned(), false),
+        ("a\r\n".to_owned(), false),
+        ("a ".to_owned(), false),
+        (" \ta\n".to_owned(), false),
+        ("\t \ta\n".to_owned(), false),
+        ("<<<<<<< a\n".to_owned(), false),
+        ("|||||||\ta\n".to_owned(), false),
+        ("=======\n".to_owned(), false),
+        (">>>>>>> a\n".to_owned(), false),
+        // The last line without its end.
+        ("a\n======".to_owned(), true),
+        ("a\n========".to_owned(), true),
+        ("a\n=======".to_owned(), false),
+        ("a\n|||||||".to_owned(), false),
+        ("a\n<<<<<<<".to_owned(), false),
+        (">>>>>>>".to_owned(), false),
+        (format!("{old}\n"), false),
+    ] {
+        place.change("text", &text);
+        let real = place.real(&place.repo(), CHECK);
+        assert_eq!(real.status.success(), clean, "{text:?} {}", show(&real));
+        assert_eq!(
+            place.native(&place.repo(), CHECK),
+            clean.then_some(real),
+            "{text:?}"
+        );
+    }
+}
+
+/// Git shows no sizes when it knows that only the right to run the file is another one. It does not
+/// know that for a file that it has to read.
+#[test]
+fn a_binary_file_with_other_rights_has_the_sizes_of_git() {
+    for git in gits() {
+        let place = Place::new(git);
+        place.write("tool", b"\0\x01");
+        place.commit();
+        let tool = place.repo().join("tool");
+        fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        for sizes in [true, false] {
+            for args in [
+                STAT,
+                TEXT,
+                &["diff", "HEAD", "--stat"],
+                &["diff", "--cached", "--stat"],
+            ] {
+                place.same(&place.repo(), args);
+            }
+            let shown = show(&place.real(&place.repo(), &["diff", "HEAD", "--stat"]));
+            assert_eq!(shown.contains("2 -> 2"), sizes, "{shown}");
+            place.run(&["add", "-A"]);
+        }
+    }
 }
 
 /// A search reads the files as they are now, in the order of the index and with Git's own words.
@@ -1440,11 +1702,18 @@ fn pattern(seed: &mut Seed, paths: &[String], rare: bool) -> String {
     format!("{}{text}{last}", first[seed.below(first.len())])
 }
 
-/// Lines out of a small set, so that many of them are equal.
+/// Lines out of a small set, so that many of them are equal. Without a number of kinds they look
+/// like code, with empty ones and indentations.
 fn lines(seed: &mut Seed, most: usize, kinds: usize) -> Vec<String> {
-    (0..seed.below(most) + 1)
-        .map(|_| format!("line {}\n", seed.below(kinds)))
-        .collect()
+    const CODE: [&str; 8] = ["", "", "}", "x", "fn a() {", "_y = 1  ", "if b {", "$z"];
+    const SPACE: [&str; 6] = ["", "", "  ", "    ", "\t", "        "];
+    let count = seed.below(most) + 1;
+    let line = |_| match kinds {
+        0 if seed.below(40) == 0 => "a".repeat(74 + seed.below(5)) + "\u{e9}\u{e9}\u{e9}\n",
+        0 => format!("{}{}\n", SPACE[seed.below(6)], CODE[seed.below(8)]),
+        _ => format!("line {}\n", seed.below(kinds)),
+    };
+    (0..count).map(line).collect()
 }
 
 /// Another version of these lines: some gone, some new, some moved.
@@ -1502,9 +1771,10 @@ fn each(rounds: std::ops::Range<u64>, run: impl Fn(u64) + Sync) {
     assert!(failed.is_empty(), "JUTILS_SEED={failed:?}");
 }
 
-/// Git counts the lines of a difference in its own way, which is not always the shortest one.
+/// Git finds the lines of a difference in its own way, which is not always the shortest one, and has
+/// rules for the place where it shows them.
 #[test]
-fn random_texts_have_the_same_numbers_of_lines() {
+fn random_texts_have_the_same_changed_lines() {
     each(rounds(2), |round| {
         let mut seed = Seed::new(round);
         let mut place = Place::new(gits().nth(round as usize % 2).unwrap_or(APPLE));
@@ -1512,28 +1782,45 @@ fn random_texts_have_the_same_numbers_of_lines() {
         place.extra = vec![("COLUMNS", "9999".into())];
         let mut files = Vec::new();
         for i in 0..150 {
-            let kinds = [2, 5, 30, 3000][seed.below(4)];
+            let kinds = [2, 5, 30, 3000, 0, 0, 0][seed.below(7)];
             let most = if i % 50 == 0 {
                 3000
             } else {
                 [4, 30, 200][seed.below(3)]
             };
             let text = lines(&mut seed, most, kinds);
-            place.write(&format!("{i}"), whole(&mut seed, &text));
-            files.push((text, kinds));
+            let data = whole(&mut seed, &text);
+            place.write(&format!("{i}"), &data);
+            files.push((text, kinds, data));
         }
         place.commit();
-        for (i, (text, kinds)) in files.iter().enumerate() {
+        for (i, (text, kinds, data)) in files.iter().enumerate() {
             let text = edited(&mut seed, text, *kinds);
-            place.change(&format!("{i}"), whole(&mut seed, &text));
+            let text = whole(&mut seed, &text);
+            // Git would write its index for a file that was only touched.
+            if text != *data {
+                place.change(&format!("{i}"), text);
+            }
         }
-        let own = place.own(&place.repo(), STAT);
-        let real = place.real(&place.repo(), STAT);
-        let (own, real) = (show(&own), show(&real));
-        for (own, real) in own.lines().zip(real.lines()) {
-            assert_eq!(own, real, "round {round}");
+        for args in [
+            STAT,
+            TEXT,
+            &["diff", "-U0"],
+            &["diff", "-U1"],
+            &["diff", "-U8"],
+        ] {
+            let own = place.native(&place.repo(), args).unwrap();
+            let real = place.real(&place.repo(), args);
+            let texts = [show(&own), show(&real)];
+            let mut file = "";
+            for (own, real) in texts[0].lines().zip(texts[1].lines()) {
+                if real.starts_with("diff ") {
+                    file = real;
+                }
+                assert_eq!(own, real, "round {round} {args:?} {file}");
+            }
+            assert!(own == real, "round {round} {args:?}");
         }
-        assert_eq!(own, real, "round {round}");
     });
 }
 
@@ -1571,7 +1858,7 @@ fn a_damaged_index_is_left_to_git() {
         if seed.below(5) == 0 {
             data.truncate(20 + seed.below(data.len() - 20));
         }
-        let args = [STATUS, STAT][seed.below(2)];
+        let args = [STATUS, STAT, &["diff", "--cached"]][seed.below(3)];
         if turn % 2 == 0 {
             seal(&mut data);
             fs::write(&index, &data).unwrap();
@@ -1581,6 +1868,45 @@ fn a_damaged_index_is_left_to_git() {
             place.left_to_git(args);
         }
     }
+}
+
+/// A question about the differences between two states of these files.
+fn question(seed: &mut Seed, paths: &[String]) -> Vec<String> {
+    const SHOWS: [&[&str]; 10] = [
+        &[],
+        &[],
+        &["-U0"],
+        &["-U1"],
+        &["--stat"],
+        &["--name-only"],
+        &["--name-status"],
+        &["--check"],
+        &["--quiet"],
+        &["--stat", "--exit-code"],
+    ];
+    const STATES: [&[&str]; 8] = [
+        &[],
+        &[],
+        &["HEAD"],
+        &["HEAD~1"],
+        &["--cached"],
+        &["--cached", "HEAD~1"],
+        &["HEAD~1..HEAD"],
+        &["HEAD", "HEAD~1"],
+    ];
+    let mut args = vec!["diff"];
+    args.extend(SHOWS[seed.below(SHOWS.len())]);
+    args.extend((seed.below(2) == 0).then_some("--no-renames"));
+    args.extend(STATES[seed.below(STATES.len())]);
+    if seed.below(3) == 0 {
+        args.push("--");
+        for _ in 0..1 + seed.below(2) {
+            let path = &paths[seed.below(paths.len())];
+            let folder = path.split('/').next().unwrap();
+            args.push([path, folder, "*.txt"][seed.below(3)]);
+        }
+    }
+    args.into_iter().map(str::to_owned).collect()
 }
 
 #[test]
@@ -1698,53 +2024,69 @@ fn random_repositories_have_the_same_changes() {
             .collect();
         place.run(&args);
         place.run(&["commit", "-q", "-m", "x"]);
-        for _ in 0..seed.below(12) {
-            let path = &tracked[seed.below(tracked.len())];
-            let full = repo.join(path);
-            let Ok(meta) = full.symlink_metadata() else {
-                continue;
-            };
-            let time = seed.below(3) as i64;
-            match seed.below(14) {
-                0 => fs::remove_file(&full).unwrap_or_default(),
-                1 if path.contains('/') => fs::remove_dir_all(full.parent().unwrap()).unwrap(),
-                2 if meta.is_file() => {
-                    fs::set_permissions(&full, PermissionsExt::from_mode(0o755)).unwrap()
-                }
-                3 => old(&full, 7),
-                4 if rare => {
-                    fs::remove_file(&full).unwrap_or_default();
-                    fs::create_dir_all(&full).unwrap();
-                    fs::write(full.join("x"), "").unwrap();
-                }
-                5 => {
-                    let new = full.with_file_name(NAMES[seed.below(NAMES.len())]);
-                    fs::rename(&full, new).unwrap_or_default();
-                }
-                // Fails for a repository inside without a commit.
-                6 if rare => drop(place.real(&repo, &["add", "-A"])),
-                7 => {
-                    let _ = fs::create_dir_all(full.with_file_name("empty folder/er"));
-                }
-                8 => {
-                    let inner = full.with_file_name("inner");
-                    if fs::create_dir(&inner).is_ok() {
-                        assert!(place.real(&inner, &["init", "-q"]).status.success());
+        // Changes for a second commit, then for the index, and in the end for the files alone.
+        for turn in 0..3 {
+            for _ in 0..seed.below(8) {
+                let path = &tracked[seed.below(tracked.len())];
+                let full = repo.join(path);
+                let Ok(meta) = full.symlink_metadata() else {
+                    continue;
+                };
+                let time = seed.below(3) as i64;
+                match seed.below(14) {
+                    0 => fs::remove_file(&full).unwrap_or_default(),
+                    1 if path.contains('/') => fs::remove_dir_all(full.parent().unwrap()).unwrap(),
+                    2 if meta.is_file() => {
+                        fs::set_permissions(&full, PermissionsExt::from_mode(0o755)).unwrap()
                     }
+                    3 => old(&full, 7),
+                    4 if rare => {
+                        fs::remove_file(&full).unwrap_or_default();
+                        fs::create_dir_all(&full).unwrap();
+                        fs::write(full.join("x"), "").unwrap();
+                    }
+                    5 => {
+                        let new = full.with_file_name(NAMES[seed.below(NAMES.len())]);
+                        fs::rename(&full, new).unwrap_or_default();
+                    }
+                    // Fails for a repository inside without a commit.
+                    6 if rare => drop(place.real(&repo, &["add", "-A"])),
+                    7 => {
+                        let _ = fs::create_dir_all(full.with_file_name("empty folder/er"));
+                    }
+                    8 => {
+                        let inner = full.with_file_name("inner");
+                        if fs::create_dir(&inner).is_ok() {
+                            assert!(place.real(&inner, &["init", "-q"]).status.success());
+                        }
+                    }
+                    9 if meta.is_file() => place.write(path, b"\0"),
+                    10 if rare => {
+                        let name = path.to_uppercase();
+                        fs::rename(&full, repo.join(name)).unwrap_or_default();
+                    }
+                    _ if meta.is_file() => {
+                        let text = String::from_utf8_lossy(&fs::read(&full).unwrap()).into_owned();
+                        let text: Vec<_> = text.split_inclusive('\n').map(str::to_owned).collect();
+                        let text = edited(&mut seed, &text, 9);
+                        place.write(path, whole(&mut seed, &text));
+                        old(&full, time);
+                    }
+                    _ => {}
                 }
-                9 if meta.is_file() => place.write(path, b"\0"),
-                10 if rare => {
-                    let name = path.to_uppercase();
-                    fs::rename(&full, repo.join(name)).unwrap_or_default();
-                }
-                _ if meta.is_file() => {
-                    let text = String::from_utf8_lossy(&fs::read(&full).unwrap()).into_owned();
-                    let text: Vec<_> = text.split_inclusive('\n').map(str::to_owned).collect();
-                    let text = edited(&mut seed, &text, 9);
-                    place.write(path, whole(&mut seed, &text));
-                    old(&full, time);
-                }
-                _ => {}
+            }
+            let path = &paths[seed.below(paths.len())][..];
+            let ways: [&[&str]; 4] = [
+                &["add", "-u"],
+                &["add", "-f", "--", path],
+                &["rm", "-q", "--cached", "--", path],
+                &["reset", "-q"],
+            ];
+            if turn == 0 {
+                place.run(&["commit", "-q", "--allow-empty", "-am", "y"]);
+            } else if turn == 1 {
+                let way = ways[seed.below(ways.len())];
+                place.real(&repo, &[&["--literal-pathspecs"], way].concat());
             }
         }
         // Sometimes another process works on the same files.
@@ -1760,13 +2102,22 @@ fn random_repositories_have_the_same_changes() {
         let below = tracked[seed.below(tracked.len())]
             .rsplit_once('/')
             .map_or(repo.clone(), |(up, _)| repo.join(up));
-        for (args, at) in [
+        let more: Vec<_> = (0..10).map(|_| question(&mut seed, &paths)).collect();
+        let more: Vec<Vec<_>> = more
+            .iter()
+            .map(|args| args.iter().map(|word| &word[..]).collect())
+            .collect();
+        let usual = [
             (STATUS, &repo),
             (SHORT, &repo),
             (STAT, &repo),
             (STATUS, &below),
             (STAT, &below),
-        ] {
+        ];
+        let more = more
+            .iter()
+            .map(|args| (&args[..], [&repo, &below][args.len() % 2]));
+        for (args, at) in usual.into_iter().chain(more) {
             if !at.is_dir() {
                 continue;
             }

@@ -1,11 +1,11 @@
-//! `git status --porcelain`, `git status --short` and `git diff --stat` without starting Git.
+//! `git status --porcelain` and `git status --short` without starting Git.
 //! One look at every tracked file and folder compares them with Git's index. Only folders that hold
 //! more names than the index knows are listed. None leaves the whole call to the selected Git
 //! before any output, also when Git would write its index or a private file has to be opened.
 use super::entries::{Entries, Entry, LINK, plain};
 use super::ignored::Ignored;
 use super::patterns::Rules;
-use super::picture::{Attributes, Content, content, picture, rows};
+use super::picture::{Attributes, Content, content};
 use super::state::{Kind, State, linked, list, state};
 use super::*;
 use crate::files::privacy::private;
@@ -61,7 +61,7 @@ pub(super) fn digest(data: &[u8]) -> Option<Id> {
 }
 
 /// The name that Git gives to a file with these bytes.
-fn blob(data: &[u8]) -> Option<Id> {
+pub(super) fn blob(data: &[u8]) -> Option<Id> {
     digest(&[format!("blob {}\0", data.len()).as_bytes(), data].concat())
 }
 
@@ -231,6 +231,20 @@ impl<'a> Tree<'a> {
             tracked: count(),
             all: count(),
         })
+    }
+
+    /// The folders of the wanted files and all above them.
+    pub(super) fn folders(&self, wanted: impl Fn(usize) -> bool) -> Vec<usize> {
+        let folders = &self.entries.folders;
+        let mut chosen = vec![false; folders.len()];
+        for folder in (0..folders.len()).rev() {
+            let mut files = self.entries.files(folder).iter();
+            chosen[folder] |= files.any(|&row| wanted(row as usize));
+            chosen[folders[folder].above] |= chosen[folder];
+        }
+        (0..folders.len())
+            .filter(|&folder| chosen[folder])
+            .collect()
     }
 
     /// Looks at these folders while this thread runs `first`.
@@ -420,13 +434,30 @@ fn shown(out: &mut Vec<u8>, letters: &str, path: &str) {
     out.extend_from_slice(format!("{letters} {quote}{path}{quote}\n").as_bytes());
 }
 
+/// The folder of a call, whether Git may write its index, and the words from the command on.
+pub(super) fn front<'a, 'b>(args: &'b [&'a str]) -> (PathBuf, bool, &'b [&'a str]) {
+    let (mut folder, mut rest, mut locks) = (PathBuf::from("."), args, true);
+    loop {
+        rest = match rest {
+            ["--no-optional-locks", tail @ ..] => {
+                locks = false;
+                tail
+            }
+            ["--no-pager" | "--no-lazy-fetch", tail @ ..] => tail,
+            ["-C", dir, tail @ ..] if !dir.is_empty() => {
+                folder.push(dir);
+                tail
+            }
+            _ => return (folder, locks, rest),
+        };
+    }
+}
+
 /// What the arguments after `git` ask for.
 pub(crate) struct Form {
     folder: PathBuf,
     /// Git may write its index.
     locks: bool,
-    /// The numbers of changed lines instead of the names.
-    stat: bool,
     /// Paths as seen from the folder.
     relative: bool,
     /// The branch in a line of its own.
@@ -435,25 +466,9 @@ pub(crate) struct Form {
 
 /// None for everything else than the forms known here.
 pub(crate) fn form(args: &[&str]) -> Option<Form> {
-    let (mut folder, mut rest, mut locks) = (PathBuf::from("."), args, true);
-    loop {
-        rest = match rest {
-            ["--no-optional-locks", tail @ ..] => {
-                locks = false;
-                tail
-            }
-            ["--no-pager", tail @ ..] => tail,
-            ["-C", dir, tail @ ..] if !dir.is_empty() => {
-                folder.push(dir);
-                tail
-            }
-            _ => break,
-        };
-    }
-    let (stat, words) = match rest {
-        ["diff", "--stat"] => (true, &[][..]),
-        ["status", words @ ..] => (false, words),
-        _ => return None,
+    let (folder, locks, rest) = front(args);
+    let ["status", words @ ..] = rest else {
+        return None;
     };
     let (mut short, mut porcelain, mut branch) = (false, false, false);
     for word in words {
@@ -465,10 +480,9 @@ pub(crate) fn form(args: &[&str]) -> Option<Form> {
             _ => return None,
         }
     }
-    (stat || short != porcelain).then_some(Form {
+    (short != porcelain).then_some(Form {
         folder,
         locks,
-        stat,
         relative: short,
         branch,
     })
@@ -507,6 +521,17 @@ impl Call {
         })
     }
 
+    /// The same Git without Apple's launcher. Developer overrides, custom filters and submodule
+    /// helpers stay with PATH.
+    pub(super) fn direct(&self) -> Option<&'static str> {
+        let usual = missing(&self.repo.tree.join(".gitmodules"))
+            && missing(&self.repo.common.join("modules"))
+            && ["SDKROOT", "TOOLCHAINS", "XCODE_SELECT_PATH"]
+                .iter()
+                .all(|k| std::env::var_os(k).is_none());
+        self.program.filter(|_| usual)
+    }
+
     /// The current folder as seen from the top, empty or with a slash at its end.
     pub(super) fn from(&self) -> Option<String> {
         let from = self.folder.strip_prefix(&self.repo.tree).ok()?.to_str()?;
@@ -539,7 +564,6 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     let Form {
         folder,
         mut locks,
-        stat,
         relative,
         branch,
     } = form(args)?;
@@ -560,24 +584,9 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         Ok("0" | "false") => locks = false,
         _ => return None,
     }
-    let columns = match std::env::var("COLUMNS") {
-        Ok(text) if stat => text.parse().ok().filter(|n| (1..10_000).contains(n))?,
-        _ => 80,
-    };
     let call = Call::new(folder)?;
-    let (repo, program) = (&call.repo, call.program);
-    let top = &repo.tree;
-    // Only bypass Apple's developer-tool launcher for the same selected Git.
-    // Leave developer overrides, custom filters and submodule helpers to PATH.
-    if program.is_some()
-        && missing(&top.join(".gitmodules"))
-        && missing(&repo.common.join("modules"))
-        && ["SDKROOT", "TOOLCHAINS", "XCODE_SELECT_PATH"]
-            .iter()
-            .all(|k| std::env::var_os(k).is_none())
-    {
-        *selected = program;
-    }
+    let (repo, top) = (&call.repo, &call.repo.tree);
+    *selected = call.direct();
     // This form shows paths as seen from the current folder.
     if relative && call.folder != *top {
         return None;
@@ -587,21 +596,18 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     let data = whole(&index)?;
     let entries = &Entries::read(&data)?;
     // Git compares such files by content, and then writes its index with a later time.
-    if locks && !stat && (0..entries.len()).any(|row| entries.entry(row).written() >= stamp) {
+    if locks && (0..entries.len()).any(|row| entries.entry(row).written() >= stamp) {
         return None;
     }
     let folders = entries.folders.len();
-    let tree = Tree::new(entries, &index, !stat, false)?;
+    let tree = Tree::new(entries, &index, true, false)?;
     let _inside = Inside::new(top)?;
     let head = || {
-        if stat {
-            return Some(());
-        }
         // Nothing is staged when the index holds the tree of the last commit.
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
         let staged = commit.tree()?;
         // Git reads that tree too and ends when it cannot.
-        let same = entries.tree == Some(staged) && repo.objects()?.read(&staged)?.0 == TREE;
+        let same = entries.trees()[0] == Some(staged) && repo.objects()?.read(&staged)?.0 == TREE;
         same.then_some(())
     };
     let mut found = tree.run((0..folders).collect(), head)?;
@@ -626,19 +632,6 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
             found
         })
     };
-    if stat {
-        let mut work = Vec::new();
-        for (row, change) in changes {
-            let entry = entries.entry(row);
-            work.push((entry, change, content_of(entry)?));
-        }
-        let rows = if work.is_empty() {
-            Vec::new()
-        } else {
-            rows(repo.objects()?, &work, tree.threads)?
-        };
-        return Some(picture(&rows, columns).into_bytes());
-    }
     let mut out = match branch {
         true => repo.heading()?.into_bytes(),
         false => Vec::new(),
@@ -650,7 +643,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
             Change::Deleted => " D",
             Change::Touched | Change::Recent => {
                 let attributes = content_of(entry)?;
-                if blob(&content(entry, attributes)?)? != entry.id() {
+                if blob(&content(entry, attributes)?.1)? != entry.id() {
                     " M"
                 } else if locks {
                     return None;

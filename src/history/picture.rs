@@ -1,8 +1,7 @@
 //! `git diff --stat`: the changed files with their numbers of lines, as Git draws them.
 use super::entries::{Entries, Entry, LINK};
-use super::ignored::join;
 use super::patterns::Pattern;
-use super::status::{Change, local, shared};
+use super::status::{local, open, whole};
 use super::*;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStringExt;
@@ -14,7 +13,7 @@ pub(super) struct Attributes<'a> {
     /// Those of the repository, then those of the user and of the machine.
     first: Vec<Line>,
     last: Vec<Line>,
-    folders: HashMap<usize, Vec<Line>>,
+    folders: HashMap<String, Vec<Line>>,
 }
 
 /// What a line says about the content of its files.
@@ -30,6 +29,11 @@ impl Content {
     /// What the attributes say. None when the bytes decide.
     pub(super) fn text(self) -> Option<bool> {
         self.text.flatten()
+    }
+
+    /// They name a way to compare the file.
+    pub(super) fn driver(self) -> bool {
+        self.text == Some(None)
     }
 }
 
@@ -113,8 +117,7 @@ impl<'a> Attributes<'a> {
     /// Later lines count more, and each word for itself.
     pub(super) fn of(&mut self, path: &str) -> Option<Content> {
         let entries = self.entries;
-        let folder = entries.home(path)?;
-        let path = if self.fold {
+        let folded = if self.fold {
             path.to_ascii_lowercase()
         } else {
             path.to_owned()
@@ -124,27 +127,33 @@ impl<'a> Attributes<'a> {
             let fitting = lines
                 .iter()
                 .rev()
-                .filter(|line| line.0.fits(&path.as_bytes()[start..], false));
+                .filter(|line| line.0.fits(&folded.as_bytes()[start..], false));
             for (_, content) in fitting {
                 found.text = found.text.or(content.text);
                 found.ends |= content.ends;
             }
         };
         search(&self.first, 0);
-        let mut next = Some(folder);
-        while let Some(folder) = next {
-            let place = &entries.folders[folder];
-            if !self.folders.contains_key(&folder) {
-                let data = local(Path::new(&join(place.path, ".gitattributes")))?;
+        // From the folder of the file up to the top.
+        let mut start = path.rfind('/').map_or(0, |cut| cut + 1);
+        loop {
+            let folder = &path[..start];
+            if !self.folders.contains_key(folder) {
+                let file = format!("{folder}.gitattributes");
+                let data = local(Path::new(&file))?;
                 // Without the file Git takes the one in its index.
-                if data.is_none() && entries.file(folder, b".gitattributes").is_some() {
+                let tracked = |at| entries.file(at, b".gitattributes").is_some();
+                if data.is_none() && entries.home(&file).is_some_and(tracked) {
                     return None;
                 }
                 let lines = attributes(&data.unwrap_or_default(), self.fold)?;
-                self.folders.insert(folder, lines);
+                self.folders.insert(folder.to_owned(), lines);
             }
-            search(&self.folders[&folder], place.names());
-            next = (folder != 0).then_some(place.above);
+            search(&self.folders[folder], start);
+            if start == 0 {
+                break;
+            }
+            start = path[..start - 1].rfind('/').map_or(0, |cut| cut + 1);
         }
         search(&self.last, 0);
         Some(found)
@@ -159,73 +168,56 @@ pub(super) struct Row<'a> {
     old: usize,
 }
 
-/// The bytes of a changed file, when its attributes change nothing in them. For a link its target.
-pub(super) fn content(entry: Entry<'_>, content: Content) -> Option<Vec<u8>> {
+impl<'a> Row<'a> {
+    /// `sides` are the old and the new bytes, `said` is what the attributes say about them. With
+    /// `same` Git knows without them that they are equal.
+    pub(super) fn new(path: &'a str, said: Content, sides: [Option<&[u8]>; 2], same: bool) -> Self {
+        let text = text(said, sides);
+        let size = |side: Option<&[u8]>| side.map_or(0, <[u8]>::len);
+        let (new, old) = match sides {
+            // Only the right to run the file is another one.
+            _ if same => (0, 0),
+            [old, new] if !text => (size(new), size(old)),
+            [Some(old), Some(new)] => edits::count(old, new),
+            [old, new] => (new.map_or(0, edits::all), old.map_or(0, edits::all)),
+        };
+        Self {
+            path,
+            text,
+            new,
+            old,
+        }
+    }
+}
+
+/// Whether Git takes a file for text. Without a word about it Git looks for a NUL at the start.
+pub(super) fn text(said: Content, sides: [Option<&[u8]>; 2]) -> bool {
+    said.text().unwrap_or_else(|| {
+        let mut sides = sides.into_iter().flatten();
+        sides.all(|data| memchr::memchr(0, &data[..data.len().min(8000)]).is_none())
+    })
+}
+
+/// The mode and the bytes of a file as it is now, when its attributes change nothing in them. For a
+/// link its target.
+pub(super) fn content(entry: Entry<'_>, said: Content) -> Option<(u32, Vec<u8>)> {
     let path = Path::new(entry.path());
     if entry.mode() == LINK {
-        return Some(fs::read_link(path).ok()?.into_os_string().into_vec());
+        return Some((LINK, fs::read_link(path).ok()?.into_os_string().into_vec()));
     }
-    let data = local(path)??;
-    (!content.ends || memchr::memchr(b'\r', &data).is_none()).then_some(data)
+    let file = open(path)??;
+    let run = file.metadata().ok()?.mode() & 0o100 != 0;
+    let data = whole(&file)?;
+    let mode = if run { 0o100755 } else { 0o100644 };
+    (!said.ends || memchr::memchr(b'\r', &data).is_none()).then_some((mode, data))
 }
 
-/// The inner None is a file with the bytes that the index names.
-fn row<'a>(objects: &Objects, &(entry, change, attributes): &Work<'a>) -> Option<Option<Row<'a>>> {
-    let new = match change {
-        Change::Deleted => None,
-        _ => Some(content(entry, attributes)?),
-    };
-    let (kind, old) = objects.read(&entry.id())?;
-    if kind != BLOB {
-        return None;
+/// The width for the picture.
+pub(super) fn columns() -> Option<usize> {
+    match std::env::var("COLUMNS") {
+        Ok(text) => text.parse().ok().filter(|n| (1..10_000).contains(n)),
+        _ => Some(80),
     }
-    let same = new.as_ref() == Some(&old);
-    match change {
-        Change::Recent if same => return Some(None),
-        // Git writes its index for a file that was only touched.
-        Change::Touched if same => return None,
-        // Its line ends were converted, so the size alone is another one. Git knows its mode.
-        Change::Modified if same && old.len() != entry.size() as usize => return None,
-        _ => {}
-    }
-    let path = entry.path();
-    // Like Git, look for a NUL at the start.
-    let binary = |data: &[u8]| memchr::memchr(0, &data[..data.len().min(8000)]).is_some();
-    let data = new.as_deref().unwrap_or_default();
-    let text = attributes
-        .text()
-        .unwrap_or_else(|| !binary(&old) && !binary(data));
-    let (new, old) = match (text, new.is_some()) {
-        (false, _) => (data.len(), old.len()),
-        // Only the right to run the file is another one.
-        _ if same => (0, 0),
-        (true, false) => (0, edits::all(&old)),
-        (true, true) => edits::count(&old, data),
-    };
-    Some(Some(Row {
-        path,
-        text,
-        new,
-        old,
-    }))
-}
-
-pub(super) type Work<'a> = (Entry<'a>, Change, Content);
-
-/// Every change with its content, on several threads when there are many.
-pub(super) fn rows<'a>(
-    objects: &Objects,
-    work: &[Work<'a>],
-    threads: usize,
-) -> Option<Vec<Row<'a>>> {
-    let each = |at: std::ops::Range<usize>, rows: &mut Vec<Row<'a>>| {
-        rows.extend(row(objects, &work[at.start])?);
-        Some(())
-    };
-    let rows = shared(work.len(), 1, threads.min(work.len()), || Some(()), each)?;
-    let mut rows: Vec<_> = rows.into_iter().flatten().collect();
-    rows.sort_unstable_by_key(|row| row.path);
-    Some(rows)
 }
 
 /// Git's picture of the changes.

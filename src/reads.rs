@@ -79,7 +79,9 @@ pub fn git(
 /// the files. It hands over to the first Git on PATH when it finds that it can not.
 #[cfg(target_os = "macos")]
 pub fn git_state(args: &[&str]) -> bool {
-    history::status::form(args).is_some() || history::grep::form(args).is_some()
+    history::status::form(args).is_some()
+        || history::difference::form(args).is_some()
+        || history::grep::form(args).is_some()
 }
 
 /// What ripgrep would print for the arguments after its name, for a shell in the folder `cwd`.
@@ -942,7 +944,9 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
         ("-C one --no-pager diff --stat", true),
         ("--no-optional-locks status -s", true),
         ("status", false),
-        ("diff", false),
+        ("diff", true),
+        ("diff HEAD~1 -- src", true),
+        ("diff --word-diff", false),
         ("log --oneline -1", false),
     ] {
         assert_eq!(git_state(&args.split(' ').collect::<Vec<_>>()), known, "{args}");

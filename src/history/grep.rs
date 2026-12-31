@@ -326,7 +326,7 @@ fn seen(path: &str, from: &str) -> String {
 
 impl Repository {
     /// A word that Git surely does not take for a commit or another object.
-    fn no_object(&self, word: &str) -> Option<bool> {
+    pub(super) fn no_object(&self, word: &str) -> Option<bool> {
         if word.contains(['~', '^', ':', '@', '{']) {
             return Some(false);
         }

@@ -71,8 +71,8 @@ pub(super) struct Entries<'a> {
     /// Rows of the files and numbers of the folders, one range for each folder.
     files: Vec<u32>,
     below: Vec<u32>,
-    /// The tree that a commit of this index would have, when Git noted it.
-    pub(super) tree: Option<Id>,
+    /// Git's notes about the trees that a commit of this index would have.
+    notes: &'a [u8],
 }
 
 /// Folders are sorted as if their names ended with a slash.
@@ -190,18 +190,12 @@ impl<'a> Entries<'a> {
             owners.push(owner as u32);
             at = end;
         }
-        let mut tree = None;
+        let mut notes = &[][..];
         while at < body {
             let size = word(at + 4)? as usize;
             let part = data[..body].get(at + 8..(at + 8).checked_add(size)?)?;
             match &data[at..at + 4] {
-                b"TREE" => {
-                    let text = format!("\0{count} ");
-                    tree = part.strip_prefix(text.as_bytes()).and_then(|rest| {
-                        let line = memchr::memchr(b'\n', rest)?;
-                        rest.get(line + 1..line + 21)?.try_into().ok()
-                    });
-                }
+                b"TREE" => notes = part,
                 // Conflicts that are resolved, and places for reading with several threads.
                 b"REUC" | b"EOIE" | b"IEOT" => {}
                 _ => return None,
@@ -229,8 +223,59 @@ impl<'a> Entries<'a> {
             folders,
             files,
             below,
-            tree,
+            notes,
         })
+    }
+
+    /// The tree of each folder in a commit of this index, where Git noted it.
+    pub(super) fn trees(&self) -> Vec<Option<Id>> {
+        let mut trees = vec![None; self.folders.len()];
+        // Without the others these are still right.
+        let _ = self.noted(&mut trees);
+        trees
+    }
+
+    /// Each note has a name, NUL, the number of files, a space, the number of notes below, a line
+    /// end and the tree. Without a tree the number of files is -1.
+    fn noted(&self, trees: &mut [Option<Id>]) -> Option<()> {
+        let mut counts: Vec<_> = self
+            .folders
+            .iter()
+            .map(|folder| folder.files.len())
+            .collect();
+        for at in (1..counts.len()).rev() {
+            counts[self.folders[at].above] += counts[at];
+        }
+        let mut rest = self.notes;
+        // The folders above the next note, and how many notes are still to come below each.
+        let mut above: Vec<(Option<usize>, usize)> = Vec::new();
+        while !rest.is_empty() {
+            let end = memchr::memchr(0, rest)?;
+            let line = end + memchr::memchr(b'\n', &rest[end..])?;
+            let name = &rest[..end];
+            let numbers = std::str::from_utf8(&rest[end + 1..line]).ok()?;
+            let (count, below) = numbers.split_once(' ')?;
+            rest = &rest[line + 1..];
+            let folder = match above.last_mut() {
+                None => name.is_empty().then_some(0),
+                Some((folder, left)) => {
+                    *left -= 1;
+                    folder.and_then(|folder| {
+                        Some(self.below(folder)[self.folder(folder, name)?] as usize)
+                    })
+                }
+            };
+            if count != "-1" {
+                let tree = rest.get(..20)?.try_into().ok()?;
+                rest = &rest[20..];
+                if let Some(folder) = folder.filter(|&folder| count.parse() == Ok(counts[folder])) {
+                    trees[folder] = Some(tree);
+                }
+            }
+            above.push((folder, below.parse().ok()?));
+            while above.pop_if(|(_, left)| *left == 0).is_some() {}
+        }
+        Some(())
     }
 
     pub(super) fn len(&self) -> usize {
