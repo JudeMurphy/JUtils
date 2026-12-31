@@ -526,6 +526,159 @@ fn every_other_form_is_left_to_git() {
     assert_eq!(compare(&place.repo().join("src"), SHORT), " M ../top.txt\n");
 }
 
+/// Adds commits with one or two parents or none, some of them in one second. All have the same file.
+/// `back` in 20 are older than their parents.
+fn history(place: &Place, seed: &mut Seed, back: usize) -> Vec<String> {
+    let mut text = String::new();
+    let mut dates = vec![1_700_000_000];
+    for i in 1..=80 {
+        let parent = i - 1 - seed.below(i.min(4));
+        let mut date = dates[parent] + seed.below(3);
+        let mut from = "M 100644 inline sub/a.txt\ndata 2\na\n".to_owned();
+        if parent > 0 {
+            from = format!("from :{parent}\n");
+            let other = 1 + seed.below(parent);
+            if seed.below(4) == 0 && other != parent {
+                from += &format!("merge :{other}\n");
+                date = date.max(dates[other]);
+            }
+        }
+        if seed.below(20) < back {
+            date -= 40;
+        }
+        dates.push(date);
+        text += &format!("commit refs/heads/x{i}\nmark :{i}\n");
+        text += &format!("committer A <a@example.com> {date} +0000\ndata 0\n{from}\n");
+    }
+    import(place, &text)
+}
+
+/// Adds the commits of a text for `git fast-import` and gives their names.
+fn import(place: &Place, text: &str) -> Vec<String> {
+    let [history, marks] = ["history", "marks"].map(|name| place.home().join(name));
+    fs::write(&history, text).unwrap();
+    let mut import = place.command(place.program(), &place.repo());
+    import.args(["fast-import", "--quiet", "--export-marks=../marks"]);
+    import.stdin(File::open(history).unwrap());
+    assert!(import.status().unwrap().success());
+    let marks = fs::read_to_string(marks).unwrap();
+    let ids = marks.lines().map(|line| line.split_once(' ').unwrap().1);
+    ids.map(str::to_owned).collect()
+}
+
+/// A commit is older than its parent when a clock was wrong. Here the last one of a branch is, and
+/// the other branch has the parent from another side as well.
+#[test]
+fn commits_with_wrong_dates_are_counted_by_git() {
+    const ARGS: &[&str] = &["status", "-sb"];
+    // Date and parents of each. The third is the last one of a branch, the fifth of the other.
+    const PARENT: &str = "1000;1100 1;500 2;1200 2;1300 3 4";
+    // It is further down, and the first commit of all.
+    const FIRST: &str = "1000;400 1;500 2;1200 1;1300 3 4";
+    for (git, commits) in gits().flat_map(|git| [(git, PARENT), (git, FIRST)]) {
+        let mut place = Place::new(git);
+        place.extra = vec![("LANG", "en_US.UTF-8".into())];
+        let repo = place.repo();
+        place.write("a.txt", "a\n");
+        place.commit();
+        place.run(&["remote", "add", "origin", "https://example.com/a.git"]);
+        place.run(&["config", "branch.main.remote", "origin"]);
+        place.run(&["config", "branch.main.merge", "refs/heads/main"]);
+        let mut text = String::new();
+        for (i, row) in commits.split(';').enumerate() {
+            let (date, parents) = row.split_once(' ').unwrap_or((row, ""));
+            text += &format!("commit refs/heads/x{i}\nmark :{}\n", i + 1);
+            text += &format!("committer A <a@example.com> {date} +0000\ndata 0\n");
+            for (parent, word) in parents.split_whitespace().zip(["from", "merge"]) {
+                text += &format!("{word} :{parent}\n");
+            }
+            text += "M 100644 inline a.txt\ndata 2\na\n\n";
+        }
+        let ids = import(&place, &text);
+        fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+        let stand = |own: usize, other: usize| {
+            for (name, at) in [("heads/main", own), ("remotes/origin/main", other)] {
+                fs::write(repo.join(".git/refs").join(name), format!("{}\n", ids[at])).unwrap();
+            }
+        };
+        stand(4, 4);
+        place.same(&repo, ARGS);
+        for (own, other, line) in [(4, 2, "ahead 2"), (2, 4, "behind 2")] {
+            stand(own, other);
+            place.left_to_git(ARGS);
+            let real = place.command(git, &repo).args(ARGS).output().unwrap();
+            assert_eq!(show(&real), format!("## main...origin/main [{line}]\n"));
+        }
+    }
+}
+
+/// The line in front of the files counts the commits that only one of the two histories has.
+#[test]
+fn the_line_of_the_branch_is_the_one_of_git() {
+    const FORMS: [&[&str]; 4] = [
+        &["status", "-sb"],
+        &["status", "--short", "--branch"],
+        &["status", "--porcelain", "-b"],
+        &["-C", "sub", "status", "--porcelain", "--branch"],
+    ];
+    let check = |git: &'static str, back: usize| {
+        let mut place = Place::new(git);
+        place.extra = vec![("LANG", "en_US.UTF-8".into())];
+        let repo = place.repo();
+        place.write("sub/a.txt", "a\n");
+        place.run(&["add", "-A"]);
+        // No commit, and then nothing to follow.
+        let compare = |place: &Place| {
+            for args in FORMS {
+                assert_eq!(place.own(&repo, args), place.real(&repo, args), "{args:?}");
+            }
+        };
+        compare(&place);
+        place.commit();
+        place.change("sub/a.txt", "b\n");
+        let same = |place: &Place| FORMS.iter().for_each(|args| place.same(&repo, args));
+        same(&place);
+        place.run(&["remote", "add", "origin", "https://example.com/a.git"]);
+        place.run(&["config", "branch.main.remote", "origin"]);
+        place.run(&["config", "branch.main.merge", "refs/heads/main"]);
+        // The branch on the server is gone.
+        same(&place);
+        let mut seed = Seed::new(back as u64 + 1);
+        let ids = history(&place, &mut seed, back);
+        fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+        for _ in 0..25 {
+            for name in ["heads/main", "remotes/origin/main"] {
+                let id = &ids[seed.below(ids.len())];
+                fs::write(repo.join(".git/refs").join(name), format!("{id}\n")).unwrap();
+            }
+            if back == 0 {
+                place.same(&repo, FORMS[0]);
+            } else if let Some(own) = place.native(&repo, FORMS[0]) {
+                assert_eq!(own, place.real(&repo, FORMS[0]));
+            }
+        }
+        place.run(&["pack-refs", "--all"]);
+        compare(&place);
+        // Another language, and a name that needs its long form.
+        place.extra = vec![("LANG", "de_DE.UTF-8".into())];
+        place.left_to_git(FORMS[0]);
+        compare(&place);
+        place.extra = vec![("LANG", "C".into())];
+        place.run(&["branch", "origin/main"]);
+        place.left_to_git(FORMS[0]);
+        compare(&place);
+        place.run(&["checkout", "-q", "--detach"]);
+        same(&place);
+    };
+    std::thread::scope(|scope| {
+        for git in gits() {
+            for back in [0, 2] {
+                scope.spawn(move || check(git, back));
+            }
+        }
+    });
+}
+
 /// A search reads the files as they are now, in the order of the index and with Git's own words.
 #[test]
 fn a_search_in_tracked_files_has_the_lines_of_git() {

@@ -429,6 +429,8 @@ pub(crate) struct Form {
     stat: bool,
     /// Paths as seen from the folder.
     relative: bool,
+    /// The branch in a line of its own.
+    branch: bool,
 }
 
 /// None for everything else than the forms known here.
@@ -448,17 +450,27 @@ pub(crate) fn form(args: &[&str]) -> Option<Form> {
             _ => break,
         };
     }
-    let (stat, relative) = match rest {
-        ["diff", "--stat"] => (true, false),
-        ["status", "--porcelain" | "--porcelain=v1"] => (false, false),
-        ["status", "--short" | "-s"] => (false, true),
+    let (stat, words) = match rest {
+        ["diff", "--stat"] => (true, &[][..]),
+        ["status", words @ ..] => (false, words),
         _ => return None,
     };
-    Some(Form {
+    let (mut short, mut porcelain, mut branch) = (false, false, false);
+    for word in words {
+        match *word {
+            "--short" | "-s" => short = true,
+            "--porcelain" | "--porcelain=v1" => porcelain = true,
+            "--branch" | "-b" => branch = true,
+            "-sb" | "-bs" => (short, branch) = (true, true),
+            _ => return None,
+        }
+    }
+    (stat || short != porcelain).then_some(Form {
         folder,
         locks,
         stat,
-        relative,
+        relative: short,
+        branch,
     })
 }
 
@@ -529,7 +541,20 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         mut locks,
         stat,
         relative,
+        branch,
     } = form(args)?;
+    // Git has this line in other languages. Without a variable it asks the Mac for one.
+    let language = |key| std::env::var_os(key).filter(|value| !value.is_empty());
+    let english = |value: OsString| {
+        matches!(value.as_bytes(), b"C" | b"POSIX") || value.as_bytes().starts_with(b"en_US")
+    };
+    let mut set = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(language)
+        .peekable();
+    if branch && (language("LANGUAGE").is_some() || set.peek().is_none() || !set.all(english)) {
+        return None;
+    }
     match std::env::var("GIT_OPTIONAL_LOCKS").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("1" | "true") => {}
         Ok("0" | "false") => locks = false,
@@ -614,7 +639,10 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         };
         return Some(picture(&rows, columns).into_bytes());
     }
-    let mut out = Vec::new();
+    let mut out = match branch {
+        true => repo.heading()?.into_bytes(),
+        false => Vec::new(),
+    };
     for (row, change) in changes {
         let entry = entries.entry(row);
         let letters = match change {

@@ -636,7 +636,11 @@ struct Repository {
     objects: OnceCell<Option<Objects>>,
     abbrev: Option<usize>,
     ignore_case: bool,
+    links: Links,
 }
+
+/// The settings of branches and servers: section, name, key and value.
+type Links = Vec<[String; 4]>;
 
 /// Settings that change nothing in these answers. All others leave the call to Git.
 fn harmless(key: &str, value: &str) -> bool {
@@ -692,11 +696,12 @@ fn settings(
     tree: &mut bool,
     status: bool,
     ignore_case: &mut bool,
+    links: &mut Links,
 ) -> Option<()> {
     let Some(data) = small(path)? else {
         return Some(());
     };
-    let mut section = String::new();
+    let (mut section, mut own) = (String::new(), String::new());
     for line in std::str::from_utf8(&data).ok()?.lines() {
         let line = line.trim_matches([' ', '\t']);
         if line.is_empty() || line.starts_with(['#', ';']) {
@@ -717,6 +722,7 @@ fn settings(
                 return None;
             }
             section = name.to_ascii_lowercase();
+            own = sub.trim_matches('"').to_owned();
             // With a second name these are other sections.
             if !sub.is_empty() && matches!(section.as_str(), "core" | "extensions") {
                 return None;
@@ -735,7 +741,8 @@ fn settings(
         {
             return None;
         }
-        let key = format!("{section}.{}", key.to_ascii_lowercase());
+        let word = key.to_ascii_lowercase();
+        let key = format!("{section}.{word}");
         let known = harmless(&key, value) && (!status || status::setting(&key, value));
         if !known || !complete(value) {
             return None;
@@ -751,6 +758,9 @@ fn settings(
             }
             "extensions.worktreeconfig" => *tree = value != "false",
             "core.ignorecase" => *ignore_case = value == "true",
+            "branch.remote" | "branch.merge" | "remote.fetch" | "remote.url" => {
+                links.push([section.clone(), own.clone(), word, value.to_owned()]);
+            }
             _ => {}
         }
     }
@@ -896,9 +906,16 @@ impl Repository {
             }
         }
         files.push(common.join("config"));
-        let mut ignore_case = false;
+        let (mut ignore_case, mut links) = (false, Links::new());
         for file in files {
-            settings(&file, &mut abbrev, &mut extra, status, &mut ignore_case)?;
+            settings(
+                &file,
+                &mut abbrev,
+                &mut extra,
+                status,
+                &mut ignore_case,
+                &mut links,
+            )?;
         }
         if extra {
             settings(
@@ -907,6 +924,7 @@ impl Repository {
                 &mut extra,
                 status,
                 &mut ignore_case,
+                &mut links,
             )?;
         }
         // Git looks for these before it takes a folder as a repository.
@@ -937,6 +955,7 @@ impl Repository {
             packed,
             abbrev,
             ignore_case,
+            links,
         })
     }
 
@@ -961,6 +980,105 @@ impl Repository {
         let next = small(&self.common.join(full))?;
         next.is_none_or(|data| hex(data.trim_ascii_end()).is_some())
             .then(|| name.to_owned())
+    }
+
+    /// The reference that a branch follows on a server. The inner None: there is none.
+    fn upstream(&self, branch: &str) -> Option<Option<String>> {
+        let all = |section: &str, name: &str, key: &str| -> Vec<&str> {
+            let links = self.links.iter();
+            let same = links.filter(|link| link[..3] == [section, name, key]);
+            same.map(|link| link[3].as_str()).collect()
+        };
+        let remotes = all("branch", branch, "remote");
+        let merges = all("branch", branch, "merge");
+        if remotes.is_empty() && merges.is_empty() {
+            return Some(None);
+        }
+        let ([remote], [merge]) = (&remotes[..], &merges[..]) else {
+            return None;
+        };
+        // Without an address Git also looks for the settings of old versions.
+        let (fetches, urls) = (all("remote", remote, "fetch"), all("remote", remote, "url"));
+        let ([fetch], [_, ..]) = (&fetches[..], &urls[..]) else {
+            return None;
+        };
+        let (from, to) = fetch.strip_prefix('+').unwrap_or(fetch).split_once(':')?;
+        let name = merge.strip_prefix(from.strip_suffix('*')?)?;
+        let full = format!("{}{name}", to.strip_suffix('*')?);
+        (usual(&full) && !full.ends_with("/HEAD")).then_some(Some(full))
+    }
+
+    /// How many commits only the first history holds, and how many only the second one.
+    fn apart(&self, one: Id, other: Id) -> Option<(usize, usize)> {
+        if one == other {
+            return Some((0, 0));
+        }
+        let mut sides = std::collections::HashMap::from([(one, 1u8), (other, 2)]);
+        let mut waiting = std::collections::BinaryHeap::new();
+        for id in [one, other] {
+            let commit = self.commit(id)?;
+            waiting.push((commit.date, id, commit.parents));
+        }
+        // Newest first, until all paths meet in one commit that both have. Every commit before it
+        // leads down to it, so none of them can be below it, whatever its date is.
+        let mut ended = false;
+        while let Some((date, id, parents)) = waiting.pop() {
+            let side = sides[&id];
+            if side == 3 && !ended && waiting.iter().all(|(_, other, _)| *other == id) {
+                break;
+            }
+            ended |= parents.is_empty();
+            for parent in parents {
+                let known = sides.get(&parent).copied().unwrap_or(0);
+                if known | side == known {
+                    continue;
+                }
+                let commit = self.commit(parent)?;
+                // The clock went back between the two.
+                if commit.date > date {
+                    return None;
+                }
+                sides.insert(parent, known | side);
+                waiting.push((commit.date, parent, commit.parents));
+            }
+            if sides.len() > 3000 {
+                return None;
+            }
+        }
+        let count = |side: u8| sides.values().filter(|known| **known == side).count();
+        Some((count(1), count(2)))
+    }
+
+    /// The line of `status --short --branch` in front of the files.
+    fn heading(&self) -> Option<String> {
+        let name = self.branch()?;
+        if name.is_empty() {
+            return Some("## HEAD (no branch)\n".into());
+        }
+        let own = self.reference(&format!("refs/heads/{name}"), 0)??;
+        let Some(upstream) = self.upstream(&name)? else {
+            return Some(format!("## {name}\n"));
+        };
+        // Git shows more of the name when a shorter one could be another reference.
+        let short = upstream.strip_prefix("refs/remotes/")?;
+        for form in ["refs/", "refs/tags/", "refs/heads/"] {
+            if self.reference(&format!("{form}{short}"), 0)?.is_some() {
+                return None;
+            }
+        }
+        if !missing(&self.own.join(short)) || !missing(&self.common.join(short)) {
+            return None;
+        }
+        let apart = match self.reference(&upstream, 0)? {
+            None => " [gone]".into(),
+            Some(id) => match self.apart(own, id)? {
+                (0, 0) => String::new(),
+                (ahead, 0) => format!(" [ahead {ahead}]"),
+                (0, behind) => format!(" [behind {behind}]"),
+                (ahead, behind) => format!(" [ahead {ahead}, behind {behind}]"),
+            },
+        };
+        Some(format!("## {name}...{short}{apart}\n"))
     }
 
     /// `REV` or `REV:FILE`.
