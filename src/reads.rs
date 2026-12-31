@@ -385,7 +385,7 @@ fn one(
             [flag @ ("-l" | "-c" | "-cl" | "-lc")] => flag,
             _ => return None,
         };
-        return files::file_count(files::regular(absolute)?, flag, name, out)?.ok();
+        return files::file_count(files::by_blocks(absolute)?, flag, name, out)?.ok();
     }
     let mut words = flags.to_vec();
     words.push(absolute);
@@ -424,8 +424,50 @@ fn grep(
 pub fn count_lines(cwd: &Path, name: &str) -> Option<Vec<u8>> {
     let path = input(cwd, name)?;
     let mut out = Vec::with_capacity(9);
-    files::count(files::regular(path.to_str()?)?, "-l", None, &mut out).ok()?;
+    files::count(files::by_blocks(path.to_str()?)?, "-l", None, &mut out).ok()?;
     Some(out)
+}
+
+#[test]
+fn reads_by_blocks_take_a_large_log_and_whole_reads_leave_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("log");
+    let rows = (9 << 20) / 64;
+    let text: String = (1..=rows).map(|n| format!("{n:063}\n")).collect();
+    fs::write(&log, text).unwrap();
+    let answer = |line: &str| {
+        let argv: Vec<_> = line.split(' ').collect();
+        read(tmp.path(), &argv, true, &mut None).map(|(status, out)| {
+            assert_eq!(status, 0, "{line}");
+            String::from_utf8(out).unwrap()
+        })
+    };
+    let row = |n: usize| format!("{n:063}\n");
+    for (line, wanted) in [
+        ("head -n 2 log", row(1) + &row(2)),
+        ("tail -n 1 log", row(rows)),
+        ("tail -c 3 log", row(rows)[61..].to_string()),
+        ("sed -n 140000,140001p log", row(140_000) + &row(140_001)),
+        ("wc -l log", format!(" {rows:7} log\n")),
+    ] {
+        assert_eq!(answer(line).as_deref(), Some(&*wanted), "{line}");
+    }
+    let total = format!("{rows:8}\n").into_bytes();
+    assert_eq!(count_lines(tmp.path(), "log"), Some(total));
+    // More than the shell holds: the whole text, or one line that is too long for an answer.
+    for line in ["cat log", "grep -c 0 log", "head -n 140000 log"] {
+        assert!(answer(line).is_none(), "{line}");
+    }
+    fs::write(&log, vec![b'x'; 9 << 20]).unwrap();
+    for line in ["head -n 1 log", "tail -n 1 log", "sed -n 1p log"] {
+        assert!(answer(line).is_none(), "{line}");
+    }
+    // Reading through a file of any size would hold up the shell.
+    let sparse = fs::File::options().write(true).open(&log).unwrap();
+    sparse.set_len((64 << 20) + 1).unwrap();
+    for line in ["wc -l log", "sed -n 1p log", "tail -c 3 log"] {
+        assert!(answer(line).is_none(), "{line}");
+    }
 }
 
 #[test]

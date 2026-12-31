@@ -38,6 +38,16 @@ pub(crate) fn on_devfs(meta: &fs::Metadata) -> Option<bool> {
 }
 
 pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
+    sized(path, 8 << 20)
+}
+
+/// For reads that hold one block at a time and pass over the rest.
+pub(crate) fn by_blocks(path: &str) -> Option<File> {
+    sized(path, 64 << 20).map(|(file, _)| file)
+}
+
+// The shell waits for its own reads and keeps what they return, so its files have a limit.
+fn sized(path: &str, most: u64) -> Option<(File, fs::Metadata)> {
     if (crate::SESSION || crate::EMBEDDED) && privacy::private(path) {
         return None;
     }
@@ -84,7 +94,7 @@ pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || (crate::EMBEDDED && meta.len() > (8 << 20)) {
+    if !meta.is_file() || (crate::EMBEDDED && meta.len() > most) {
         return None;
     }
     // No need to duplicate and close stdout on every input in a batch.
@@ -269,7 +279,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
         }
         ("wc", ["-w", path]) if c => word_count(regular(path)?, "-w", path, false, out),
         ("wc", [flag @ ("-l" | "-c" | "-lc" | "-cl"), path]) => {
-            file_count(regular(path)?, flag, path, out)
+            file_count(by_blocks(path)?, flag, path, out)
         }
         ("wc", ["-l"]) if fs::metadata("/dev/fd/0").ok()?.is_file() => {
             Some(count(io::stdin().lock(), "-l", None, out))
@@ -285,7 +295,7 @@ pub fn run(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> Outcome 
             if range.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
         {
             let (start, end) = sed_range(range)?;
-            let mut f = regular(path)?;
+            let mut f = by_blocks(path)?;
             Some(print_range(&mut f, start, end, out))
         }
         (
@@ -995,7 +1005,7 @@ pub(crate) fn excerpt(tail: bool, args: &[&str], out: &mut impl Write) -> Outcom
             return None;
         }
         let bytes = number(n)? as u64;
-        let mut f = regular(path)?;
+        let mut f = by_blocks(path)?;
         let copied = if tail {
             f.seek(SeekFrom::End(0))
                 .and_then(|len| f.seek(SeekFrom::Start(len.saturating_sub(bytes))))
@@ -1006,7 +1016,7 @@ pub(crate) fn excerpt(tail: bool, args: &[&str], out: &mut impl Write) -> Outcom
         return Some(copied.map(|_| 0));
     }
     let end = excerpt_lines(tail, flags)?;
-    let f = &mut regular(path)?;
+    let f = &mut by_blocks(path)?;
     // For short excerpts, avoid reading 128 KiB just to return a few lines.
     Some(if end <= 128 {
         window(f, tail, 1, end, out, &mut [0; 8192])
