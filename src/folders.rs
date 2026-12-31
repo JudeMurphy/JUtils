@@ -596,8 +596,8 @@ pub(crate) struct Shell<'a> {
     pub(crate) cwd: &'a Path,
     /// Device and number of the file that takes the answer.
     pub(crate) target: Option<(u64, u64)>,
-    /// Several threads may stop when they have so many lines and bytes.
-    pub(crate) enough: Option<(usize, usize)>,
+    /// Gets each piece of the answer from several threads, which may stop once it says so.
+    pub(crate) enough: Option<&'a (dyn Fn(&[u8]) -> bool + Sync)>,
     pub(crate) end: Cell<End>,
 }
 
@@ -622,8 +622,8 @@ struct Search<'a> {
     ask: &'a Ask<'a>,
     judge: Option<Judge<'a>>,
     match_limit: usize,
-    needed: Option<(usize, usize)>,
-    lines: AtomicUsize,
+    needed: Option<&'a (dyn Fn(&[u8]) -> bool + Sync)>,
+    full: AtomicBool,
     /// How much a shell may still read.
     left: Option<AtomicIsize>,
     /// Something was left out, because nobody would read it.
@@ -829,12 +829,9 @@ impl<'a> Search<'a> {
 
     /// Once this is true it stays true.
     fn enough(&self) -> bool {
-        self.needed.is_some_and(|(lines, bytes)| {
-            let left = |left: &AtomicIsize| left.load(Ordering::Relaxed);
-            self.lines.load(Ordering::Relaxed) >= lines
-                && self.size.load(Ordering::Relaxed) >= bytes
-                && self.left.as_ref().map_or(0, left) <= (SHELL_LIMIT - AHEAD) as isize
-        })
+        let left = |left: &AtomicIsize| left.load(Ordering::Relaxed);
+        self.full.load(Ordering::Relaxed)
+            && self.left.as_ref().map_or(0, left) <= (SHELL_LIMIT - AHEAD) as isize
     }
 
     fn is_target(&self, file: &File) -> Option<bool> {
@@ -852,9 +849,18 @@ impl<'a> Search<'a> {
         text: Vec<u8>,
         found: &mut Vec<Found>,
     ) -> Option<()> {
-        if self.needed.is_some() {
-            let lines = memchr::memchr_iter(b'\n', &text).count().max(1);
-            self.lines.fetch_add(lines, Ordering::Relaxed);
+        if let Some(enough) = self.needed
+            && !self.full.load(Ordering::Relaxed)
+        {
+            // As it is written at the end.
+            let full = if self.ask.list || self.ask.files {
+                enough(&[&shown[..], b"\n"].concat())
+            } else if self.ask.count && self.names {
+                enough(&[&shown[..], b":", &text].concat())
+            } else {
+                enough(&text)
+            };
+            self.full.fetch_or(full, Ordering::Relaxed);
         }
         let size = shown.len() + text.len();
         let before = self.size.fetch_add(size, Ordering::Relaxed);
@@ -1210,7 +1216,7 @@ pub(crate) fn run_in(
         ask: &ask,
         target,
         needed: shell.and_then(|shell| shell.enough).filter(|_| !alone),
-        lines: AtomicUsize::new(0),
+        full: AtomicBool::new(false),
         left: shell.map(|_| AtomicIsize::new(SHELL_LIMIT as isize)),
         early: AtomicBool::new(false),
         limit: if folders.is_empty() {

@@ -78,15 +78,16 @@ pub fn git_state(args: &[&str]) -> bool {
 ///
 /// `output` is the device and number of the regular file that takes the answer, which ripgrep
 /// leaves out. `quiet` says that nobody writes to standard input, so that a search without a
-/// path starts in the folder. `enough` lines and bytes, from any of the files, are all that
-/// somebody reads. ripgrep with several threads stops then as well.
+/// path starts in the folder. `enough` gets each piece of the answer, from any of the files and
+/// several threads, and says when nobody reads any more. ripgrep with several threads stops then
+/// as well.
 #[cfg(target_os = "macos")]
 pub fn rg(
     cwd: &Path,
     args: &[&str],
     output: Option<(u64, u64)>,
     quiet: bool,
-    enough: Option<(usize, usize)>,
+    enough: Option<&(dyn Fn(&[u8]) -> bool + Sync)>,
 ) -> Option<Search> {
     let shell = folders::Shell {
         cwd,
@@ -1043,9 +1044,16 @@ fn a_search_for_a_few_lines_ends_early_in_large_folders() {
         )
         .unwrap();
     }
-    let ask = |args: &str, enough| {
+    let ask = |args: &str, enough: Option<(usize, usize)>| {
         let args: Vec<_> = args.split(' ').collect();
-        let found = rg(dir.path(), &args, None, true, enough).unwrap();
+        let seen = std::sync::Mutex::new((0, 0));
+        let full = |piece: &[u8]| {
+            let (lines, bytes) = &mut *seen.lock().unwrap();
+            *lines += memchr::memchr_iter(b'\n', piece).count();
+            *bytes += piece.len();
+            enough.is_some_and(|enough| *lines >= enough.0 && *bytes >= enough.1)
+        };
+        let found = rg(dir.path(), &args, None, true, enough.map(|_| &full as _)).unwrap();
         assert_eq!(found.code, 0);
         (found.early, String::from_utf8(found.bytes).unwrap())
     };
@@ -1056,6 +1064,8 @@ fn a_search_for_a_few_lines_ends_early_in_large_folders() {
         ("needle large", (5, 1 << 20), false),
         ("needle large", (5000, 0), false),
         ("-l needle large", (5, 0), true),
+        ("-l needle large", (5, 1000), true),
+        ("-c needle large", (5, 1000), true),
         ("rare large", (3, 0), true),
         ("rare large", (6, 0), false),
         ("--files", (5, 0), false),
@@ -1066,10 +1076,8 @@ fn a_search_for_a_few_lines_ends_early_in_large_folders() {
         let (ended, part) = ask(args, Some(enough));
         if early {
             assert!(ended && part.len() < all.len(), "{args} {enough:?}");
-            // The names of the files count as well.
-            let size = part.len() + part.lines().count() * "large/59/".len();
             assert!(part.lines().count() >= enough.0, "{args} {enough:?}");
-            assert!(size >= enough.1, "{args} {enough:?} {}", part.len());
+            assert!(part.len() >= enough.1, "{args} {enough:?} {}", part.len());
             let all: std::collections::HashSet<_> = all.lines().collect();
             assert!(part.lines().all(|line| all.contains(line)));
         } else {
