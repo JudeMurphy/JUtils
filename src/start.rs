@@ -64,7 +64,7 @@ jumps! {
         "setrlimit" "setsid" "setuid" "sigpending" "socketpair" "stat" "umask" "unlink"
         "unlinkat" "waitid" "writev";
     "/usr/lib/system/libsystem_pthread.dylib":
-        "pthread_attr_destroy" "pthread_attr_init" "pthread_attr_setstacksize"
+        "pthread_attr_destroy" "pthread_attr_init" "pthread_attr_setstacksize" "pthread_chdir_np"
         "pthread_cond_broadcast" "pthread_cond_destroy" "pthread_cond_signal"
         "pthread_cond_timedwait" "pthread_cond_timedwait_relative_np" "pthread_cond_wait"
         "pthread_create" "pthread_detach" "pthread_fchdir_np" "pthread_get_stackaddr_np"
