@@ -2342,8 +2342,13 @@ fn a_search_reads_a_pipe_once_and_leaves_nobody_waiting_for_it() {
             });
             started.recv().unwrap();
             let got = c.invoke(&args, native, false);
-            if line.contains("exclude") {
-                drop(File::open(&pipe).unwrap());
+            // A program that another test starts can hold a copy of such a reader for a moment. Then
+            // the next writer has ended already, and to wait for one here would never end.
+            while line.contains("exclude") && !writer.is_finished() {
+                let mut from = File::options();
+                let from = from.read(true).custom_flags(libc::O_NONBLOCK);
+                drop(from.open(&pipe).unwrap());
+                thread::yield_now();
             }
             writer.join().unwrap().unwrap_or_else(|e| assert!(line.contains("exclude"), "{line} {e}"));
             got
