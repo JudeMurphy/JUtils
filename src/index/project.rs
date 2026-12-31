@@ -4,7 +4,7 @@
 #[path = "ignored.rs"]
 mod ignored;
 use super::*;
-use crate::crowd::{Files, SMALL, Turns};
+use crate::crowd::{Files, SMALL, THREADS, Turns};
 use serde_json::json;
 use std::{ops::ControlFlow, process::Command, sync::Arc};
 
@@ -555,6 +555,34 @@ mod tests {
     }
 
     #[test]
+    fn files_without_symbols_keep_their_place() {
+        let (dir, root) = project();
+        // More than one group of files, each with those that are binary or no text.
+        let kinds: [&[u8]; 4] = [b"", b"\0", b"\xff", b""];
+        let names: Vec<_> = (0..40).map(|i| format!("{root}/f{i:02}.rs")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let text = [b"fn one() {}\n//", &[b'x'; 40_000][..], kinds[i % 4]].concat();
+            std::fs::write(name, text).unwrap();
+        }
+        let (index, none) = (Index::default(), json!([]));
+        let ask = || {
+            let run = |sources: &mut Sources<'_>| sources.query("one", &[], false);
+            index.with_sources(&root, &["one"], &[], run).unwrap()["index"].take()
+        };
+        let want: Vec<_> = (0..40).filter(|i| matches!(i % 4, 1 | 2)).collect();
+        let want = json!(want.iter().map(|&i| &names[i]).collect::<Vec<_>>());
+        for parsed in [20, 0] {
+            let got = ask();
+            assert_eq!((&got["skipped"], &got["literal_only"]), (&want, &none));
+            assert_eq!(
+                (&got["sources"], &got["parsed"]),
+                (&json!(20), &json!(parsed))
+            );
+        }
+        drop(dir);
+    }
+
+    #[test]
     fn ignore_rules_mean_the_same_as_in_git() {
         // JUTILS_CASES=2000 for the long comparison.
         let cases: usize = std::env::var("JUTILS_CASES").map_or(100, |v| v.parse().unwrap());
@@ -869,6 +897,37 @@ pub(super) fn many(
     Ok(u8::from(!hit))
 }
 
+/// Gives the files their symbols on a few threads. One that cannot be parsed stays without.
+fn parse(docs: &mut [(usize, Document)]) -> usize {
+    let mut new: Vec<_> = (docs.iter_mut().map(|(_, doc)| doc))
+        .filter(|doc| doc.symbols.is_none())
+        .collect();
+    let bytes: usize = new.iter().map(|doc| doc.data.len()).sum();
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let (next, parsed) = (Mutex::new(new.iter_mut()), AtomicUsize::new(0));
+    let work = || {
+        loop {
+            let Some(doc) = next.lock().unwrap().next() else {
+                return;
+            };
+            if let Ok(symbols) = symbols::parse(doc.path.to_str().unwrap(), &doc.data) {
+                doc.symbols = Some(Box::new(symbols));
+                parsed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        // A thread is worth its start from about 8 KiB on.
+        for _ in 1..(bytes >> 13).min(THREADS).min(cores) {
+            // The parser is C and gets the room that a main thread has.
+            let thread = std::thread::Builder::new().stack_size(8 << 20);
+            let _ = thread.spawn_scoped(scope, work);
+        }
+        work();
+    });
+    parsed.into_inner()
+}
+
 impl Index {
     pub fn with_sources<T>(
         &self,
@@ -892,6 +951,7 @@ impl Index {
             .into_iter()
             .map(|d| (d.path.clone(), d))
             .collect::<std::collections::HashMap<_, _>>();
+        let mut chosen = Vec::new();
         let mut literal_only = Vec::new();
         let mut lexical =
             std::collections::HashMap::<String, serde_json::Map<String, serde_json::Value>>::new();
@@ -982,30 +1042,39 @@ impl Index {
                     return Ok(());
                 }
                 parse_bytes -= data.len();
-                let symbols = if let Some(old) = previous.remove(path).filter(|d| d.data == data) {
-                    old.symbols.unwrap()
-                } else {
-                    let Ok(s) = symbols::parse(name, data) else {
-                        skipped.push(name.to_owned());
-                        return Ok(());
-                    };
-                    parsed += 1;
-                    Box::new(s)
-                };
-                if let Some(rem) = budget.checked_sub(symbols.weight()) {
-                    budget = rem;
-                    cache.files.push(Document {
-                        path: path.to_path_buf(),
-                        data: data.to_vec(),
-                        symbols: Some(symbols),
-                        ..Default::default()
-                    });
-                } else {
-                    skipped.push(name.to_owned())
-                }
+                let old = previous.remove(path).filter(|d| d.data == data);
+                let doc = old.unwrap_or_else(|| Document {
+                    path: path.to_path_buf(),
+                    data: data.to_vec(),
+                    ..Default::default()
+                });
+                chosen.push((skipped.len(), doc));
                 Ok(())
             },
         )?;
+        let mut late = 0;
+        while !chosen.is_empty() {
+            // The symbols of more files than these wait until the budget has taken them.
+            let mut size = 0;
+            let fits = |(_, doc): &&(usize, Document)| {
+                size += doc.data.len();
+                size <= 1 << 20
+            };
+            let count = chosen.iter().take_while(fits).count().max(1);
+            let mut group: Vec<_> = chosen.drain(..count).collect();
+            parsed += parse(&mut group);
+            for (place, doc) in group {
+                let weight = doc.symbols.as_ref().map(|symbols| symbols.weight());
+                if let Some(rem) = weight.and_then(|weight| budget.checked_sub(weight)) {
+                    budget = rem;
+                    cache.files.push(doc);
+                } else {
+                    // In the order of the paths, between those that were skipped before.
+                    skipped.insert(place + late, doc.path.to_str().unwrap().to_owned());
+                    late += 1;
+                }
+            }
+        }
         let inputs = cache
             .files
             .iter()
