@@ -91,6 +91,11 @@ impl<'a> Ask<'a> {
                 }
                 continue;
             }
+            // Git ends when three letters or more are the start of a long option.
+            let starts = |long: &str| word.len() > 3 && long.starts_with(*word);
+            if ["-line-number", "-heading"].into_iter().any(starts) {
+                return None;
+            }
             let mut letters = word[1..].char_indices();
             while let Some((at, letter)) = letters.next() {
                 match letter {
@@ -115,7 +120,9 @@ impl<'a> Ask<'a> {
                             ask.patterns.push(value);
                             break;
                         }
-                        if !value.bytes().all(|b| b.is_ascii_digit()) {
+                        // Git reads some numbers with a zero in front as octal ones.
+                        let octal = value.len() > 1 && value.starts_with('0');
+                        if octal || !value.bytes().all(|b| b.is_ascii_digit()) {
                             return None;
                         }
                         let count = value.parse().ok().filter(|&n: &usize| n <= 1000)?;

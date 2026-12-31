@@ -1138,8 +1138,12 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
         };
         for line in [
             "grep -nw foo",
-            "grep (",
+            "grep ( -- a.txt",
             "grep -n -e foo ) a.txt",
+            "grep -A 010 foo -- a.txt",
+            "grep -B 08 foo a.txt",
+            "grep -lin foo a.txt",
+            "grep -head a.txt",
             "grep -nE foo|",
             "grep -nE \\bfoo",
             "grep -n ^$",
