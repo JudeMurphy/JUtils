@@ -409,6 +409,20 @@ mod recursive {
         assert!(answer.files.is_empty() && answer.calls < 75, "{}", answer.calls);
     }
 
+    /// `head -20` waited for eight blocks, so the search opened many files too many.
+    #[test]
+    fn the_first_block_is_written_when_it_is_full() {
+        let request = Request::new(&["-rn", "needle", "."], false).unwrap();
+        let mut answer = Answer::new(&request);
+        (answer.block, answer.full) = (1 << 10, 1 << 10);
+        let mut out = Vec::new();
+        let blocks = [1000, 100, 1000, 1000, 3000, 2000].map(|bytes| {
+            answer.print(&vec![b'x'; bytes], &mut out).unwrap();
+            out.len() >> 10
+        });
+        assert_eq!((blocks, answer.rest.len()), ([0, 1, 1, 3, 3, 7], 932));
+    }
+
     /// One folder in readdir order. BSD grep goes into each folder in it at once. With `apart`
     /// a socket or a pipe is a path for macOS grep.
     fn list(
@@ -821,9 +835,11 @@ mod recursive {
         /// Lines around a match have a separator before them, unless nothing of the kind is out.
         context: bool,
         lines: bool,
-        /// Lines that macOS grep would not have written yet, and the size of its blocks.
+        /// Lines that macOS grep would not have written yet, the size of its blocks, and with how
+        /// many bytes the next ones are written.
         rest: Vec<u8>,
         block: usize,
+        full: usize,
     }
 
     /// So many lines wait at most.
@@ -841,6 +857,7 @@ mod recursive {
 
     impl<'a> Answer<'a> {
         fn new(request: &'a Request<'a>) -> Self {
+            let block = block();
             Self {
                 request,
                 status: 1,
@@ -850,17 +867,20 @@ mod recursive {
                 context: request.before + request.after > 0 && !request.list,
                 lines: false,
                 rest: Vec::new(),
-                block: block(),
+                block,
+                full: block,
             }
         }
 
-        /// Takes lines and writes whole blocks when many wait.
+        /// Takes lines and writes whole blocks, the first one at once and then more together.
+        /// `head` often has enough with one, and the next write tells that it has left.
         fn print(&mut self, bytes: &[u8], out: &mut dyn Write) -> std::io::Result<()> {
             let all = self.rest.len() + bytes.len();
-            if all < WAITING {
+            if all < self.full {
                 self.rest.extend_from_slice(bytes);
                 return Ok(());
             }
+            self.full = (self.full * 2).min(WAITING);
             let (now, later) = bytes.split_at(bytes.len().saturating_sub(all % self.block));
             out.write_all(&self.rest)?;
             out.write_all(now)?;
