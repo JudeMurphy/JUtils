@@ -710,26 +710,28 @@ pub(crate) fn read_for(
     let wanted = |row: usize| places.hold(entries.entry(row).path());
     let inside = |folder: usize| places.hold(&format!("{}/", entries.folders[folder].path));
     let tree = Tree::new(entries, &index, true, false)?;
-    let mut compare = Compare::new(repo, entries, &places)?;
     let _inside = Inside::new(&call)?;
     // Git has to answer when this line is not clear, so it comes before all work on the files.
     let mut out = match branch {
         true => repo.heading()?.into_bytes(),
         false => Vec::new(),
     };
+    let mut staged = BTreeMap::new();
     let head = || {
+        // The other threads look at the files while this one opens the objects.
+        let mut compare = Compare::new(repo, entries, &places)?;
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
-        let staged = commit.tree()?;
-        compare.run(Some(List::Commit(staged)), Some(List::Index(0)), "")?;
+        let tree = commit.tree()?;
+        compare.run(Some(List::Commit(tree)), Some(List::Index(0)), "")?;
+        staged = compare.files;
         // Known early, this ends the look at the files too.
-        if moved(compare.files.values()) {
+        if moved(staged.values()) {
             return None;
         }
         // Git reads that tree also when the index holds the same one, and ends when it cannot.
-        (repo.objects()?.read(&staged)?.0 == TREE).then_some(())
+        (repo.objects()?.read(&tree)?.0 == TREE).then_some(())
     };
     let mut found = tree.run(tree.folders(wanted), head)?;
-    let staged = compare.files;
     // For each path what is staged, and what the working tree has instead.
     let mut lines = BTreeMap::new();
     for (path, pair) in &staged {

@@ -126,9 +126,8 @@ impl Places {
             let path = place.path.trim_end_matches('/');
             let whole = !place.out && place.plain == place.path.len();
             let front = &place.path[..place.path.rfind('/').unwrap_or(0)];
-            let known = path.is_empty()
-                || entries.knows(path) && Path::new(front).ancestors().all(clear);
-            whole && known && top.join(front).is_dir()
+            let known = || entries.knows(path) && Path::new(front).ancestors().all(clear);
+            whole && (path.is_empty() || known() && top.join(front).is_dir())
         })
     }
 

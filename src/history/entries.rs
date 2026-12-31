@@ -227,6 +227,14 @@ impl<'a> Entries<'a> {
         })
     }
 
+    /// The tree of a commit of this index, when Git noted it. That is the first note.
+    pub(super) fn tree(&self) -> Option<Id> {
+        let start = format!("\0{} ", self.len());
+        let rest = self.notes.strip_prefix(start.as_bytes())?;
+        let line = memchr::memchr(b'\n', rest)?;
+        rest.get(line + 1..line + 21)?.try_into().ok()
+    }
+
     /// The tree of each folder in a commit of this index, where Git noted it.
     pub(super) fn trees(&self) -> Vec<Option<Id>> {
         let mut trees = vec![None; self.folders.len()];

@@ -10,6 +10,7 @@ use super::state::{Kind, linked};
 use super::status::{Call, Caller, Change, Inside, Tree, blob, front, open, shared, whole};
 use super::*;
 use crate::files::privacy::private;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -169,7 +170,7 @@ pub(super) struct Compare<'a> {
     objects: &'a Objects,
     entries: &'a Entries<'a>,
     /// The tree of each folder in the index, where Git noted it.
-    trees: Vec<Option<Id>>,
+    trees: OnceCell<Vec<Option<Id>>>,
     places: &'a Places,
     /// How many bytes of folders may still come. A few objects can stand for a tree without an end.
     left: usize,
@@ -185,7 +186,7 @@ impl<'a> Compare<'a> {
         Some(Self {
             objects: repo.objects()?,
             entries,
-            trees: entries.trees(),
+            trees: OnceCell::new(),
             places,
             left: LARGEST,
             files: BTreeMap::new(),
@@ -195,7 +196,9 @@ impl<'a> Compare<'a> {
     fn tree(&self, list: Option<List>) -> Option<Id> {
         match list? {
             List::Commit(tree) => Some(tree),
-            List::Index(folder) => self.trees[folder],
+            // Mostly nothing is staged, and then nobody needs the others.
+            List::Index(0) => self.entries.tree(),
+            List::Index(folder) => self.trees.get_or_init(|| self.entries.trees())[folder],
         }
     }
 
@@ -621,15 +624,17 @@ pub(crate) fn read_for(
     let data = whole(&index)?;
     let entries = &Entries::read(&data)?;
     let places = Places::new(&paths, &call.from()?, &repo.tree, "")?;
-    let mut compare = Compare::new(repo, entries, &places)?;
     let renames = form.renames && show != Show::Nothing;
+    let mut files = BTreeMap::new();
     let mut first = || {
         let new = new.map_or(List::Index(0), List::Commit);
         if let Some(old) = old {
+            let mut compare = Compare::new(repo, entries, &places)?;
             compare.run(Some(List::Commit(old)), Some(new), "")?;
+            files = compare.files;
         }
         // Known early, this ends the look at the files too.
-        (!renames || !moved(compare.files.values())).then_some(())
+        (!renames || !moved(files.values())).then_some(())
     };
     let _inside = Inside::new(&call)?;
     let wanted = |row: usize| places.hold(entries.entry(row).path());
@@ -640,7 +645,6 @@ pub(crate) fn read_for(
     } else {
         tree.changes(tree.folders(wanted), first)?
     };
-    let mut files = compare.files;
     for (row, change) in changes.into_iter().filter(|change| wanted(change.0)) {
         let entry = entries.entry(row);
         let path = entry.path().to_owned();
