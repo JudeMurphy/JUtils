@@ -1173,20 +1173,25 @@ impl<'a> Search<'a> {
     }
 }
 
+/// Reads a file, or its start with the first NUL. ripgrep does not go on behind that either.
 fn read(file: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
-    if buffer.len() < PIECE {
-        buffer.resize(PIECE, 0);
+    let mut size = 0;
+    loop {
+        let most = (4 * size).clamp(PIECE, FILE_LIMIT + 1);
+        if buffer.len() < most {
+            buffer.resize(most, 0);
+        }
+        // A regular file gives everything that fits.
+        let more = file.read(&mut buffer[size..most]).ok()?;
+        let nul = memchr(0, &buffer[size..size + more]).is_some();
+        size += more;
+        if size < most || nul {
+            return Some(size);
+        }
+        if size > FILE_LIMIT || size == PIECE && file.metadata().ok()?.len() > FILE_LIMIT as u64 {
+            return None;
+        }
     }
-    // A regular file gives everything that fits.
-    let size = file.read(buffer).ok()?;
-    if size < buffer.len() {
-        return Some(size);
-    }
-    if file.metadata().ok()?.len() > FILE_LIMIT as u64 {
-        return None;
-    }
-    file.read_to_end(buffer).ok()?;
-    Some(buffer.len())
 }
 
 /// The whole input of a pipe. None when it takes a break or does not end soon.

@@ -561,6 +561,34 @@ fn large_files_answer_like_ripgrep() {
     }
 }
 
+/// A film or an archive in the folder had sent the whole search to ripgrep.
+#[test]
+fn a_file_ends_at_its_first_nul_however_large_it_is() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    for (name, rows, size) in [
+        ("film", 1, 65 << 20),
+        ("a", 1, 70_000),
+        ("b", 10_000, 100_000),
+        ("c", 60_000, 700_000),
+        ("d", 10_000, 90_000),
+    ] {
+        // Behind the rows of nine bytes come zeros that take no place on the disk.
+        let mut file = fs::File::create(dir.path().join(name)).unwrap();
+        file.write_all("one kiss\n".repeat(rows).as_bytes()).unwrap();
+        file.set_len(size).unwrap();
+    }
+    for option in ["-n", "-c", "-l", "-vc", "-in"] {
+        let args = [option, "kiss"].map(str::to_owned);
+        let answer = |program: &str, first: &[&str]| {
+            let got = run(program, first, &args, dir.path(), dir.path(), None);
+            (got.status.code(), String::from_utf8(got.stdout).unwrap())
+        };
+        let want = answer(&rg, &["--no-config", "--sort", "path"]);
+        assert!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]) == want, "{option}");
+    }
+}
+
 /// ripgrep looks at a line alone for some patterns. The line end before stray bytes must not count.
 #[test]
 fn lines_that_start_with_stray_bytes_answer_like_ripgrep() {
