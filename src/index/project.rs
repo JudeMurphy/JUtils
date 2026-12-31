@@ -106,6 +106,9 @@ impl Proof {
 
     /// Comes before the folder or rule file is read.
     fn note(&self, path: PathBuf) {
+        if self.0.lock().unwrap().is_none() {
+            return;
+        }
         let stamp = Stamp::of(&path);
         let mut all = self.0.lock().unwrap();
         if stamp.is_none() && !missing(&path) {
@@ -919,6 +922,7 @@ pub(super) fn many(
     warm::each(
         paths.len(),
         &turns,
+        !state.sources.is_empty(),
         // What a symbol query of this session has kept of an unchanged file.
         |i| {
             let found = search(&paths[i], state.sources.bytes(&paths[i])?);

@@ -122,10 +122,12 @@ fn known<T: Default>(
 }
 
 /// Gives an answer for each number below `count`, in their order. Those that `known` has, with the
-/// new memory they take, need no turn. The others are for files that `read` has to open.
+/// new memory they take, need no turn. The others are for files that `read` has to open. Without
+/// `any` these are all.
 pub(super) fn each<R: Send>(
     count: usize,
     turns: &Turns,
+    any: bool,
     known: impl Fn(usize) -> Option<(R, usize)> + Sync,
     read: impl Fn(usize, &mut Vec<u8>) -> R + Sync,
     weight: impl Fn(&R) -> usize + Sync,
@@ -148,7 +150,8 @@ pub(super) fn each<R: Send>(
         }
     };
     std::thread::scope(|scope| {
-        let mut parts = answers.chunks_mut(size).enumerate();
+        let seen = if any { &mut answers[..] } else { &mut [] };
+        let mut parts = seen.chunks_mut(size).enumerate();
         let first = parts.next();
         for part in parts {
             // The files of a thread that does not start are read.
@@ -185,6 +188,10 @@ pub(super) fn each<R: Send>(
 }
 
 impl<T: Default + Send> Memo<T> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
     /// The contents of a file that is as it was when they were read.
     pub(super) fn bytes(&self, path: &Path) -> Option<&[u8]> {
         let row = self.files.get(path)?;
@@ -239,12 +246,14 @@ impl<T: Default + Send> Memo<T> {
             Ok(())
         };
         let terms = changed_terms.as_deref();
+        let any = !old.is_empty();
         let old: Vec<_> = (paths.iter())
             .map(|path| Mutex::new(old.remove(path)))
             .collect();
         each(
             paths.len(),
             turns,
+            any,
             |i| {
                 let row = known(&paths[i], &mut old[i].lock().unwrap(), terms, &visit)?;
                 let new = match &row {
@@ -338,6 +347,7 @@ fn answers_in_advance_have_a_limit() {
         each(
             1000,
             &Turns::new(),
+            true,
             |i| {
                 asked.fetch_add(1, Ordering::Relaxed);
                 (i % 3 > 0).then_some((i, size))

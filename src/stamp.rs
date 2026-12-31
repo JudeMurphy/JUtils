@@ -9,6 +9,7 @@ use std::{
     fs::File,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
@@ -24,6 +25,9 @@ const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
 /// changes, the number of the file and, not for a folder, its length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp([u32; 21]);
+
+/// This process gives one answer and ends. Then nobody would look at a stamp again.
+pub(crate) static ONCE: AtomicBool = AtomicBool::new(false);
 
 impl Stamp {
     /// The last part of the path is not followed, and no other part may be a link.
@@ -48,6 +52,9 @@ impl Stamp {
     fn ask(
         call: impl FnOnce(*mut libc::c_void, *mut libc::c_void, usize) -> libc::c_int,
     ) -> Option<Self> {
+        if ONCE.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut wanted = libc::attrlist {
             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
             commonattr: COMMON,

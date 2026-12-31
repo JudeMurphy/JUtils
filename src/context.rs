@@ -193,6 +193,8 @@ fn run(tool: &str, args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         git = Some(Git::new("/usr/bin/git".into()))
     }
     let session = Session::new(None, git);
+    // A look at a change asks twice.
+    crate::stamp::ONCE.store(!impact, std::sync::atomic::Ordering::Relaxed);
     if many {
         let status = session.index.project_many(root, args, out)?;
         return Ok(status);
