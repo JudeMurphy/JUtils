@@ -497,6 +497,30 @@ fn a_missing_path_gets_the_words_and_the_code_of_ripgrep() {
     }
 }
 
+/// A shell names every file for `folder/*.py`.
+#[test]
+fn many_named_files_answer_like_ripgrep() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut names: Vec<_> = (0..90).map(|i| format!("{i}.py")).collect();
+    for (i, name) in names.iter().enumerate() {
+        fs::write(dir.path().join(name), format!("one {i}\ntwo\n").repeat(i % 7)).unwrap();
+    }
+    std::os::unix::fs::symlink("8.py", dir.path().join("link")).unwrap();
+    names.extend(["link", "none", "3.py", "none"].map(str::to_owned));
+    for options in [&["-n"][..], &["-c"], &["-l"], &["-C1"], &["-v"], &["-oI"], &["-m1"]] {
+        let mut args: Vec<_> = options.iter().map(|&arg| arg.to_owned()).collect();
+        args.push("one [1-8]".to_owned());
+        args.extend(names.clone());
+        let answer = |program: &str, first: &[&str]| {
+            let got = run(program, first, &args, dir.path(), dir.path(), None);
+            (got.status.code(), String::from_utf8(got.stdout).unwrap())
+        };
+        let want = answer(&rg, &["--no-config", "--sort", "path"]);
+        assert_eq!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]), want, "{options:?}");
+    }
+}
+
 /// Large text goes to another engine, which must not match across lines.
 #[test]
 fn large_files_answer_like_ripgrep() {

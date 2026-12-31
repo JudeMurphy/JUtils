@@ -39,6 +39,8 @@ const LARGE: usize = 1 << 20;
 pub(crate) const PRINTED: usize = 8 << 10;
 /// Files that a thread takes at a time. Threads in one folder wait for each other.
 const GROUP: usize = 128;
+/// More named files than this are read by several threads.
+const MANY: usize = 16;
 /// A shell gives up after so many bytes. It shows nothing before the end of a search, and
 /// ripgrep shows the first lines of such a long one at once.
 const SHELL_LIMIT: usize = 1 << 30;
@@ -666,6 +668,8 @@ enum Task {
         deep: usize,
     },
     Files(Arc<Folder>, Vec<CString>),
+    /// Files that the call names: their number in it, the name and the place.
+    Named(Vec<(usize, String, PathBuf)>),
 }
 
 #[derive(Default)]
@@ -752,6 +756,9 @@ impl<'a> Search<'a> {
                 Task::Files(folder, names) => names
                     .iter()
                     .try_for_each(|name| self.member(&folder, name, &mut buffer, &mut found)),
+                Task::Named(files) => files.iter().try_for_each(|(root, name, place)| {
+                    self.named((*root, name, place), &mut buffer, &mut found)
+                }),
             };
             if done.is_none() {
                 self.failed.store(true, Ordering::Relaxed);
@@ -910,6 +917,55 @@ impl<'a> Search<'a> {
             self.keep(folder.root, shown(), text, found)?;
         }
         Some(())
+    }
+
+    /// A file that the call names. It can be behind a link.
+    fn named(
+        &self,
+        (root, path, place): (usize, &str, &Path),
+        buffer: &mut Vec<u8>,
+        found: &mut Vec<Found>,
+    ) -> Option<()> {
+        if self.enough() {
+            self.early.store(true, Ordering::Relaxed);
+            return Some(());
+        }
+        let shown = || path.as_bytes().to_vec();
+        if self.ask.files {
+            return self.keep(root, shown(), Vec::new(), found);
+        }
+        // The shell leaves private files to ripgrep, also those below a link with another name.
+        if crate::EMBEDDED {
+            let real = crate::paths::physical(place)?;
+            if crate::files::privacy::private(real.to_str()?) {
+                return None;
+            }
+        }
+        // One thread has a few files at most. Then nobody waits for this one.
+        let turn = (self.limit > 1).then(|| self.turns.take());
+        let (mut file, meta) = crate::files::regular_info(place.to_str()?)?;
+        if self.is_target(&file)? {
+            return None;
+        }
+        let text = if self.ask.count
+            && (crate::regions::MIN..=FILE_LIMIT as u64).contains(&meta.len())
+            && matches!(self.judge.as_ref()?.matcher, Some(Matcher::Text(..)))
+        {
+            drop(turn);
+            self.count_file(&file, &meta)?
+        } else {
+            let size = read(&mut file, buffer)?;
+            drop((file, turn));
+            if self.limit > 1 {
+                self.turns.note(size);
+                self.spend(size + FILE_COST)?;
+            }
+            self.text(&buffer[..size], &shown, true)?
+        };
+        match text {
+            Some(text) => self.keep(root, shown(), text, found),
+            None => Some(()),
+        }
     }
 
     fn spend(&self, cost: usize) -> Option<()> {
@@ -1364,7 +1420,7 @@ pub(crate) fn run_in(
         full: AtomicBool::new(false),
         left: shell.map(|_| AtomicIsize::new(SHELL_LIMIT as isize)),
         early: AtomicBool::new(false),
-        limit: if folders.is_empty() {
+        limit: if folders.is_empty() && files.len() <= MANY {
             1
         } else {
             cores().min(THREADS)
@@ -1435,32 +1491,23 @@ pub(crate) fn run_in(
             (None, None) => return Some(hand_over(args, &buffer, input)),
         }
     }
-    for (root, path, place) in files {
-        let shown = || path.as_bytes().to_vec();
-        let mut text = Some(Vec::new());
-        if !ask.files {
-            let (mut file, meta) = crate::files::regular_info(place.to_str()?)?;
-            if search.is_target(&file)? {
-                return None;
-            }
-            text = if ask.count
-                && (crate::regions::MIN..=FILE_LIMIT as u64).contains(&meta.len())
-                && matches!(search.judge.as_ref()?.matcher, Some(Matcher::Text(..)))
-            {
-                search.count_file(&file, &meta)?
-            } else {
-                let size = read(&mut file, &mut buffer)?;
-                search.text(&buffer[..size], &shown, true)?
-            };
-        }
-        if let Some(text) = text {
-            search.keep(root, shown(), text, &mut given)?;
-        }
+    if files.len() > MANY {
+        let owned = |&(root, path, ref place): &(usize, &str, PathBuf)| {
+            (root, path.to_owned(), place.clone())
+        };
+        let groups = files.chunks(GROUP / 4);
+        tasks.extend(groups.map(|group| Task::Named(group.iter().map(owned).collect())));
+        files.clear();
+    }
+    for (root, path, place) in &files {
+        search.named((*root, path, place), &mut buffer, &mut given)?;
     }
     if !tasks.is_empty() {
-        search.queue.get_mut().unwrap().tasks = tasks;
         search.queue.get_mut().unwrap().threads = 1;
-        std::thread::scope(|scope| search.work(scope));
+        std::thread::scope(|scope| {
+            search.give(scope, tasks);
+            search.work(scope);
+        });
         search.turns.pause();
     }
     let nothing = ask.paths.is_empty() && !piped && !ask.files && !search.searched.into_inner();
