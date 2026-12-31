@@ -186,6 +186,8 @@ impl List {
             forkattr: more,
         };
         let mut room = [0u64; 4096];
+        // The first answer is short and shows whether the way pays.
+        let mut size = 4096;
         loop {
             // SAFETY: the list and the buffer live through the call, and the size is that of the buffer.
             let count = unsafe {
@@ -193,7 +195,7 @@ impl List {
                     at,
                     (&raw mut wanted).cast(),
                     room.as_mut_ptr().cast(),
-                    size_of_val(&room),
+                    size,
                     libc::FSOPT_ATTR_CMN_EXTENDED.into(),
                 )
             };
@@ -204,18 +206,24 @@ impl List {
             let mut rest = unsafe {
                 std::slice::from_raw_parts(room.as_ptr().cast::<u8>(), size_of_val(&room))
             };
+            let mut asked = 0;
             for _ in 0..count {
                 let size = u32::from_ne_bytes(rest.get(..4)?.try_into().ok()?);
                 let (row, next) = rest.split_at_checked(size as usize)?;
                 rest = next;
-                list.row(row, at, flags)?;
+                asked += libc::c_int::from(list.row(row, at, flags)?);
             }
+            // Folders, links and files with an access list need their own question on top of it.
+            if size == 4096 && 2 * asked > count {
+                return None;
+            }
+            size = size_of_val(&room);
         }
     }
 
     /// One answer of `getattrlistbulk`: its size, the sets of values that it has, the values in the
-    /// order of their bits, and the name.
-    fn row(&mut self, row: &[u8], at: libc::c_int, flags: &Flags) -> Option<()> {
+    /// order of their bits, and the name. Says whether the name needed a question of its own.
+    fn row(&mut self, row: &[u8], at: libc::c_int, flags: &Flags) -> Option<bool> {
         let word = |i: usize| Some(u32::from_ne_bytes(row.get(i..i + 4)?.try_into().ok()?));
         let long = |i: usize| Some(i64::from_ne_bytes(row.get(i..i + 8)?.try_into().ok()?));
         if word(4)? & (libc::ATTR_CMN_NAME | ERROR) != libc::ATTR_CMN_NAME {
@@ -224,7 +232,7 @@ impl List {
         let start = 24 + word(24)? as usize;
         let name = CStr::from_bytes_with_nul(row.get(start..start + word(28)? as usize)?).ok()?;
         if name.to_bytes().starts_with(b".") && !(flags.dots || flags.hidden) {
-            return Some(());
+            return Some(false);
         }
         // A folder, a link or a file with an access list has other sets.
         let sets = flags.sets();
@@ -232,7 +240,7 @@ impl List {
         // VREG
         if !whole || word(32)? != 1 || flags.long && word(64)? & SPECIAL != 0 {
             self.add(name.to_bytes(), Some(look(at, name)?));
-            return Some(());
+            return Some(true);
         }
         // SAFETY: zeros are a valid value.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -240,7 +248,7 @@ impl List {
         if !flags.long {
             stat.st_size = long(52)?;
             self.add(name.to_bytes(), Some(stat));
-            return Some(());
+            return Some(false);
         }
         (stat.st_uid, stat.st_gid) = (word(52)?, word(56)?);
         stat.st_mode = libc::S_IFREG | (word(60)? & 0o7777) as libc::mode_t;
@@ -248,7 +256,7 @@ impl List {
         (stat.st_blocks, stat.st_size) = (long(72)? / 512, long(80)?);
         self.add(name.to_bytes(), Some(stat));
         *self.bare.last_mut()? = long(88)? as u64 & NO_ATTRIBUTES != 0;
-        Some(())
+        Some(false)
     }
 
     fn folder(path: &CStr, flags: &Flags) -> Option<Self> {
@@ -700,6 +708,10 @@ mod tests {
         fs::write(at("plain"), "text\n".repeat(20_000)).unwrap();
         fs::hard_link(at("plain"), at("second name")).unwrap();
         File::create(at("holes")).unwrap().set_len(1 << 24).unwrap();
+        for name in ["packed", "packed in parts"] {
+            fs::write(at(name), "").unwrap();
+        }
+        fs::write(at("packed in parts/..namedfork/rsrc"), vec![b'r'; 70_000]).unwrap();
         fs::write(at("two parts"), "data").unwrap();
         fs::write(at("two parts/..namedfork/rsrc"), vec![b'r'; 70_000]).unwrap();
         fs::write(at("\u{e9} set"), "").unwrap();
@@ -710,21 +722,37 @@ mod tests {
             &["/usr/bin/mkfifo", &at("pipe")][..],
             &["/usr/bin/xattr", "-w", "k", "v", &at("holes")],
             &["/bin/chmod", "+a", "staff allow read", &at("second name")],
+            // What macOS keeps for compressed files of 5 and of 100,000 bytes.
             &[
-                "/usr/bin/ditto",
-                "--hfsCompression",
-                &at("plain"),
+                "/usr/bin/xattr",
+                "-wx",
+                "com.apple.decmpfs",
+                "66706d63030000000500000000000000ff68656c6c6f",
                 &at("packed"),
+            ],
+            &[
+                "/usr/bin/xattr",
+                "-wx",
+                "com.apple.decmpfs",
+                "66706d6304000000a086010000000000",
+                &at("packed in parts"),
             ],
         ] {
             let done = Command::new(command[0]).args(&command[1..]).status();
             assert!(done.unwrap().success(), "{command:?}");
         }
+        for (name, size) in [("packed", 5), ("packed in parts", 100_000)] {
+            let packed = CString::new(at(name)).unwrap();
+            // SAFETY: the path is terminated.
+            assert_eq!(unsafe { libc::chflags(packed.as_ptr(), libc::UF_COMPRESSED) }, 0);
+            let stat = look(libc::AT_FDCWD, &packed).unwrap();
+            assert_eq!((stat.st_flags, stat.st_size), (libc::UF_COMPRESSED, size));
+        }
         let path = CString::new(root.as_os_str().as_bytes()).unwrap();
         for option in ["-la", "-at"] {
             let flags = Flags::read(&[option]).unwrap().0;
             let list = List::folder(&path, &flags).unwrap();
-            assert_eq!(list.names.len(), 600 + 11);
+            assert_eq!(list.names.len(), 600 + 12);
             let values = |s: &libc::stat| {
                 let rest = (s.st_mode, s.st_nlink, s.st_uid, s.st_gid, s.st_blocks);
                 let sorting = (s.st_size, s.st_mtime, s.st_mtime_nsec);
@@ -744,6 +772,31 @@ mod tests {
         let (answer, mac) = both(&long);
         assert_eq!(answer, (!crate::EMBEDDED).then_some(mac));
         fs::remove_dir_all(own).unwrap();
+    }
+
+    /// `ls -la /usr/bin` took a third more time with one question for all and one for each name.
+    #[test]
+    fn a_folder_of_links_or_folders_is_read_name_by_name() {
+        let root = &std::env::temp_dir().join(format!("jutils-ls-links-{}", std::process::id()));
+        let path = |name: &str| CString::new(root.join(name).as_os_str().as_bytes()).unwrap();
+        for name in ["files", "links", "folders"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for i in 0..40 {
+            File::create(root.join(format!("files/{i}"))).unwrap();
+            symlink("nowhere", root.join(format!("links/{i}"))).unwrap();
+            fs::create_dir(root.join(format!("folders/{i}"))).unwrap();
+        }
+        for option in ["-l", "-t"] {
+            let flags = Flags::read(&[option]).unwrap().0;
+            let bulk = |name: &str| List::bulk(&path(name), &flags).map(|list| list.names.len());
+            assert_eq!(bulk("files"), Some(40));
+            assert_eq!((bulk("links"), bulk("folders")), (None, None));
+            for name in ["files", "links", "folders"] {
+                assert_eq!(List::folder(&path(name), &flags).unwrap().names.len(), 40);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
