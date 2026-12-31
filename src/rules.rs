@@ -505,10 +505,65 @@ impl Level {
     }
 }
 
+const MARKDOWN: &[&str] = &[
+    "*.markdown",
+    "*.md",
+    "*.mdown",
+    "*.mdwn",
+    "*.mdx",
+    "*.mkd",
+    "*.mkdn",
+];
+
+/// What ripgrep 15.2 and 16.0 take for these types. They know many more, which are for them.
+const TYPES: &[(&str, &[&str])] = &[
+    ("css", &["*.css", "*.scss"]),
+    ("go", &["*.go"]),
+    ("html", &["*.ejs", "*.htm", "*.html"]),
+    ("java", &["*.java", "*.jsp", "*.jspx", "*.properties"]),
+    ("js", &["*.cjs", "*.js", "*.jsx", "*.mjs", "*.vue"]),
+    ("json", &["*.json", "*.sarif", "composer.lock"]),
+    ("kotlin", &["*.kt", "*.kts"]),
+    ("markdown", MARKDOWN),
+    ("md", MARKDOWN),
+    ("py", &["*.py", "*.pyi"]),
+    ("python", &["*.py", "*.pyi"]),
+    ("rust", &["*.rs"]),
+    ("sql", &["*.psql", "*.sql"]),
+    ("swift", &["*.swift"]),
+    ("toml", &["*.toml", "Cargo.lock"]),
+    ("ts", &["*.cts", "*.mts", "*.ts", "*.tsx"]),
+    ("txt", &["*.txt"]),
+    ("typescript", &["*.cts", "*.mts", "*.ts", "*.tsx"]),
+    ("vue", &["*.vue"]),
+    ("yaml", &["*.yaml", "*.yml"]),
+];
+
+/// The names of files that belong to a type.
+pub(crate) fn kind(name: &str) -> Option<&'static [&'static str]> {
+    let (_, globs) = TYPES.iter().find(|(known, _)| *known == name)?;
+    Some(globs)
+}
+
+#[test]
+fn file_types_are_those_of_ripgrep() {
+    // An installation without ripgrep has nothing to compare with.
+    let Ok(list) = std::process::Command::new("rg").arg("--type-list").output() else {
+        return;
+    };
+    let list = String::from_utf8(list.stdout).unwrap();
+    for (name, globs) in TYPES {
+        let line = format!("{name}: {}", globs.join(", "));
+        assert!(list.lines().any(|known| known == line), "{line}");
+    }
+}
+
 /// Everything that decides about a path.
 #[derive(Debug, Default)]
 pub(crate) struct Choice {
     globs: Rules,
+    /// A name or `*` with an ending. Only for files.
+    types: Vec<&'static str>,
     hidden: bool,
     /// Git's own list for the user. It starts at the current folder.
     global: Rules,
@@ -516,10 +571,17 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
-    pub(crate) fn new(globs: Rules, hidden: bool, all: bool, current: &Path) -> Option<Self> {
+    pub(crate) fn new(
+        globs: Rules,
+        types: Vec<&'static str>,
+        hidden: bool,
+        all: bool,
+        current: &Path,
+    ) -> Option<Self> {
         let current = current.to_str()?.as_bytes().to_vec();
         Some(Self {
             globs,
+            types,
             hidden,
             global: if all { Rules::default() } else { global()? },
             current,
@@ -590,6 +652,13 @@ impl Choice {
             skip = self.global.judge(local, folder);
         }
         let name = memchr::memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
+        if !folder && !self.types.is_empty() && skip != Some(true) {
+            // A file of a chosen type is taken even with a hidden name.
+            return self.types.iter().any(|glob| match glob.strip_prefix('*') {
+                Some(end) => name.ends_with(end.as_bytes()),
+                None => name == glob.as_bytes(),
+            });
+        }
         !skip.unwrap_or(!self.hidden && name.first() == Some(&b'.'))
     }
 }

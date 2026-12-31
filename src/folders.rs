@@ -4,7 +4,7 @@ use crate::crowd::{OnCrash, THREADS, Turns};
 use crate::files::Outcome;
 use crate::lines::{Bounds, Look, Syntax};
 use crate::named::{Output, choose};
-use crate::rules::{Choice, Level, Present, Rules};
+use crate::rules::{Choice, Level, Present, Rules, kind};
 use crate::tree::{Matcher, Request};
 use memchr::{memchr, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
@@ -73,7 +73,18 @@ struct Ask<'a> {
     sorted: bool,
     /// Without words about paths that are not there.
     silent: bool,
+    /// Globs for the names of files of the chosen types.
+    types: Vec<&'static str>,
+    /// Folders are opened down to this level.
+    depth: Option<usize>,
+    /// Lines of one file.
+    most: Option<usize>,
+    /// The matches in place of their lines.
+    only: bool,
 }
+
+/// Short options with a value.
+const VALUES: &str = "egABCjtdm";
 
 impl<'a> Ask<'a> {
     fn new(args: &[&'a str]) -> Option<Self> {
@@ -98,6 +109,9 @@ impl<'a> Ask<'a> {
                     "before-context" => 'B',
                     "context" => 'C',
                     "threads" => 'j',
+                    "type" => 't',
+                    "max-depth" | "maxdepth" => 'd',
+                    "max-count" => 'm',
                     "color" | "sort" => {
                         let value = value.or_else(|| rest.next())?;
                         // The order of the paths is always the sorted one.
@@ -120,6 +134,7 @@ impl<'a> Ask<'a> {
                     "fixed-strings" => 'F',
                     "with-filename" => 'H',
                     "no-filename" => 'I',
+                    "only-matching" => 'o',
                     "hidden" => '.',
                     "no-ignore" => {
                         ask.all = true;
@@ -140,7 +155,7 @@ impl<'a> Ask<'a> {
                     }
                     _ => return None,
                 };
-                if "egABCj".contains(letter) {
+                if VALUES.contains(letter) {
                     ask.value(letter, value.or_else(|| rest.next())?)?;
                 } else {
                     ask.flag(letter)?;
@@ -152,7 +167,7 @@ impl<'a> Ask<'a> {
                 continue;
             };
             for (i, letter) in flags.char_indices() {
-                if "egABCj".contains(letter) {
+                if VALUES.contains(letter) {
                     let value = &flags[i + 1..];
                     let value = value.strip_prefix('=').unwrap_or(value);
                     let given = i + 1 < flags.len();
@@ -174,8 +189,11 @@ impl<'a> Ask<'a> {
             }
             ask.patterns.push(ask.paths.remove(0));
         }
+        let around = ask.around + ask.before.unwrap_or(0) + ask.after.unwrap_or(0) > 0;
         let odd = config
             || unrestricted > 2
+            || ask.most.is_some_and(|most| most == 0 || around)
+            || ask.only && (around || ask.count || ask.invert)
             || ask.list && ask.count
             || ask.word && ask.whole
             || ask.files && (ask.list || ask.count || !ask.patterns.is_empty())
@@ -199,6 +217,7 @@ impl<'a> Ask<'a> {
             'H' => self.names = Some(true),
             'I' => self.names = Some(false),
             '.' => self.hidden = true,
+            'o' => self.only = true,
             _ => return None,
         }
         Some(())
@@ -212,6 +231,9 @@ impl<'a> Ask<'a> {
             'A' => self.after = Some(count()?),
             'B' => self.before = Some(count()?),
             'C' => self.around = count()?,
+            't' => self.types.extend(kind(value)?),
+            'd' => self.depth = Some(count()?),
+            'm' => self.most = Some(count()?),
             // Only the status without a reader depends on the number of threads.
             _ => self.threads = count()?,
         }
@@ -255,12 +277,23 @@ impl<'a> Judge<'a> {
         if judge.matcher.is_none() {
             // Line ends, the ends of the text and most flags mean something else in ripgrep.
             let odd = |p: &&str| {
+                // `\x27` is an ordinary character.
+                let plain = |rest: &str| {
+                    let code = rest.get(..2).map(|two| u8::from_str_radix(two, 16));
+                    matches!(code, Some(Ok(1..=9 | 11..=127)))
+                };
+                // `[^\n]` cannot leave its line. In other brackets it can mean the line end alone.
+                let rest = p.replace(r"[^\n]", "");
+                let safe = !rest.contains('[') && !p.contains(r"\[^\n]");
+                let lines = if safe { &rest[..] } else { *p };
                 let flags = p
                     .split("(?")
                     .skip(1)
                     .any(|rest| !rest.starts_with([':', 'i']));
                 flags
-                    || ["\n", "\0", r"\n", r"\x", r"\u", r"\U", r"\A", r"\z"]
+                    || !p.split(r"\x").skip(1).all(plain)
+                    || lines.contains(r"\n")
+                    || ["\n", "\0", r"\u", r"\U", r"\A", r"\z"]
                         .iter()
                         .any(|s| p.contains(s))
             };
@@ -483,6 +516,26 @@ fn a_line_matches_as_if_it_were_alone() {
 }
 
 #[test]
+fn a_pattern_that_could_mean_the_line_end_is_left_to_ripgrep() {
+    for (pattern, own) in [
+        (r"a[^\n]*b", true),
+        (r"\x27[^\n]+\x7f", true),
+        (r"[^[^\n]]", false),
+        (r"[^\][^\n]]", false),
+        (r"[\s--[^\n]]", false),
+        (r"\[^\n]", false),
+        (r"a[^\n]\n", false),
+        (r"\x0a", false),
+        (r"\x{a}", false),
+        (r"\x00", false),
+        (r"\xff", false),
+    ] {
+        let ask = Ask::new(&["--no-config", pattern, "file"]).unwrap();
+        assert_eq!(Judge::new(&ask).is_some(), own, "{pattern}");
+    }
+}
+
+#[test]
 fn a_word_behind_stray_bytes_at_the_start_of_a_line_is_left_to_ripgrep() {
     for (pattern, rows, want) in [
         ("error", &b"x\n\xa9error\n"[..], None),
@@ -609,6 +662,8 @@ enum Task {
         shown: Vec<u8>,
         level: Option<Arc<Level>>,
         root: usize,
+        /// Levels of folders to open, with this one.
+        deep: usize,
     },
     Files(Arc<Folder>, Vec<CString>),
 }
@@ -692,7 +747,8 @@ impl<'a> Search<'a> {
                     shown,
                     level,
                     root,
-                } => self.folder(scope, path, shown, level, root, &mut found),
+                    deep,
+                } => self.folder(scope, path, shown, level, (root, deep), &mut found),
                 Task::Files(folder, names) => names
                     .iter()
                     .try_for_each(|name| self.member(&folder, name, &mut buffer, &mut found)),
@@ -754,7 +810,7 @@ impl<'a> Search<'a> {
         mut path: Vec<u8>,
         mut shown: Vec<u8>,
         level: Option<Arc<Level>>,
-        root: usize,
+        (root, deep): (usize, usize),
         found: &mut Vec<Found>,
     ) -> Option<()> {
         let name = CString::new(&path[..path.len().max(2) - 1]).ok()?;
@@ -790,7 +846,8 @@ impl<'a> Search<'a> {
         for (name, inner) in entries {
             path.extend_from_slice(name.to_bytes());
             shown.extend_from_slice(name.to_bytes());
-            if self.choice.wants(level.as_deref(), &path, &shown, inner) {
+            let near = !inner || deep > 1;
+            if near && self.choice.wants(level.as_deref(), &path, &shown, inner) {
                 if crate::EMBEDDED && crate::files::privacy::component(name.to_bytes()) {
                     return None;
                 }
@@ -802,6 +859,7 @@ impl<'a> Search<'a> {
                         shown: shown.clone(),
                         level: level.clone(),
                         root,
+                        deep: deep - 1,
                     });
                 } else if self.ask.files {
                     self.keep(root, shown.clone(), Vec::new(), found)?;
@@ -928,7 +986,12 @@ impl<'a> Search<'a> {
         if !valid || input.limit() != 0 || !crate::diff::unchanged(file, meta) {
             return None;
         }
-        Some(count_output(count))
+        Some(self.counted(count))
+    }
+
+    fn counted(&self, n: u64) -> Option<Vec<u8>> {
+        let n = self.ask.most.map_or(n, |most| n.min(most as u64));
+        (n > 0).then(|| format!("{n}\n").into_bytes())
     }
 
     /// The answer for one file, or nothing when no line was chosen.
@@ -960,13 +1023,15 @@ impl<'a> Search<'a> {
                 whole += memrchr(b'\n', &rows[whole..whole + PIECE]).map(|i| i + 1)?;
             }
             rows = &rows[..whole];
-            if self.ask.count || judge.lines(rows, self.ask.invert, 1)?.is_empty() {
+            let most = self.ask.most.is_some();
+            if self.ask.count && !most || judge.lines(rows, self.ask.invert, 1)?.is_empty() {
                 return Some(None);
             }
             if self.ask.list && !self.ask.invert {
                 return Some(Some(Vec::new()));
             }
-            if mark || self.ask.list || self.before() + self.after() > 0 {
+            // With such a limit ripgrep may not come to the NUL.
+            if mark || self.ask.list || self.before() + self.after() > 0 || most || self.ask.only {
                 return None;
             }
             warning = Some(nul);
@@ -974,7 +1039,7 @@ impl<'a> Search<'a> {
         let ask = self.ask;
         if ask.count {
             let n = judge.count(rows, ask.invert)?;
-            return Some(count_output(n));
+            return Some(self.counted(n));
         }
         let chosen = judge.lines(rows, ask.invert, self.match_limit)?;
         if chosen.is_empty() {
@@ -985,6 +1050,9 @@ impl<'a> Search<'a> {
         }
         let shown = shown();
         let name = self.names.then_some(&shown[..]);
+        if ask.only {
+            return Some(Some(self.matches(rows, &chosen, name)?));
+        }
         let mut output = Output {
             text: Vec::new(),
             numbered: ask.number,
@@ -1007,16 +1075,46 @@ impl<'a> Search<'a> {
         Some(Some(output.text))
     }
 
+    /// Each match on a line of its own.
+    fn matches(
+        &self,
+        rows: &[u8],
+        chosen: &[(usize, usize)],
+        name: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        let exact = self.judge.as_ref()?.exact()?;
+        let mut text = Vec::new();
+        let (mut number, mut at) = (1, 0);
+        for &(start, end) in chosen {
+            number += memchr::memchr_iter(b'\n', &rows[at..start]).count();
+            at = start;
+            let mut from = start;
+            while let Some(hit) = exact.find_at(&rows[..end], from) {
+                // ripgrep has its own way with empty ones.
+                if hit.is_empty() {
+                    return None;
+                }
+                if let Some(name) = name {
+                    text.extend_from_slice(name);
+                    text.push(b':');
+                }
+                if self.ask.number {
+                    write!(text, "{number}:").ok()?;
+                }
+                text.extend_from_slice(hit.as_bytes());
+                text.push(b'\n');
+                from = hit.end();
+            }
+        }
+        Some(text)
+    }
+
     fn before(&self) -> usize {
         self.ask.before.unwrap_or(self.ask.around)
     }
     fn after(&self) -> usize {
         self.ask.after.unwrap_or(self.ask.around)
     }
-}
-
-fn count_output(n: u64) -> Option<Vec<u8>> {
-    (n > 0).then(|| format!("{n}\n").into_bytes())
 }
 
 fn read(file: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
@@ -1244,14 +1342,21 @@ pub(crate) fn run_in(
     } else {
         usize::MAX
     };
+    let types = std::mem::take(&mut ask.types);
     let mut search = Search {
-        match_limit,
+        match_limit: match_limit.min(ask.most.unwrap_or(usize::MAX)),
         judge: if ask.files {
             None
         } else {
             Some(Judge::new(&ask)?)
         },
-        choice: Choice::new(globs, ask.hidden, ask.all || folders.is_empty(), &current)?,
+        choice: Choice::new(
+            globs,
+            types,
+            ask.hidden,
+            ask.all || folders.is_empty(),
+            &current,
+        )?,
         names: ask.names.unwrap_or(roots.len() > 1 || !folders.is_empty()),
         ask: &ask,
         target,
@@ -1289,6 +1394,9 @@ pub(crate) fn run_in(
             }
             path
         };
+        if ask.depth == Some(0) {
+            continue;
+        }
         tasks.push(Task::Folder {
             path: slash(place.as_os_str().as_bytes().to_vec()),
             shown: if ask.paths.is_empty() {
@@ -1298,6 +1406,7 @@ pub(crate) fn run_in(
             },
             level,
             root,
+            deep: ask.depth.unwrap_or(usize::MAX),
         });
     }
     let mut buffer = Vec::new();

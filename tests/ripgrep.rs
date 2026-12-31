@@ -154,6 +154,9 @@ const PATTERNS: &[&str] = &[
     "foo|\u{c9}x?",
     "\u{17f}",
     "\\S+foo",
+    "\\x66oo",
+    "o\\x09",
+    "[^\\n]o",
 ];
 
 fn tree(root: &Path, pick: &mut Random) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -277,8 +280,15 @@ fn folder_searches_answer_like_ripgrep() {
                 "-uu",
                 "--hidden",
                 "--no-ignore",
+                "-o",
+                "-m2",
+                "--max-count=1",
+                "-d2",
+                "--max-depth=1",
+                "-tpy",
+                "--type=ts",
             ] {
-                if pick.below(if option == "-n" { 2 } else { 11 }) == 0 {
+                if pick.below(if option == "-n" { 2 } else { 15 }) == 0 {
                     args.push(option.to_owned());
                 }
             }
