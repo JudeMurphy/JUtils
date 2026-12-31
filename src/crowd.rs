@@ -106,18 +106,22 @@ impl Turn {
             let now = work();
             let kernel = now.kernel.saturating_sub(before.kernel);
             let user = now.user.saturating_sub(before.user);
-            self.end();
             // The time went to a slow disk or a hard pattern. Turns do not help there.
             if kernel < time / 2 {
+                self.end();
                 return Some(ALL);
             }
             // Others open files without turns. Who stands in a line gets less than its share.
             if time > SLOW * files * self.count && user < kernel && Instant::now() > settled {
+                // The mark comes first, so that the next search in the line sees it.
                 let mark = self.file(places, MARK);
-                self.marked = mark.is_some_and(|file| file.try_lock().is_ok());
-                self.queued |= !self.marked;
+                let marked = mark.is_some_and(|file| file.try_lock().is_ok());
+                self.end();
+                self.marked = marked;
+                self.queued |= !marked;
                 return self.without();
             }
+            self.end();
             // The next program needs a moment to come.
             thread::sleep(Duration::from_micros(20));
         }
@@ -1089,6 +1093,30 @@ pub(crate) mod tests {
         for turns in [&first, &third] {
             let settled = turns.turn.lock().unwrap().settled.unwrap();
             assert!((old + SETTLED..=Instant::now() + BACK).contains(&settled));
+        }
+    }
+
+    /// Whoever waits looks for the mark as soon as it has the place, so the mark has to be there
+    /// first.
+    #[test]
+    fn the_mark_comes_before_the_place_is_free() {
+        has_worked();
+        let (_dir, places) = places();
+        for _ in 0..200 {
+            let turns = Turns::at(places);
+            assert!((0..=FIRST).all(|_| turns.take().is_none()));
+            let start = std::sync::Barrier::new(2);
+            thread::scope(|scope| {
+                let next = scope.spawn(|| {
+                    let [place, mark] = [0, MARK].map(|i| File::open(places[i].path).unwrap());
+                    start.wait();
+                    soon(|| place.try_lock().is_ok()) && mark.try_lock().is_err()
+                });
+                start.wait();
+                slow(&turns);
+                assert!(turns.take().is_none());
+                assert!(next.join().unwrap(), "the place was free without the mark");
+            });
         }
     }
 
