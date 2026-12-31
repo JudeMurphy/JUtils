@@ -9,9 +9,9 @@ use super::picture::{Attributes, Content, content, picture, rows};
 use super::state::{Kind, State, linked, list, state};
 use super::*;
 use crate::files::privacy::private;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ops::Range;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -66,7 +66,7 @@ fn blob(data: &[u8]) -> Option<Id> {
 }
 
 /// A regular file without a link in its path. The inner None is a missing one.
-fn open(path: &Path) -> Option<Option<File>> {
+pub(super) fn open(path: &Path) -> Option<Option<File>> {
     let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY;
     match File::options().read(true).custom_flags(flags).open(path) {
         Ok(file) => file.metadata().ok()?.is_file().then_some(Some(file)),
@@ -75,7 +75,7 @@ fn open(path: &Path) -> Option<Option<File>> {
     }
 }
 
-fn whole(file: &File) -> Option<Vec<u8>> {
+pub(super) fn whole(file: &File) -> Option<Vec<u8>> {
     let meta = file.metadata().ok()?;
     if meta.len() >= LARGEST as u64 {
         return None;
@@ -90,6 +90,13 @@ pub(super) fn local(path: &Path) -> Option<Option<Vec<u8>>> {
         Some(file) => whole(&file).map(Some),
         None => Some(None),
     }
+}
+
+/// The device and number of the file that takes the answer, when it is one.
+pub(super) fn output() -> Option<Option<(u64, u64)>> {
+    let file = File::from(std::io::stdout().as_fd().try_clone_to_owned().ok()?);
+    let file = file.metadata().ok()?;
+    Some(file.is_file().then(|| (file.dev(), file.ino())))
 }
 
 /// Splits the numbers below `total` between this thread, which runs `first` before, and others.
@@ -132,10 +139,10 @@ pub(super) fn shared<T: Default + Send>(
 
 /// Paths below the current folder are short to look up, so the work is done from the top of the
 /// files. The process returns to its folder in the end.
-struct Inside(File);
+pub(super) struct Inside(File);
 
 impl Inside {
-    fn new(top: &Path) -> Option<Self> {
+    pub(super) fn new(top: &Path) -> Option<Self> {
         // Only a place to come back to, which costs less than a folder to read.
         let back = File::options()
             .read(true)
@@ -180,20 +187,80 @@ struct Found {
     room: Vec<u64>,
 }
 
-struct Tree<'a> {
+/// A look at the tracked files and their folders.
+pub(super) struct Tree<'a> {
     entries: &'a Entries<'a>,
     /// The second in which the index was written.
     stamp: u32,
     /// Names that are not in the index count too.
     others: bool,
+    /// The nanoseconds of the times count too.
+    fine: bool,
     /// From this number of files on, a list of the whole folder is faster than a look at each.
     many: usize,
+    pub(super) threads: usize,
     /// How many tracked names each folder holds, and how many names there are.
     tracked: Vec<AtomicU64>,
     all: Vec<AtomicU64>,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
+    pub(super) fn new(
+        entries: &'a Entries<'a>,
+        index: &File,
+        others: bool,
+        fine: bool,
+    ) -> Option<Self> {
+        let count = || entries.folders.iter().map(|_| AtomicU64::new(0)).collect();
+        // SAFETY: the descriptor is open. The lock ends with it, and Git does not use this kind.
+        let alone = unsafe { libc::flock(index.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        Some(Self {
+            entries,
+            stamp: index.metadata().ok()?.mtime() as u32,
+            others,
+            fine,
+            // Only one process at a time opens a folder, so in a crowd that has to be worth more.
+            many: if alone { 32 } else { 200 },
+            // More threads help one call, but several calls for the same files only wait for each
+            // other.
+            threads: if alone {
+                6.min(1 + (entries.len() + entries.folders.len()) / 128)
+            } else {
+                1
+            },
+            tracked: count(),
+            all: count(),
+        })
+    }
+
+    /// Looks at these folders while this thread runs `first`.
+    fn run(
+        &self,
+        mut folders: Vec<usize>,
+        first: impl FnOnce() -> Option<()>,
+    ) -> Option<Vec<Found>> {
+        // The largest folders first, so that no thread is left with one at the end.
+        folders.sort_by_key(|&folder| std::cmp::Reverse(self.entries.files(folder).len()));
+        let look = |at: Range<usize>, found: &mut _| {
+            folders[at]
+                .iter()
+                .try_for_each(|&folder| self.look(folder, found))
+        };
+        shared(folders.len(), 2, self.threads, first, look)
+    }
+
+    /// The files in these folders that are not as the index has them, in its order.
+    pub(super) fn changes(
+        &self,
+        folders: Vec<usize>,
+        first: impl FnOnce() -> Option<()>,
+    ) -> Option<Vec<(usize, Change)>> {
+        let found = self.run(folders, first)?;
+        let mut changes: Vec<_> = found.into_iter().flat_map(|part| part.changes).collect();
+        changes.sort_unstable_by_key(|change| change.0);
+        Some(changes)
+    }
+
     /// Git's own comparison of a file with its entry. The inner None is an unchanged file.
     fn compare(&self, entry: Entry<'_>, now: &State) -> Option<Option<Change>> {
         let link = entry.mode() == LINK;
@@ -207,7 +274,9 @@ impl Tree<'_> {
         }
         // Git writes a size of zero when it could not be sure of a file.
         let known = size == entry.size() && (size != 0 || entry.id() == EMPTY);
-        Some(if !known || entry.state() != now.rest {
+        // Some file systems have none.
+        let fine = !self.fine || now.fine[0] != 0 && entry.fine() == now.fine;
+        Some(if !known || !fine || entry.state() != now.rest {
             Some(Change::Touched)
         } else {
             (entry.written() >= self.stamp).then_some(Change::Recent)
@@ -319,6 +388,32 @@ impl Tree<'_> {
     }
 }
 
+/// Which files in these folders are as Git left them: by its own comparison, and to the nanosecond.
+/// On APFS every write gives a file a new time of change, and no program can set that one back.
+pub(super) fn untouched(
+    entries: &Entries<'_>,
+    index: &File,
+    folders: Vec<usize>,
+    first: impl FnOnce() -> Option<()>,
+) -> Option<Vec<bool>> {
+    let mut top = File::options();
+    let top = top.read(true).custom_flags(libc::O_SEARCH).open(".").ok()?;
+    // SAFETY: success fills the structure, and the name of the file system is terminated.
+    let known = unsafe {
+        let mut disk: libc::statfs = std::mem::zeroed();
+        libc::fstatfs(top.as_raw_fd(), &mut disk) == 0
+            && CStr::from_ptr(disk.f_fstypename.as_ptr()) == c"apfs"
+    };
+    if !known {
+        return None;
+    }
+    let mut same = vec![true; entries.len()];
+    for (row, _) in Tree::new(entries, index, false, true)?.changes(folders, first)? {
+        same[row] = false;
+    }
+    Some(same)
+}
+
 /// A path as `status` writes it, which puts one with a space in quotes.
 fn shown(out: &mut Vec<u8>, letters: &str, path: &str) {
     let quote = if path.contains(' ') { "\"" } else { "" };
@@ -367,6 +462,67 @@ pub(crate) fn form(args: &[&str]) -> Option<Form> {
     })
 }
 
+/// The repository of a call, and the Git that would answer it.
+pub(super) struct Call {
+    vars: Variables,
+    pub(super) git: PathBuf,
+    /// The program behind Apple's launcher.
+    pub(super) program: Option<&'static str>,
+    pub(super) folder: PathBuf,
+    pub(super) repo: Repository,
+}
+
+impl Call {
+    pub(super) fn new(folder: PathBuf) -> Option<Self> {
+        let vars = Variables::new(std::env::vars_os());
+        if !vars.usual() || vars.get("DEVELOPER_DIR").is_some() {
+            return None;
+        }
+        let git = vars.git()?;
+        let apple = git == Path::new("/usr/bin/git");
+        if !apple && git != Path::new("/opt/homebrew/bin/git") {
+            return None;
+        }
+        let folder = fs::canonicalize(folder).ok()?;
+        let repo = Repository::open(&folder, &git, &vars, true)?;
+        let program = apple.then(crate::git_config::apple_git);
+        Some(Self {
+            vars,
+            git,
+            program,
+            folder,
+            repo,
+        })
+    }
+
+    /// The current folder as seen from the top, empty or with a slash at its end.
+    pub(super) fn from(&self) -> Option<String> {
+        let from = self.folder.strip_prefix(&self.repo.tree).ok()?.to_str()?;
+        let end = if from.is_empty() { "" } else { "/" };
+        Some(format!("{from}{end}"))
+    }
+
+    /// The folder with the settings of the user.
+    fn personal(&self) -> Option<PathBuf> {
+        let set = self.vars.get("XDG_CONFIG_HOME");
+        Some(match set.filter(|dir| !dir.is_empty()) {
+            Some(dir) => Path::new(dir).join("git"),
+            None => Path::new(self.vars.get("HOME")?).join(".config/git"),
+        })
+    }
+
+    pub(super) fn attributes<'a>(&self, entries: &'a Entries<'a>) -> Option<Attributes<'a>> {
+        let machine = match self.program {
+            Some(git) => vec![
+                "/etc/gitattributes".into(),
+                Path::new(git).parent()?.with_file_name("etc/gitattributes"),
+            ],
+            None => vec!["/opt/homebrew/etc/gitattributes".into()],
+        };
+        Attributes::new(entries, &self.repo, &self.personal()?, &machine)
+    }
+}
+
 pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
     let Form {
         folder,
@@ -379,26 +535,16 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         Ok("0" | "false") => locks = false,
         _ => return None,
     }
-    let vars = Variables::new(std::env::vars_os());
-    if !vars.usual() || vars.get("DEVELOPER_DIR").is_some() {
-        return None;
-    }
     let columns = match std::env::var("COLUMNS") {
         Ok(text) if stat => text.parse().ok().filter(|n| (1..10_000).contains(n))?,
         _ => 80,
     };
-    let git = vars.git()?;
-    let apple = git == Path::new("/usr/bin/git");
-    if !apple && git != Path::new("/opt/homebrew/bin/git") {
-        return None;
-    }
-    let folder = fs::canonicalize(folder).ok()?;
-    let repo = Repository::open(&folder, &git, &vars, true)?;
+    let call = Call::new(folder)?;
+    let (repo, program) = (&call.repo, call.program);
     let top = &repo.tree;
     // Only bypass Apple's developer-tool launcher for the same selected Git.
     // Leave developer overrides, custom filters and submodule helpers to PATH.
-    let program = apple.then(crate::git_config::apple_git);
-    if apple
+    if program.is_some()
         && missing(&top.join(".gitmodules"))
         && missing(&repo.common.join("modules"))
         && ["SDKROOT", "TOOLCHAINS", "XCODE_SELECT_PATH"]
@@ -408,7 +554,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         *selected = program;
     }
     // This form shows paths as seen from the current folder.
-    if relative && folder != *top {
+    if relative && call.folder != *top {
         return None;
     }
     let index = open(&repo.own.join("index"))??;
@@ -419,70 +565,33 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     if locks && !stat && (0..entries.len()).any(|row| entries.entry(row).written() >= stamp) {
         return None;
     }
-    // More threads help one call, but several calls for the same files only wait for each other.
-    // SAFETY: the descriptor is open. The lock ends with it, and Git does not use this kind.
-    let alone = unsafe { libc::flock(index.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     let folders = entries.folders.len();
-    let threads = if alone {
-        6.min(1 + (entries.len() + folders) / 128)
-    } else {
-        1
-    };
-    // Only one process at a time opens a folder, so in a crowd that has to be worth more.
-    let many = if alone { 32 } else { 200 };
+    let tree = Tree::new(entries, &index, !stat, false)?;
     let _inside = Inside::new(top)?;
-    let count = || (0..folders).map(|_| AtomicU64::new(0)).collect();
-    let tree = Tree {
-        entries,
-        stamp,
-        others: !stat,
-        many,
-        tracked: count(),
-        all: count(),
-    };
     let head = || {
         if stat {
             return Some(());
         }
         // Nothing is staged when the index holds the tree of the last commit.
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
-        let staged = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
+        let staged = commit.tree()?;
         // Git reads that tree too and ends when it cannot.
         let same = entries.tree == Some(staged) && repo.objects()?.read(&staged)?.0 == TREE;
         same.then_some(())
     };
-    // The largest folders first, so that no thread is left with one at the end.
-    let mut order: Vec<_> = (0..folders).collect();
-    order.sort_by_key(|&folder| std::cmp::Reverse(entries.files(folder).len()));
-    let look = |at: Range<usize>, found: &mut _| {
-        order[at]
-            .iter()
-            .try_for_each(|&folder| tree.look(folder, found))
-    };
-    let mut found = shared(folders, 2, threads, head, look)?;
+    let mut found = tree.run((0..folders).collect(), head)?;
     let mut changes: Vec<_> = found
         .iter_mut()
         .flat_map(|part| part.changes.drain(..))
         .collect();
     changes.sort_unstable_by_key(|change| change.0);
-    let own = match vars.get("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
-        Some(dir) => Path::new(dir).join("git"),
-        None => Path::new(vars.get("HOME")?).join(".config/git"),
-    };
     let mut attributes = None;
     let mut content_of = |entry: Entry<'_>| {
         if private(entry.path()) {
             return None;
         }
         if attributes.is_none() {
-            let machine = match program {
-                Some(git) => vec![
-                    "/etc/gitattributes".into(),
-                    Path::new(git).parent()?.with_file_name("etc/gitattributes"),
-                ],
-                None => vec!["/opt/homebrew/etc/gitattributes".into()],
-            };
-            attributes = Some(Attributes::new(entries, &repo, &own, &machine)?);
+            attributes = Some(call.attributes(entries)?);
         }
         let found = attributes.as_mut()?.of(entry.path())?;
         // They are for files, but Git reads them for a link too and can complain.
@@ -501,7 +610,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         let rows = if work.is_empty() {
             Vec::new()
         } else {
-            rows(repo.objects()?, &work, threads)?
+            rows(repo.objects()?, &work, tree.threads)?
         };
         return Some(picture(&rows, columns).into_bytes());
     }
@@ -530,7 +639,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
             .iter()
             .try_for_each(|&folder| tree.list(folder, false, found))
     };
-    let threads = threads.min(1 + open.len() / 16);
+    let threads = tree.threads.min(1 + open.len() / 16);
     found.extend(shared(open.len(), 4, threads, || Some(()), list)?);
     let others: Vec<_> = found.into_iter().flat_map(|part| part.others).collect();
     if !others.is_empty() {
@@ -542,7 +651,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         let read = |path: PathBuf| Rules::read(&small(&path)?.unwrap_or_default(), fold);
         let everywhere = [
             read(repo.common.join("info/exclude"))?,
-            read(own.join("ignore"))?,
+            read(call.personal()?.join("ignore"))?,
         ];
         for path in Ignored::new(entries, fold, everywhere).untracked(others)? {
             shown(&mut out, "??", &path);

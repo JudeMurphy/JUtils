@@ -20,6 +20,8 @@ pub(super) struct State {
     pub(super) size: u64,
     /// In the order of `Entry::state`.
     pub(super) rest: [u32; 5],
+    /// In the order of `Entry::fine`.
+    pub(super) fine: [u32; 2],
     /// The file system can find a name in other letters. This says that they are the same.
     pub(super) exact: bool,
 }
@@ -76,6 +78,7 @@ fn record(data: &[u8]) -> Option<(&[u8], State)> {
         word(68)?,
         word(72)?,
     ];
+    let fine = [long(60)? as u32, long(44)? as u32];
     Some((
         name,
         State {
@@ -83,6 +86,7 @@ fn record(data: &[u8]) -> Option<(&[u8], State)> {
             mode: word(76)?,
             size,
             rest,
+            fine,
             exact: true,
         },
     ))
@@ -153,6 +157,7 @@ pub(super) fn linked(path: &CStr) -> Option<Option<State>> {
             info.st_uid,
             info.st_gid,
         ],
+        fine: [info.st_ctime_nsec, info.st_mtime_nsec].map(|time| time as u32),
         exact: false,
     }))
 }
@@ -227,8 +232,8 @@ fn both_calls_agree_with_lstat_and_one_counts_the_names_of_a_folder() {
     let mut names = 0;
     let same = |now: &State, usual: &State| {
         assert_eq!(
-            (now.kind, now.mode & 0o7777, now.rest),
-            (usual.kind, usual.mode & 0o7777, usual.rest)
+            (now.kind, now.mode & 0o7777, now.rest, now.fine),
+            (usual.kind, usual.mode & 0o7777, usual.rest, usual.fine)
         );
         assert!(now.exact);
     };

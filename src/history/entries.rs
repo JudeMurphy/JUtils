@@ -38,6 +38,10 @@ impl<'a> Entry<'a> {
     pub(super) fn state(&self) -> [u32; 5] {
         [0, 8, 20, 28, 32].map(|at| self.word(at))
     }
+    /// The nanoseconds of both times. Git notes them and does not compare them.
+    pub(super) fn fine(&self) -> [u32; 2] {
+        [4, 12].map(|at| self.word(at))
+    }
     pub(super) fn id(&self) -> Id {
         self.0[40..60].try_into().unwrap()
     }

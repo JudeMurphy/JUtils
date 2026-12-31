@@ -1,7 +1,7 @@
 //! `git log --oneline -5`, `git show REV:FILE` and `git rev-parse HEAD` without starting Git.
 //! Reads refs, packs and settings only. None leaves the call to Git before any output:
 //! every setting, file or name that could change the answer in another way ends here.
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -12,9 +12,11 @@ use std::sync::OnceLock;
 
 mod edits;
 mod entries;
+pub(crate) mod grep;
 mod ignored;
 mod patterns;
 mod picture;
+mod places;
 mod state;
 pub(crate) mod status;
 
@@ -132,8 +134,17 @@ fn small(path: &Path) -> Option<Option<Vec<u8>>> {
     (data.len() < LARGEST).then_some(Some(data))
 }
 
+/// Whether something has this name, as Git asks it. None is an error that Git ends with.
+fn there(path: &Path) -> Option<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Some(true),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Some(false),
+        Err(_) => None,
+    }
+}
+
 fn missing(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    there(path) == Some(false)
 }
 
 struct Pack {
@@ -216,7 +227,8 @@ impl Pack {
         (place < 1 << 31).then_some(Some(place.into()))
     }
 
-    fn record(&self, at: u64) -> Option<(Record, Vec<u8>)> {
+    /// None also for more than `most` bytes.
+    fn record(&self, at: u64, most: usize) -> Option<(Record, Vec<u8>)> {
         let open = || {
             let (file, end) = opened(&self.path).ok()?;
             let mut head = [0; 12];
@@ -268,7 +280,7 @@ impl Pack {
             }
             _ => return None,
         };
-        if size > LARGEST {
+        if size > most {
             return None;
         }
         // Data that does not get smaller grows by less than this.
@@ -288,8 +300,8 @@ impl Pack {
     }
 }
 
-/// The result of one step of a pack's chain.
-fn patched(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+/// The result of one step of a pack's chain, up to `most` bytes.
+fn patched(base: &[u8], delta: &[u8], most: usize) -> Option<Vec<u8>> {
     let mut rest = delta.iter().copied();
     let mut size = || {
         let (mut size, mut shift) = (0usize, 0);
@@ -303,7 +315,7 @@ fn patched(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
         }
     };
     let (before, after) = (size()?, size()?);
-    if before != base.len() || after > LARGEST {
+    if before != base.len() || after > most {
         return None;
     }
     let mut out = Vec::with_capacity(after);
@@ -390,13 +402,33 @@ impl Objects {
     }
 
     fn read(&self, id: &Id) -> Option<(u8, Vec<u8>)> {
+        self.built(id, LARGEST, |id| self.outside(id, LARGEST))
+    }
+
+    /// The bytes of a file, up to this many.
+    fn blob(&self, id: &Id, most: usize) -> Option<Vec<u8>> {
+        let (kind, data) = self.built(id, most, |id| self.outside(id, most))?;
+        (kind == BLOB).then_some(data)
+    }
+
+    /// The same without opening a file: None for an object that has one of its own.
+    fn packed(&self, id: &Id) -> Option<(u8, Vec<u8>)> {
+        self.built(id, LARGEST, |_| None)
+    }
+
+    fn built(
+        &self,
+        id: &Id,
+        most: usize,
+        outside: impl Fn(&Id) -> Option<(u8, Vec<u8>)>,
+    ) -> Option<(u8, Vec<u8>)> {
         let mut place = self.place(id)?;
         let (mut last, mut steps, mut total) = (*id, Vec::new(), 0);
         let (kind, mut data) = loop {
             let Some((pack, at)) = place else {
-                break self.outside(&last)?;
+                break outside(&last)?;
             };
-            let (record, data) = pack.record(at)?;
+            let (record, data) = pack.record(at, most)?;
             match record {
                 Record::Object(kind) => break (kind, data),
                 Record::From(at) => place = Some((pack, at)),
@@ -413,18 +445,18 @@ impl Objects {
             }
         };
         for step in steps.iter().rev() {
-            data = patched(&data, step)?;
+            data = patched(&data, step, most)?;
         }
         Some((kind, data))
     }
 
     /// An object that has a file of its own.
-    fn outside(&self, id: &Id) -> Option<(u8, Vec<u8>)> {
+    fn outside(&self, id: &Id, most: usize) -> Option<(u8, Vec<u8>)> {
         let name = text(id);
         let whole = small(&self.folder.join(&name[..2]).join(&name[2..]))??;
         let mut room = (whole.len() * 4).max(4096);
         let data = loop {
-            if room > LARGEST {
+            if room > most {
                 return None;
             }
             match inflate(&whole, room)? {
@@ -565,13 +597,39 @@ fn common(own: &Path) -> Option<PathBuf> {
     (!line.is_empty()).then(|| own.join(OsStr::from_bytes(line)))
 }
 
+/// The list of references that have no file of their own.
+struct Packed {
+    /// What tells the file of the list from a later one. None is a missing file.
+    file: Option<(u64, i64, i64)>,
+    rows: Vec<u8>,
+}
+
+impl Packed {
+    fn file(common: &Path) -> Option<Option<(u64, i64, i64)>> {
+        match fs::metadata(common.join("packed-refs")) {
+            Ok(meta) => Some(Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    fn read(common: &Path) -> Option<Self> {
+        // The look at the file comes first, so a list that is written meanwhile is read again.
+        let file = Self::file(common)?;
+        let rows = small(&common.join("packed-refs"))?.unwrap_or_default();
+        // History that is replaced.
+        let usual = memchr::memmem::find(&rows, b" refs/replace/").is_none();
+        usual.then_some(Self { file, rows })
+    }
+}
+
 struct Repository {
     /// The folder of the files.
     tree: PathBuf,
     /// The folder of this working tree, and the one that all of them share.
     own: PathBuf,
     common: PathBuf,
-    packed: Vec<u8>,
+    packed: RefCell<Packed>,
     /// The history of a shallow clone ends with these commits.
     last: Vec<Id>,
     /// Opened with the first object, a name alone needs none.
@@ -863,10 +921,7 @@ impl Repository {
                 return None;
             }
         }
-        let packed = small(&common.join("packed-refs"))?.unwrap_or_default();
-        if memchr::memmem::find(&packed, b" refs/replace/").is_some() {
-            return None;
-        }
+        let packed = RefCell::new(Packed::read(&common)?);
         let last = small(&common.join("shallow"))?.unwrap_or_default();
         let last = last
             .split(|&b| b == b'\n')
@@ -914,7 +969,7 @@ impl Repository {
             return self.named(word);
         };
         let commit = self.commit(self.named(start)?)?;
-        let mut id = hex(commit.data.strip_prefix(b"tree ")?.get(..40)?)?;
+        let mut id = commit.tree()?;
         for part in path.split('/') {
             // `./` starts at the current folder.
             if matches!(part, "" | "." | "..") {
@@ -964,11 +1019,16 @@ impl Repository {
         if !name.starts_with("refs/") {
             return Some(None);
         }
+        // Git can have moved the reference into the list just now, before it took the file away.
+        let mut packed = self.packed.borrow_mut();
+        if Packed::file(&self.common)? != packed.file {
+            *packed = Packed::read(&self.common)?;
+        }
         // Lines of a name, a space and the reference.
         let row = [b" ", name.as_bytes(), b"\n"].concat();
-        for at in memchr::memmem::find_iter(&self.packed, &row) {
-            let id = self.packed.get(at.checked_sub(40)?..at)?;
-            if at == 40 || self.packed[at - 41] == b'\n' {
+        for at in memchr::memmem::find_iter(&packed.rows, &row) {
+            let id = packed.rows.get(at.checked_sub(40)?..at)?;
+            if at == 40 || packed.rows[at - 41] == b'\n' {
                 return Some(Some(hex(id)?));
             }
         }
@@ -1000,7 +1060,7 @@ impl Repository {
         }
         found.extend(self.reference(&format!("refs/remotes/{name}/HEAD"), 0)?);
         let mut id = match found[..] {
-            [id] if !(is_hex && name.len() == 40) => id,
+            [id] if !(is_hex && name.len() >= 4) => id,
             [] if is_hex && name.len() == 40 => hex(name.as_bytes())?,
             [] if is_hex && name.len() >= 4 => self.objects()?.only(&name.to_ascii_lowercase())?,
             // Git warns when a name has two meanings.
@@ -1062,6 +1122,35 @@ impl Repository {
     }
 }
 
+/// What a commit can name beside files and links: a folder and another repository.
+const FOLDER: u32 = 0o040000;
+const OTHER: u32 = 0o160000;
+
+/// Mode, name and object of everything in a folder of a commit. None for a name that Git writes in
+/// quotes and for a mode that it does not use today.
+fn items(mut tree: &[u8]) -> Option<Vec<(u32, &str, Id)>> {
+    let mut items = Vec::new();
+    while !tree.is_empty() {
+        let (space, end) = (memchr::memchr(b' ', tree)?, memchr::memchr(0, tree)?);
+        let name = tree.get(space + 1..end)?;
+        if name.is_empty() || !entries::plain(name) || name.contains(&b'/') {
+            return None;
+        }
+        let mode = match &tree[..space] {
+            b"40000" => FOLDER,
+            b"100644" => 0o100644,
+            b"100755" => 0o100755,
+            b"120000" => entries::LINK,
+            b"160000" => OTHER,
+            _ => return None,
+        };
+        let id = tree.get(end + 1..end + 21)?.try_into().ok()?;
+        items.push((mode, std::str::from_utf8(name).ok()?, id));
+        tree = &tree[end + 21..];
+    }
+    Some(items)
+}
+
 /// The object of one name in a folder: mode, space, name, NUL and 20 bytes for each.
 fn entry(mut tree: &[u8], name: &[u8]) -> Option<Id> {
     while !tree.is_empty() {
@@ -1100,6 +1189,10 @@ struct Commit {
 }
 
 impl Commit {
+    fn tree(&self) -> Option<Id> {
+        hex(self.data.strip_prefix(b"tree ")?.get(..40)?)
+    }
+
     fn read(id: Id, data: Vec<u8>) -> Option<Self> {
         let message = memchr::memmem::find(&data, b"\n\n")? + 2;
         let mut parents = Vec::new();
@@ -1369,6 +1462,34 @@ pub(crate) fn answer_in(
             name => format!("{name}\n").into_bytes(),
         }),
         _ => names(&repo, rest),
+    }
+}
+
+/// `git pack-refs` writes a reference into the list and then takes its file away, also between two
+/// looks of a reader.
+#[test]
+fn a_reference_that_moves_into_the_list_keeps_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (git, program) = (dir.path().join(".git"), "Cellar/git/2.0/bin/git");
+    for folder in [".git/objects", ".git/refs/heads", "Cellar/git/2.0/bin"] {
+        fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    fs::write(dir.path().join(program), "").unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let list = |digit: &str| format!("{} refs/heads/main\n", digit.repeat(40));
+    // The list has an older value, or there is none yet.
+    for before in [Some("1"), None] {
+        match before {
+            Some(digit) => fs::write(git.join("packed-refs"), list(digit)).unwrap(),
+            None => fs::remove_file(git.join("packed-refs")).unwrap(),
+        }
+        fs::write(git.join("refs/heads/main"), "2".repeat(40) + "\n").unwrap();
+        let vars = Variables(vec![("HOME".into(), dir.path().into())]);
+        let found = Repository::open(dir.path(), &dir.path().join(program), &vars, false).unwrap();
+        fs::write(git.join("new"), list("2")).unwrap();
+        fs::rename(git.join("new"), git.join("packed-refs")).unwrap();
+        fs::remove_file(git.join("refs/heads/main")).unwrap();
+        assert_eq!(found.reference("HEAD", 0), Some(hex(&[b'2'; 40])));
     }
 }
 

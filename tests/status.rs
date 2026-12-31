@@ -1,4 +1,4 @@
-//! `jutils git status` and `jutils git diff --stat` against the real Git.
+//! `jutils git status`, `jutils git diff --stat` and `jutils git grep` against the real Git.
 #![cfg(target_os = "macos")]
 #[path = "../tools/seed.rs"]
 mod seed;
@@ -94,14 +94,20 @@ impl Place {
 
     /// An answer in a place where no other program can start, or None.
     fn native(&self, at: &Path, args: &[&str]) -> Option<Output> {
-        self.alone(at, &[&["git"], args].concat())
+        let done = self.tried(at, &[&["git"], args].concat());
+        // It has this exit code when Git cannot start.
+        (done.status.code() != Some(126)).then_some(done)
     }
 
     fn sandbox(&self, at: &Path, args: &[&str]) -> Command {
+        self.sandbox_and(at, args, "")
+    }
+
+    fn sandbox_and(&self, at: &Path, args: &[&str], more: &str) -> Command {
         let exe = env!("CARGO_BIN_EXE_jutils");
         let rules = format!(
             "(version 1)(allow default)(deny file-write* (subpath \"/private/var\"))\
-             (deny process-exec*)(allow process-exec* (literal \"{exe}\"))"
+             (deny process-exec*)(allow process-exec* (literal \"{exe}\")){more}"
         );
         let mut command = self.command("/usr/bin/sandbox-exec", at);
         command.args(["-p", &rules, exe]).args(args);
@@ -109,12 +115,17 @@ impl Place {
     }
 
     fn alone(&self, at: &Path, args: &[&str]) -> Option<Output> {
+        let done = self.tried(at, args);
+        done.status.success().then_some(done)
+    }
+
+    fn tried(&self, at: &Path, args: &[&str]) -> Output {
         let done = self.sandbox(at, args).output().unwrap();
         // Without Git it ends with an error, but never through a signal or a panic.
         let code = done.status.code().filter(|&code| code != 101);
         let quiet = !String::from_utf8_lossy(&done.stderr).contains("panicked");
         assert!(code.is_some() && quiet, "{args:?} {done:?}");
-        done.status.success().then_some(done)
+        done
     }
 
     #[track_caller]
@@ -513,6 +524,361 @@ fn every_other_form_is_left_to_git() {
     }
     // Paths as seen from another folder.
     assert_eq!(compare(&place.repo().join("src"), SHORT), " M ../top.txt\n");
+}
+
+/// A search reads the files as they are now, in the order of the index and with Git's own words.
+#[test]
+fn a_search_in_tracked_files_has_the_lines_of_git() {
+    let check = |git: &'static str, locale: &str| {
+        let mut place = Place::new(git);
+        place.extra = vec![("LC_ALL", locale.into())];
+        place.write("a.txt", "old foo\n");
+        place.write("a b/c.md", "caf\u{e9} foo\n");
+        place.write("bin.dat", b"foo\0\nfoo\n");
+        place.write("broken.txt", b"foo \xff\nbad \xff byte\nfoo\n");
+        place.write("fold.txt", "\u{212a}ey\nmi\u{17f}s\nKEY\nMISS key\n");
+        place.write("gone.txt", "foo\n");
+        place.write(
+            "late.txt",
+            [&[b'x'; 9000][..], b"\nfoo\n\0\nfoo\n"].concat(),
+        );
+        place.write("long.txt", "some words\n".repeat(9000) + "foo\n");
+        place.write("made.lock", "foo\n");
+        place.write("src/deep/b.test.ts", "foo\n");
+        place.write("src/deep/b.ts", "foo bar\r\nfoo|bar\n(foo)\n");
+        place.write("topic/x.ts", "foo\n");
+        place.write(".gitattributes", "*.lock -diff\n");
+        place.link("link", "a.txt");
+        place.commit();
+        place.run(&["branch", "topic"]);
+        fs::remove_file(place.repo().join("gone.txt")).unwrap();
+        place.change("a.txt", "foo one\nbar\n\nx.y foo\nno end foo");
+        place.write("untracked.txt", "foo\n");
+        let repo = place.repo();
+        let words = |line: &'static str| line.split(' ').collect::<Vec<_>>();
+        let own = |at: &Path, line| {
+            let args = words(line);
+            let real = place.real(at, &args);
+            let own = place.native(at, &args);
+            assert_eq!(
+                own.as_ref(),
+                Some(&real),
+                "{git} {locale} {line}\n{}",
+                show(&real)
+            );
+        };
+        for line in [
+            "grep -n foo",
+            "grep zzz",
+            "grep -hn foo",
+            "grep -nI foo",
+            "grep -q foo",
+            "grep -c foo",
+            "grep -l foo -- *.ts *.dat",
+            "grep -n -e foo -e key",
+            "grep -ni key",
+            "grep -niE k[e]y|foo",
+            "grep -nE foo|bar",
+            "grep -nE [a-z]{3} -- a.txt broken.txt",
+            "grep -n \\bfoo\\b",
+            "grep -nF x.y",
+            "grep -c -e (",
+            "grep -nC1 bar -- *.txt",
+            "grep -n foo a.txt src/deep",
+            "grep foo -- nothere",
+            "--no-optional-locks grep -n foo -- *.ts :!*.test.ts",
+            "-C src grep -n foo",
+            // As it was in a commit.
+            "grep -n foo HEAD",
+            "grep -c foo main",
+            "grep -hin key HEAD -- fold.txt a.txt",
+            "grep -l foo HEAD~0 -- *.ts *.dat :!src/deep/b.test.ts",
+            "grep -nC1 foo topic -- src",
+            "grep -nI foo HEAD --",
+            "grep foo HEAD -- nothere src/dee",
+            "-C src grep -n foo HEAD -- .. :!../topic",
+        ] {
+            own(&repo, line);
+        }
+        for line in [
+            "grep -n foo",
+            "grep -n foo -- ../a.txt deep",
+            "grep -l foo -- :!deep/*.test.ts",
+        ] {
+            own(&repo.join("src"), line);
+        }
+        let left = |line| {
+            let args = words(line);
+            place.left_to_git(&args);
+            assert_eq!(place.own(&repo, &args), place.real(&repo, &args), "{line}");
+        };
+        for line in [
+            "grep -nw foo",
+            "grep (",
+            "grep -n -e foo ) a.txt",
+            "grep -nE foo|",
+            "grep -nE \\bfoo",
+            "grep -n ^$",
+            "grep -n foo HEAD main",
+            "grep -n foo HEAD:src --",
+            "grep -n foo nothere",
+            "grep -n foo nothere --",
+            // Nothing can be below a file.
+            "grep -n foo a.txt/",
+            "grep foo src a.txt/x",
+            // A branch and a folder.
+            "grep -n foo topic",
+        ] {
+            left(line);
+        }
+        // Git ends with an error for a name that no file can have.
+        place.left_to_git(&["grep", "foo", "a.txt", &"x".repeat(300)]);
+        // Git alone opens a private file, and its lines stand in their place.
+        place.write(".env.example", "foo\n");
+        place.write("server.pem", "foo\n");
+        place.run(&["add", ".env.example", "server.pem"]);
+        for line in ["grep -n foo", "grep -c foo", "grep -l foo", "grep -hn foo"] {
+            left(line);
+        }
+        place.commit();
+        left("grep -n foo HEAD");
+        own(&repo, "grep -n foo HEAD -- src a.txt");
+        // Neither a link nor a file without the right to read it is read for a tracked file.
+        place.run(&["rm", "-q", "--cached", ".env.example", "server.pem"]);
+        place.link("late.txt", "a.txt");
+        left("grep -n foo");
+        place.write("late.txt", "foo\n");
+        fs::remove_file(repo.join("late.txt")).unwrap();
+        place.write("late.txt", "foo\n");
+        fs::set_permissions(repo.join("late.txt"), fs::Permissions::from_mode(0)).unwrap();
+        left("grep -n foo");
+    };
+    std::thread::scope(|scope| {
+        for git in gits() {
+            for locale in ["C", "en_US.UTF-8"] {
+                scope.spawn(move || check(git, locale));
+            }
+        }
+    });
+}
+
+/// A file that is as Git left it comes out of a pack, and every write after that shows.
+#[test]
+fn a_search_takes_untouched_files_out_of_packs() {
+    const LINES: &[&str] = &["grep", "-n", "foo [1-5]"];
+    const COUNTS: &[&str] = &["grep", "-c", "foo"];
+    let check = |git: &'static str| {
+        let mut place = Place::new(git);
+        place.extra = vec![("LC_ALL", "en_US.UTF-8".into())];
+        let repo = place.repo();
+        for i in 0..90 {
+            let text = format!("line {i}\nfoo {}\nsome more words\n", i % 7);
+            place.write(&format!("many/{i:03}.txt"), text.repeat(1 + i % 5));
+        }
+        place.write("many/large.txt", "foo and more\n".repeat(20_000));
+        place.write("many/zero.dat", b"foo\0foo\n");
+        // Git keeps its lines without the carriage return.
+        place.write("ends/dos.txt", "foo one\r\nfoo two\r\n");
+        place.write("ends/.gitattributes", "*.txt text\n");
+        place.commit();
+        place.run(&["repack", "-adq"]);
+        // Whoever opens one of the many files gets an error.
+        let shut = |args: &[&str]| {
+            let many = repo.join("many");
+            let rule = format!(
+                "(deny file-read-data (require-all (subpath \"{}\") (vnode-type REGULAR-FILE)))",
+                many.display()
+            );
+            let args = [&["git"], args].concat();
+            place.sandbox_and(&repo, &args, &rule).output().unwrap()
+        };
+        for args in [
+            &["grep", "-n", "foo [1-5]", "--", ":!many/large.txt"][..],
+            &["grep", "-c", "foo", "--", "many/0*"],
+            &["grep", "-ni", "FOO", "--", "many/*.dat", "many/0*"],
+        ] {
+            assert_eq!(shut(args), place.real(&repo, args), "{args:?}");
+        }
+        let same = || {
+            [LINES, COUNTS]
+                .iter()
+                .for_each(|args| place.same(&repo, args))
+        };
+        assert_eq!(
+            shut(LINES).status.code(),
+            Some(126),
+            "the large one has to be opened"
+        );
+        same();
+        // Another text of the same length and with the old time, in the second of the first one.
+        // Not even `git status` sees that.
+        let path = repo.join("many/007.txt");
+        let text = fs::read_to_string(&path).unwrap().replace("foo", "bar");
+        fs::write(&path, text).unwrap();
+        old(&path, 0);
+        same();
+        // One that is gone, a longer one, and in the end a pack with other bytes than its index says.
+        fs::remove_file(repo.join("many/008.txt")).unwrap();
+        place.write("many/009.txt", "foo 3\n".repeat(50));
+        same();
+        let packs = fs::read_dir(repo.join(".git/objects/pack")).unwrap();
+        let mut packs = packs.map(|entry| entry.unwrap().path());
+        let pack = packs
+            .find(|path| path.extension().unwrap() == "pack")
+            .unwrap();
+        let mut data = fs::read(&pack).unwrap();
+        let end = data.len() - 20;
+        data[12..end].iter_mut().for_each(|b| *b ^= 0x55);
+        fs::remove_file(&pack).unwrap();
+        fs::write(&pack, &data).unwrap();
+        same();
+    };
+    std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
+}
+
+/// Random searches in random files, in many of them right after a change.
+#[test]
+fn random_searches_have_the_lines_of_git() {
+    const WORDS: [&str; 16] = [
+        "foo",
+        "bar",
+        "Key",
+        "set",
+        "x.y",
+        "a|b",
+        "fn main",
+        "caf\u{e9}",
+        "SET",
+        "\u{212a}ey",
+        "mi\u{17f}s",
+        "(foo)",
+        "foo_bar",
+        "",
+        "12 34",
+        "Foo",
+    ];
+    const PATTERNS: [&str; 24] = [
+        "foo",
+        "key",
+        "set",
+        "x.y",
+        "a|b",
+        "^foo",
+        "bar$",
+        "[a-f]oo",
+        "foo|bar",
+        "fo+",
+        "\\bfoo\\b",
+        "foo\\|bar",
+        "s.t",
+        "k[e]y",
+        ".",
+        "^$",
+        "caf.",
+        "(foo)",
+        "x*",
+        "[[:space:]]foo",
+        "zzz",
+        "fn main",
+        "foo$",
+        "[0-9]{2}",
+    ];
+    const PATHS: [&str; 12] = [
+        "src",
+        "src/",
+        "*.rs",
+        "docs/*.md",
+        ".",
+        "a b",
+        ":!*.txt",
+        ":^src/deep",
+        "f3.rs",
+        "nothere",
+        "*1*",
+        "../src",
+    ];
+    let known = std::sync::atomic::AtomicU64::new(0);
+    let all = rounds(4);
+    let least = 10 * (all.end - all.start);
+    each(all, |round| {
+        let mut seed = Seed::new(round);
+        let mut place = Place::new(gits().nth(round as usize % 2).unwrap_or(APPLE));
+        place.extra = vec![("LC_ALL", ["C", "en_US.UTF-8"][seed.below(2)].into())];
+        let repo = place.repo();
+        let text = |seed: &mut Seed| {
+            let mut text = String::new();
+            for _ in 0..seed.below(12) {
+                let words = (0..seed.below(5)).map(|_| WORDS[seed.below(WORDS.len())]);
+                text += &words.collect::<Vec<_>>().join(" ");
+                text += ["\n", "\n", "\n", "\r\n"][seed.below(4)];
+            }
+            let mut data = text.into_bytes();
+            if seed.below(3) == 0 {
+                data.pop();
+            }
+            let at = seed.below(data.len() + 1);
+            match seed.below(12) {
+                0 => data.insert(at, 0),
+                1 => data.insert(at, 0xff),
+                2 => data = [&[b'x'; 9000][..], b"\n", &data, b"\0"].concat(),
+                3 => data = data.repeat(300),
+                _ => {}
+            }
+            data
+        };
+        let mut files = Vec::new();
+        for i in 0..100 {
+            let folder = ["", "src/", "src/deep/", "a b/", "docs/"][seed.below(5)];
+            let path = format!("{folder}f{i}.{}", ["txt", "rs", "md"][seed.below(3)]);
+            place.write(&path, text(&mut seed));
+            files.push(repo.join(path));
+        }
+        let attributes = [
+            "*.md -diff\n",
+            "*.txt text\n",
+            "docs/* diff\n",
+            "*.rs filter=x\n",
+        ];
+        if let Some(line) = attributes.get(seed.below(8)) {
+            place.write(".gitattributes", line);
+        }
+        place.commit();
+        if seed.below(4) > 0 {
+            place.run(&["repack", "-adq"]);
+        }
+        for _ in 0..30 {
+            let path = &files[seed.below(files.len())];
+            match (seed.below(10), fs::read(path)) {
+                (0, Ok(_)) => fs::remove_file(path).unwrap(),
+                (1, _) => fs::write(path, text(&mut seed)).unwrap(),
+                (2..5, Ok(mut data)) => {
+                    // As long as before and with the old time.
+                    data.iter_mut()
+                        .filter(|b| b"ao".contains(b))
+                        .for_each(|b| *b ^= b'a' ^ b'o');
+                    fs::write(path, data).unwrap();
+                    old(path, 0);
+                }
+                _ => {}
+            }
+            let mut args = vec!["grep"];
+            for option in ["-n", "-i", "-I", "-h", "-l", "-c", "-C1"] {
+                args.extend((seed.below(5) == 0).then_some(option));
+            }
+            args.extend([Some("-E"), Some("-F"), None, None][seed.below(4)]);
+            args.extend(["-e", PATTERNS[seed.below(PATTERNS.len())]]);
+            args.extend([Some("HEAD"), None, None][seed.below(3)]);
+            args.push("--");
+            args.extend((0..seed.below(3)).map(|_| PATHS[seed.below(PATHS.len())]));
+            let at = [&repo, &repo.join("src")][seed.below(2)].clone();
+            let real = place.real(&at, &args);
+            let own = place.native(&at, &args);
+            known.fetch_add(own.is_some().into(), std::sync::atomic::Ordering::Relaxed);
+            let own = own.unwrap_or_else(|| place.own(&at, &args));
+            assert_eq!(own, real, "round {round} {} {args:?}", place.git);
+        }
+    });
+    assert!(known.into_inner() >= least);
 }
 
 /// Marks in the index that change the answer in a way that only Git knows.

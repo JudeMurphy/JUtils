@@ -85,7 +85,7 @@ pub(crate) struct Lines {
 type System = LazyLock<Option<Expressions>, Box<dyn FnOnce() -> Option<Expressions> + Send>>;
 
 /// The regular expressions of macOS in its UTF-8 locale. macOS grep uses them for every line.
-struct Expressions {
+pub(crate) struct Expressions {
     all: Vec<libc::regex_t>,
     locale: libc::locale_t,
     whole: bool,
@@ -95,6 +95,9 @@ struct Expressions {
 unsafe impl Send for Expressions {}
 // SAFETY: as above.
 unsafe impl Sync for Expressions {}
+
+/// The additions of macOS to the basic syntax. Its grep asks for them in the extended one too.
+const ENHANCED: libc::c_int = 0o400;
 
 impl Expressions {
     /// With `places` it looks for the end of a match too, and stops at a byte that is no text.
@@ -106,7 +109,6 @@ impl Expressions {
         places: bool,
     ) -> Option<Self> {
         // The flags of macOS grep.
-        const ENHANCED: libc::c_int = 0o400;
         let mut flags = libc::REG_NEWLINE
             | match syntax {
                 Syntax::Fixed => libc::REG_NOSPEC,
@@ -116,11 +118,35 @@ impl Expressions {
             };
         flags |= if fold { libc::REG_ICASE } else { 0 };
         flags |= if whole || places { 0 } else { libc::REG_NOSUB };
+        Self::compile(patterns, flags, c"en_US.UTF-8", whole)
+    }
+
+    /// The same calls as in Git.
+    pub(crate) fn like_git(
+        patterns: &[&str],
+        extended: bool,
+        fold: bool,
+        utf8: bool,
+    ) -> Option<Self> {
+        let patterns: Result<Vec<_>, _> = patterns.iter().map(|&p| CString::new(p)).collect();
+        let flags = libc::REG_NEWLINE
+            | if extended { libc::REG_EXTENDED } else { ENHANCED }
+            | if fold { libc::REG_ICASE } else { 0 };
+        let locale = if utf8 { c"en_US.UTF-8" } else { c"C" };
+        Self::compile(&patterns.ok()?, flags, locale, false)
+    }
+
+    fn compile(
+        patterns: &[CString],
+        flags: libc::c_int,
+        locale: &std::ffi::CStr,
+        whole: bool,
+    ) -> Option<Self> {
         // SAFETY: the name is a string that ends with NUL.
         let locale = unsafe {
             libc::newlocale(
                 libc::LC_CTYPE_MASK,
-                c"en_US.UTF-8".as_ptr(),
+                locale.as_ptr(),
                 std::ptr::null_mut(),
             )
         };
@@ -157,7 +183,7 @@ impl Expressions {
         }
     }
 
-    fn matches(&self, line: &[u8]) -> bool {
+    pub(crate) fn matches(&self, line: &[u8]) -> bool {
         let whole = (0, line.len() as libc::regoff_t);
         let matches = |one: &libc::regex_t| {
             let mut place = libc::regmatch_t {

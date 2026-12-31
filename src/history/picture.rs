@@ -26,6 +26,13 @@ pub(super) struct Content {
     ends: bool,
 }
 
+impl Content {
+    /// What the attributes say. None when the bytes decide.
+    pub(super) fn text(self) -> Option<bool> {
+        self.text.flatten()
+    }
+}
+
 type Line = (Pattern, Content);
 
 /// The lines of one file. None for an attribute that can change in another way what Git reads.
@@ -186,8 +193,7 @@ fn row<'a>(objects: &Objects, &(entry, change, attributes): &Work<'a>) -> Option
     let binary = |data: &[u8]| memchr::memchr(0, &data[..data.len().min(8000)]).is_some();
     let data = new.as_deref().unwrap_or_default();
     let text = attributes
-        .text
-        .flatten()
+        .text()
         .unwrap_or_else(|| !binary(&old) && !binary(data));
     let (new, old) = match (text, new.is_some()) {
         (false, _) => (data.len(), old.len()),

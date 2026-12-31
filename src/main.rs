@@ -93,8 +93,12 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
     if !stdio::inherited_closed(1) && stdio::writable(1) && !io::stdout().is_terminal() {
         let args: Vec<_> = raw.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
-        let answer = if !apple && (args.contains(&"status") || args.ends_with(&["diff", "--stat"]))
-        {
+        let mut code = 0;
+        let answer = if !apple && history::grep::form(&args).is_some() {
+            let answer;
+            (code, answer) = history::grep::read(&args)?;
+            answer
+        } else if !apple && (args.contains(&"status") || args.ends_with(&["diff", "--stat"])) {
             let mut selected = None;
             match (history::status::read(&args, &mut selected), selected) {
                 (Some(answer), _) => answer,
@@ -113,7 +117,7 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
         };
         let mut out = io::stdout();
         return Some(match out.write_all(&answer).and_then(|()| out.flush()) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => ExitCode::from(code),
             Err(e) => {
                 eprintln!("fatal: write failure on standard output: {e}");
                 ExitCode::from(128)

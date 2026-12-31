@@ -79,7 +79,7 @@ pub fn git(
 /// the files. It hands over to the first Git on PATH when it finds that it can not.
 #[cfg(target_os = "macos")]
 pub fn git_state(args: &[&str]) -> bool {
-    history::status::form(args).is_some()
+    history::status::form(args).is_some() || history::grep::form(args).is_some()
 }
 
 /// What ripgrep would print for the arguments after its name, for a shell in the folder `cwd`.

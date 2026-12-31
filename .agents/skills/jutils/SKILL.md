@@ -115,6 +115,8 @@ Capture stdout. JUtils automatically selects compatible fast paths. Use `jutils 
 
 On macOS, `jutils git status --short`, `status --porcelain` and `diff --stat` answer from Git’s index and one look at the working tree without starting Git, alone and in a batch. Use them instead of plain Git for the state of a checkout. Output, exit status and errors are those of Git. Git itself answers `status` when changes are staged, and both for conflicts, submodules, unknown settings and whenever it would write its index. For a changed file with a filter such as Git LFS it answers `diff --stat`, but `status` only when the file still has the size that the index knows. `--short` needs the top folder or `-C TOP`. JUtils opens no private file or folder for these answers. Git may read them in the cases that go to it, but neither form prints file contents.
 
+On macOS, `jutils git grep` searches the tracked files of the working tree without starting Git, with the same lines, order and exit status. It covers `-n -i -I -h -l -c -q -E -F -e -A -B -C` and paths such as `-- src '*.ts' ':!*.test.ts'`. It also searches one commit, as in `git grep -n word HEAD -- src`. Name a folder or a file type when you know it. `-w`, `-v`, `-o` and `-P` go to Git. It is no batch command, and Git alone opens tracked files with private names.
+
 Standalone calls can delegate to native tools and execute side effects. Keep writes and other Git commands outside batches. Require the exact approved flags and paths for `cp`, `mkdir` and `rm`. Never replay a partially completed operation. See [CLI recipes](references/cli.md) for file discovery, log filters, deduplication and Git routing.
 
 ## Group supported reads

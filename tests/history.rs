@@ -424,6 +424,11 @@ fn everything_unusual_is_left_to_git() {
     // Two meanings, replaced history and objects of another repository.
     place.git(&["tag", "side", "HEAD~1"]);
     place.left_to_git(&["log", "--oneline", "-5", "side"], None);
+    // A branch with the short name of a commit. Git warns about that.
+    let short = &place.git(&["rev-parse", "HEAD"])[..7];
+    place.git(&["branch", short]);
+    place.left_to_git(&["log", "--oneline", "-5", short], None);
+    place.left_to_git(&["rev-parse", short], None);
     let other = place.repo().join(".git/objects/info/alternates");
     fs::write(&other, "/none\n").unwrap();
     place.left_to_git(&log, None);
