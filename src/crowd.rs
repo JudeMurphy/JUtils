@@ -1224,18 +1224,22 @@ pub(crate) mod tests {
         let stopped = File::open(places[0].path).unwrap();
         stopped.lock().unwrap();
         let start = Instant::now();
-        for _ in 0..30 {
+        let last = (0..30).fold(None, |_, _| {
             let turns = Turns::at(places);
             assert!((0..FIRST).all(|_| turns.take().is_none()));
             let one = (0..100).all(|_| turns.take().is_some());
             assert!(one, "one thread at a time goes on");
-        }
+            Some(turns)
+        });
         assert!((PATIENCE..PATIENCE * 20).contains(&start.elapsed()));
         assert_eq!(places[0].late.load(Ordering::Relaxed), 1);
         // The request that nobody waits for any more must not keep the turn it gets.
         stopped.unlock().unwrap();
         assert!(soon(|| places[0].late.load(Ordering::Relaxed) == 0));
         assert!(free(places));
+        let last = last.unwrap();
+        assert!((0..STEP).any(|_| last.take().is_none()), "it asks again");
+        drop(last);
         let turns = Turns::at(places);
         assert!((0..=FIRST).all(|_| turns.take().is_none()));
         assert!(!free(places), "there are turns again");
