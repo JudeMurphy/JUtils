@@ -33,6 +33,9 @@ mod paths;
 mod ps;
 #[allow(dead_code)] // The standalone pipeline dispatcher is not exported.
 mod records;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // Showing an answer piece by piece belongs to the standalone command.
+mod recursive;
 #[allow(dead_code)] // The embedded reader stays on the caller's thread.
 mod regions;
 #[cfg(target_os = "macos")]
@@ -137,11 +140,43 @@ pub fn rg(
         early,
         threads,
         unread,
-        errors: shell.errors.take(),
+        errors: match shell.errors.take() {
+            text if text.is_empty() => Vec::new(),
+            text => vec![(0, text.into())],
+        },
     })
 }
 
-/// The answer of ripgrep.
+/// Whether macOS grep searches folders with the arguments after its name.
+pub fn recursive(args: &[&str]) -> bool {
+    tree::recursive(args)
+}
+
+/// What macOS grep would print for the arguments after its name when they ask for folders, for a
+/// shell in the folder `cwd`. It never reads the file `output`. `enough` gets each piece of the
+/// answer in order and says when nobody reads any more. If that reader gets the messages too, the
+/// lines come to it in blocks of the size `block`, otherwise that is 1.
+#[cfg(target_os = "macos")]
+pub fn grep_folders(
+    cwd: &Path,
+    args: &[&str],
+    c: bool,
+    output: Option<(u64, u64)>,
+    block: usize,
+    enough: Option<&(dyn Fn(&[u8]) -> bool + Sync)>,
+) -> Option<Search> {
+    let found = recursive::inside(cwd, args, !c, output, block, enough)?;
+    Some(Search {
+        code: found.code,
+        bytes: found.bytes,
+        early: found.early,
+        threads: true,
+        unread: 141,
+        errors: found.errors,
+    })
+}
+
+/// The answer of a search.
 #[cfg(target_os = "macos")]
 pub struct Search {
     pub code: u8,
@@ -152,8 +187,9 @@ pub struct Search {
     pub threads: bool,
     /// The code of ripgrep when its reader leaves before it has all of the answer.
     pub unread: u8,
-    /// What ripgrep says about paths that are not there, on standard error and before the rest.
-    pub errors: String,
+    /// What the program says about its paths on standard error, each with the bytes of the
+    /// answer before it. ripgrep says it before the rest.
+    pub errors: Vec<(usize, Vec<u8>)>,
 }
 
 /// Whether this input is one that ripgrep does not search without being told to.
@@ -1091,7 +1127,7 @@ fn rg_answers_for_the_folder_and_the_output_of_the_shell() {
     let found = ask("one", "fn b/c.txt none", None, true).unwrap();
     assert_eq!((found.code, &*found.bytes), (2, &b"b/c.txt:fn c\n"[..]));
     let said = "rg: none: No such file or directory (os error 2)\n";
-    assert_eq!(found.errors, said);
+    assert_eq!(found.errors, [(0usize, said.as_bytes().to_vec())]);
 }
 
 /// ripgrep stops when nobody reads any more, but not before it has seen about so many files.

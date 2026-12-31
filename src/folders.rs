@@ -30,7 +30,7 @@ use std::{
 
 /// Larger files and answers go to ripgrep, which streams them.
 const FILE_LIMIT: usize = crate::tree::RG_FILE_LIMIT;
-const TOTAL_LIMIT: usize = 64 << 20;
+pub(crate) const TOTAL_LIMIT: usize = 64 << 20;
 /// ripgrep reads folders in pieces of this size and stops before the piece with a NUL.
 const PIECE: usize = 64 << 10;
 /// From this size on ripgrep's engine is worth its start.
@@ -46,7 +46,7 @@ const MANY: usize = 128;
 /// ripgrep shows the first lines of such a long one at once.
 const SHELL_LIMIT: usize = 1 << 30;
 /// What opening a file and reading a name cost, in bytes of this limit.
-const FILE_COST: usize = 8 << 10;
+pub(crate) const FILE_COST: usize = 8 << 10;
 const NAME_COST: usize = 1 << 10;
 /// ripgrep comes about so far before somebody has read a few lines and left.
 const AHEAD: usize = 1 << 20;

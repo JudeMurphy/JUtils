@@ -3,6 +3,7 @@ use crate::crowd::{Files, List, Part, SMALL, Turns, stream};
 use crate::named::{Output, choose};
 use crate::tree::{Matcher, Request};
 use memchr::{memchr, memchr_iter, memrchr};
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::ops::ControlFlow;
@@ -10,12 +11,16 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 const FILE_LIMIT: usize = 2 << 20;
 /// A file up to this size is read as a whole when its lines ask for that.
 const WHOLE: usize = 64 << 20;
 // Results held back while a later path can still send the search to BSD grep.
 const STAGED: usize = 16 << 20;
+/// A shell gives up after so many bytes. It shows nothing before the end of a search, and macOS
+/// grep starts again then.
+const SHELL: usize = if cfg!(test) { 3 << 20 } else { 1 << 30 };
 
 /// A path to search. For one with `false` only macOS grep knows the answer.
 type Entry = (PathBuf, bool);
@@ -24,11 +29,14 @@ struct Search<'a> {
     request: &'a Request<'a>,
     utf8: bool,
     list: bool,
-    destination: Option<&'a fs::Metadata>,
+    /// Device and number of the file that takes the answer.
+    destination: Option<(u64, u64)>,
     /// Folders reached through a link, such as `/tmp`, and where they are. In a batch that
     /// keeps files all of them.
     moved: Vec<(&'a str, PathBuf)>,
     turns: &'a Turns,
+    /// A shell has a current folder of its own, and it may read only so much more.
+    shell: Option<(PathBuf, AtomicIsize)>,
     held: Option<std::sync::Arc<crate::held::Held>>,
 }
 
@@ -53,6 +61,7 @@ fn others_open_files_while_a_large_one_is_searched() {
         destination: None,
         moved: Vec::new(),
         turns: &turns,
+        shell: None,
         held: None,
     };
     std::thread::scope(|scope| {
@@ -74,10 +83,10 @@ fn walk_declines_a_directory_replaced_by_a_link() {
     let args = ["-rnF", "needle", "root"];
     let request = Request::new(&args, false).unwrap();
     let folder = (path, 1);
-    assert!(list(&folder, &request, true).is_some());
+    assert!(list(&folder.0, &folder, &request, true).is_some());
     fs::rename(&folder.0, dir.path().join("other")).unwrap();
     std::os::unix::fs::symlink("other", &folder.0).unwrap();
-    assert!(list(&folder, &request, true).is_none());
+    assert!(list(&folder.0, &folder, &request, true).is_none());
 }
 
 /// The search must not find its own output, whatever way leads there.
@@ -173,6 +182,7 @@ fn every_kind_of_file_is_answered_here_like_macos_grep() {
                 destination: None,
                 moved: Vec::new(),
                 turns: &Turns::new(),
+                shell: None,
                 held: None,
             };
             let mut got = Vec::new();
@@ -275,9 +285,10 @@ fn the_first_blocks_are_written_when_they_are_full() {
     assert!(reader_left(writer.as_raw_fd()));
 }
 
-/// One folder in readdir order. BSD grep goes into each folder in it at once. With `apart`
-/// a socket or a pipe is a path for macOS grep.
+/// The folder `root`, which is at this `place`, in readdir order. BSD grep goes into each folder
+/// in it at once. With `apart` a socket or a pipe is a path for macOS grep.
 fn list(
+    place: &Path,
     (root, depth): &(PathBuf, usize),
     only: &Request,
     apart: bool,
@@ -288,7 +299,7 @@ fn list(
     use std::ffi::{CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
-    let dir = CString::new(root.as_os_str().as_bytes()).ok()?;
+    let dir = CString::new(place.as_os_str().as_bytes()).ok()?;
     let mut folder = crate::folders::Folder::open(&dir, libc::O_NOFOLLOW, Vec::new(), 0)?;
     let meta = folder.metadata()?;
     if crate::files::on_devfs(&meta)? && !apart {
@@ -296,10 +307,12 @@ fn list(
     }
     // Its names can be read, but nobody can look at what they stand for. So macOS grep has a
     // message for each of them, also for a link.
-    let blind = apart
-        && meta.mode() & 0o111 != 0o111
-        && fs::symlink_metadata(root.join("."))
+    let blind = meta.mode() & 0o111 != 0o111
+        && fs::symlink_metadata(place.join("."))
             .is_err_and(|e| e.raw_os_error() == Some(libc::EACCES));
+    if blind && !apart {
+        return None;
+    }
     let mut list = List::default();
     while let Some((name, kind)) = folder.next()? {
         let name = name.to_bytes();
@@ -343,25 +356,49 @@ const SEPARATOR: &[u8] = b"--\n";
 const BINARY: usize = 32768;
 
 /// Opens the file only if no part of the path is a link.
-fn open(path: &Path) -> Option<fs::File> {
+fn open(path: &Path) -> std::io::Result<fs::File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
-        .ok()
+}
+
+/// What macOS grep says about a path, for the errors that are known here.
+fn message(path: &Path, error: Option<i32>) -> Option<Vec<u8>> {
+    let text = match error? {
+        libc::ENOENT => "No such file or directory",
+        libc::EACCES => "Permission denied",
+        libc::EPERM => "Operation not permitted",
+        libc::ENAMETOOLONG => "File name too long",
+        libc::EOPNOTSUPP => "Operation not supported on socket",
+        _ => return None,
+    };
+    let path = path.as_os_str().as_encoded_bytes();
+    Some([b"grep: ", path, b": ", text.as_bytes(), b"\n"].concat())
 }
 
 impl Search<'_> {
     /// Only the part up to the folder that was asked for may hold links.
-    fn place(&self, path: &Path) -> PathBuf {
+    fn place<'p>(&self, path: &'p Path) -> Cow<'p, Path> {
         for (root, place) in &self.moved {
             match path.strip_prefix(root) {
-                Ok(rest) if rest.as_os_str().is_empty() => return place.clone(),
-                Ok(rest) => return place.join(rest),
+                Ok(rest) if rest.as_os_str().is_empty() => return place.clone().into(),
+                Ok(rest) => return place.join(rest).into(),
                 Err(_) => (),
             }
         }
-        path.to_path_buf()
+        match &self.shell {
+            Some((cwd, _)) => cwd.join(path).into(),
+            None => path.into(),
+        }
+    }
+
+    /// Counts what a folder or a file of this size costs. None when a shell has read too much.
+    fn spend(&self, bytes: usize) -> Option<()> {
+        let cost = (bytes + crate::folders::FILE_COST) as isize;
+        let shell = self.shell.as_ref();
+        let more = |(_, left): &(_, AtomicIsize)| left.fetch_sub(cost, Ordering::Relaxed) >= cost;
+        shell.is_none_or(more).then_some(())
     }
 
     /// A large file without the text of the pattern needs no decoding.
@@ -418,7 +455,7 @@ impl Search<'_> {
             buf[..rows.len()].copy_from_slice(&rows);
             Some(rows.len())
         } else {
-            let f = file.insert(open(&place)?);
+            let f = file.insert(open(&place).ok()?);
             stamp = held.and_then(|_| crate::stamp::Stamp::open(f));
             // One read shows a file as it was at one moment. A longer one is checked at the end.
             f.read(&mut buf[..SMALL]).ok().filter(|&n| n < SMALL)
@@ -430,7 +467,7 @@ impl Search<'_> {
             let now = f.metadata().ok()?;
             if self
                 .destination
-                .is_some_and(|dst| dst.dev() == now.dev() && dst.ino() == now.ino())
+                .is_some_and(|dst| dst == (now.dev(), now.ino()))
                 || !now.is_file()
             {
                 return None;
@@ -445,6 +482,7 @@ impl Search<'_> {
         }
         let n = small.or(meta.as_ref().map(|meta| meta.len() as usize))?;
         self.turns.note(n.min(FILE_LIMIT));
+        self.spend(n)?;
         let _away = (n > FILE_LIMIT).then(|| self.turns.away());
         if small.is_none() {
             file.as_mut()?.rewind().ok()?;
@@ -875,22 +913,13 @@ impl<'a> Answer<'a> {
         error: Option<i32>,
         out: &mut dyn Write,
     ) -> std::io::Result<()> {
-        let text = match error {
-            Some(libc::ENOENT) => "No such file or directory",
-            Some(libc::EACCES) => "Permission denied",
-            Some(libc::EPERM) => "Operation not permitted",
-            Some(libc::ENAMETOOLONG) => "File name too long",
-            Some(libc::EOPNOTSUPP) => "Operation not supported on socket",
-            _ => {
-                let mut grep = std::process::Command::new("/usr/bin/grep");
-                let paths = std::slice::from_ref(path);
-                return self.call(grep.args(&self.request.below).arg(path), paths, None, out);
-            }
+        let Some(row) = message(path, error) else {
+            let mut grep = std::process::Command::new("/usr/bin/grep");
+            let paths = std::slice::from_ref(path);
+            return self.call(grep.args(&self.request.below).arg(path), paths, None, out);
         };
         self.status = 2;
         if !self.request.silent {
-            let path = path.as_os_str().as_encoded_bytes();
-            let row = [b"grep: ", path, b": ", text.as_bytes(), b"\n"].concat();
             // macOS grep goes on as well when nobody takes it.
             let _ = std::io::stderr().write_all(&row);
         }
@@ -1079,7 +1108,7 @@ pub(crate) fn run(
         match part {
             Part::Files(all) => all.into_iter().for_each(|file| files.push(file)),
             Part::Folder(folder) => {
-                files.walk(folder, &turns, 100_000, |folder| list(&folder, &request, false))?
+                files.walk(folder, &turns, 100_000, |folder| list(&folder.0, &folder, &request, false))?
             }
             Part::Busy(_) => {}
         }
@@ -1093,14 +1122,15 @@ pub(crate) fn run(
         request: &request,
         utf8,
         list: discard || request.list,
-        destination: destination.map(|(dst, _)| dst),
+        destination: destination.map(|(dst, _)| (dst.dev(), dst.ino())),
         moved: request
             .roots
             .iter()
-            .filter(|root| held.is_some() || open(Path::new(root)).is_none())
+            .filter(|root| held.is_some() || open(Path::new(root)).is_err())
             .filter_map(|&root| Some((root, fs::canonicalize(root).ok()?)))
             .collect(),
         turns: &turns,
+        shell: None,
         held,
     };
     if early {
@@ -1111,7 +1141,7 @@ pub(crate) fn run(
             rest,
             &turns,
             |folder| {
-                list(&folder, &request, true).unwrap_or_else(|| List {
+                list(&folder.0, &folder, &request, true).unwrap_or_else(|| List {
                     files: vec![(folder.0, false)],
                     folders: Vec::new(),
                 })
@@ -1309,4 +1339,263 @@ pub(crate) fn run(
     };
     let rest = out.1.write_all(&out.0.rest);
     end.map(|end| end.and_then(|code| rest.map(|()| code)))
+}
+
+/// A shell shows this in place of macOS grep, so it has to be the same.
+#[test]
+fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    for folder in ["t/a/b", "t/c", "t/d e"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+        for i in 0..90 {
+            let text = match i % 9 {
+                0 => "one\n\0two\n",
+                1 => "two",
+                2 => "",
+                3 => "one\r\ntwo\n\none",
+                _ => "one\ntwo\nthree\nfour\nfive\nONE\n",
+            };
+            fs::write(home.join(folder).join(format!("f{i}")), text).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink("t", home.join("link")).unwrap();
+    for folder in [".ssh", "many"] {
+        fs::create_dir(home.join(folder)).unwrap();
+    }
+    for file in [".ssh/f", "t/.env", "closed"] {
+        fs::write(home.join(file), "secret\n").unwrap();
+    }
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0);
+    fs::set_permissions(home.join("closed"), closed).unwrap();
+    // More than a shell reads.
+    for i in 0..SHELL / crate::folders::FILE_COST {
+        fs::File::create(home.join(format!("many/{i}"))).unwrap();
+    }
+    for (line, long) in [
+        ("-rn one t", true),
+        ("-rl two t", true),
+        ("-rnC1 three t", true),
+        ("-rhi one t/c t/a", true),
+        ("-rnE ^(two|five)$ t/", true),
+        ("-rl two t/../t/c link/c .//t/a", true),
+        ("-rn four t/c/f4", false),
+        ("-rn none t", false),
+        // Each of these started the whole search again, in a program.
+        ("-rn four none t/c/f4 closed t/c/f5 none/none", false),
+        ("-rns four t/c/f4 closed none", false),
+        ("-rn four none closed", false),
+        ("-rn four t/c/f4 none closed --include=f*", false),
+        ("-rl two t none", true),
+    ] {
+        let args: Vec<_> = line.split(' ').collect();
+        let mut grep = std::process::Command::new("/usr/bin/grep");
+        let want = (grep.args(&args).current_dir(&home).env("LC_ALL", "C"))
+            .output()
+            .unwrap();
+        let all = inside(&home, &args, false, None, 1, None).unwrap();
+        assert_eq!((Some(all.code.into()), all.early), (want.status.code(), false), "{line}");
+        assert!(all.bytes == want.stdout, "{line}");
+        let said: Vec<_> = all.errors.iter().flat_map(|(_, row)| row).copied().collect();
+        assert_eq!(String::from_utf8_lossy(&said), String::from_utf8_lossy(&want.stderr), "{line}");
+        assert!(all.errors.iter().all(|(at, _)| *at <= all.bytes.len()), "{line}");
+        let rows = std::sync::atomic::AtomicUsize::new(0);
+        let ten = |piece: &[u8]| {
+            let new = memchr_iter(b'\n', piece).count();
+            rows.fetch_add(new, Ordering::Relaxed) + new >= 10
+        };
+        let some = inside(&home, &args, false, None, 1, Some(&ten)).unwrap();
+        assert!(all.bytes.starts_with(&some.bytes) && some.early == long, "{line}");
+        assert!(!long || some.bytes.len() < all.bytes.len() / 4, "{line}");
+        // A path that is missing is named also when the search ends before it.
+        assert_eq!(some.errors.len(), all.errors.len(), "{line}");
+        // Whoever reads the messages too gets no line before a block is full.
+        rows.store(0, Ordering::Relaxed);
+        let some = inside(&home, &args, false, None, 1 << 10, Some(&ten)).unwrap();
+        let full = some.bytes.len() >= 1 << 10;
+        assert!(all.bytes.starts_with(&some.bytes) && some.early == (long && full), "{line}");
+        assert_eq!(some.errors.len(), all.errors.len(), "{line}");
+    }
+    for line in [
+        "-rn one link",
+        "-rn secret .ssh",
+        "-rn one /dev",
+        "-rn one many",
+        "-rno one t",
+        "-rhC1 one t",
+        "-rn one t/c/f4/none",
+    ] {
+        let args: Vec<_> = line.split(' ').collect();
+        assert!(inside(&home, &args, false, None, 1, None).is_none(), "{line}");
+    }
+    // As in the command, a private file that turns up on the way stays out.
+    let private = inside(&home, &["-rn", "secret", "t"], false, None, 1, None).unwrap();
+    assert_eq!((private.code, private.bytes), (1, Vec::new()));
+    let args = ["-rl", "two", "."];
+    let names = |folder| inside(&home.join(folder), &args, false, None, 1, None).unwrap();
+    let (there, here) = (names("link"), names("t"));
+    assert!(there.bytes == here.bytes && here.code == 0 && here.bytes.starts_with(b"./"));
+    let output = fs::metadata(home.join("t/c/f5")).unwrap();
+    let output = Some((output.dev(), output.ino()));
+    assert!(inside(&home, &["-rn", "one", "t"], false, output, 1, None).is_none());
+}
+
+/// What a shell gets.
+#[allow(dead_code)] // The standalone command shows its answer piece by piece.
+pub(crate) struct Inside {
+    pub code: u8,
+    pub bytes: Vec<u8>,
+    /// What macOS grep says about its paths, each with the bytes of the answer before it.
+    pub errors: Vec<(usize, Vec<u8>)>,
+    /// It has enough and did not go on.
+    pub early: bool,
+}
+
+/// The answer for a shell in the folder `cwd`. Nothing is shown before the end and no program
+/// starts, so without a certain answer this is None. `enough` gets each piece of the answer in
+/// order and says when nobody reads any more. When it reads the messages too, a message from later
+/// stands in front of all lines that do not fill a block of this size.
+#[allow(dead_code)]
+pub(crate) fn inside(
+    cwd: &Path,
+    args: &[&str],
+    utf8: bool,
+    destination: Option<(u64, u64)>,
+    block: usize,
+    enough: Option<&(dyn Fn(&[u8]) -> bool + Sync)>,
+) -> Option<Inside> {
+    let request = Request::new(args, utf8)?;
+    let context = request.before + request.after > 0 && !request.list;
+    // Without names nobody can tell a note about a binary file from a line.
+    if context && !request.names {
+        return None;
+    }
+    let turns = Turns::new();
+    let cwd = fs::canonicalize(cwd).ok()?;
+    // An open file has no message, so then only macOS grep knows why there is no answer.
+    let refusal = |path: &Path, place: &Path| {
+        let error = open(place).err()?.raw_os_error();
+        let known = matches!(error, Some(libc::ENOENT | libc::EACCES | libc::EPERM));
+        known.then(|| message(path, error)).flatten()
+    };
+    let (mut rest, mut moved, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for &root in request.roots.iter().rev() {
+        let direct = cwd.join(root);
+        let Ok(meta) = fs::symlink_metadata(&direct) else {
+            if request.wants_file(root.as_bytes()) {
+                missing.push(refusal(Path::new(root), &direct)?);
+                rest.push(Part::Files(vec![(PathBuf::from(root), false)]));
+            }
+            continue;
+        };
+        let place = fs::canonicalize(&direct).ok()?;
+        if crate::files::on_devfs(&meta)? || crate::files::privacy::private(place.to_str()?) {
+            return None;
+        }
+        if meta.is_dir() {
+            if request.wants_folder(root.as_bytes()) {
+                rest.push(Part::Folder((PathBuf::from(root), 0)));
+            }
+        } else if !meta.is_file() {
+            return None;
+        } else if request.wants_file(root.as_bytes()) {
+            rest.push(Part::Files(vec![(PathBuf::from(root), true)]));
+        }
+        // Behind a link or `..`. All others are opened by their own name.
+        if place != direct {
+            moved.push((root, place));
+        }
+    }
+    let search = Search {
+        request: &request,
+        utf8,
+        list: request.list,
+        destination,
+        moved,
+        turns: &turns,
+        shell: Some((cwd, AtomicIsize::new(SHELL as isize))),
+        held: None,
+    };
+    let mut found = Inside {
+        code: 1,
+        bytes: Vec::new(),
+        errors: Vec::new(),
+        early: false,
+    };
+    let (mut lines, mut shown, mut room) = (false, 0, crate::folders::TOTAL_LIMIT);
+    let flow = stream(
+        rest,
+        &turns,
+        |folder| {
+            let place = search.place(&folder.0);
+            let list = (search.spend(0)).and_then(|()| list(&place, &folder, &request, false));
+            list.unwrap_or_else(|| List {
+                files: vec![(folder.0.clone(), false)],
+                folders: Vec::new(),
+            })
+        },
+        |(path, file), buf| match file {
+            true => search.file(path, buf, FILE_LIMIT),
+            false => None,
+        },
+        |found| found.as_ref().map_or(1, Vec::capacity),
+        |next| {
+            let start = found.bytes.len();
+            let size = match next {
+                // The next answer takes a while.
+                None => return ControlFlow::Continue(()),
+                Some((_, Some(bytes))) if bytes.is_empty() => return ControlFlow::Continue(()),
+                Some(((path, _), Some(bytes))) => {
+                    let note = || {
+                        let path = path.as_os_str().as_encoded_bytes();
+                        [b"Binary file ", path, b" matches\n"].concat()
+                    };
+                    if context && bytes != note() && std::mem::replace(&mut lines, true) {
+                        found.bytes.extend_from_slice(SEPARATOR);
+                    }
+                    found.bytes.extend_from_slice(&bytes);
+                    found.code &= 2;
+                    found.bytes.len() - start
+                }
+                Some(((path, _), None)) => {
+                    let place = search.place(&path);
+                    let Some(row) = refusal(&path, &place) else {
+                        return ControlFlow::Break(());
+                    };
+                    // What it cannot look at counts as a file.
+                    let unseen = fs::symlink_metadata(place).is_err();
+                    if unseen && !request.wants_file(path.as_os_str().as_encoded_bytes()) {
+                        return ControlFlow::Continue(());
+                    }
+                    found.code = 2;
+                    let size = row.len();
+                    if !request.silent {
+                        found.errors.push((start, row));
+                    }
+                    size
+                }
+            };
+            let Some(left) = room.checked_sub(size) else {
+                return ControlFlow::Break(());
+            };
+            room = left;
+            let full = &found.bytes[shown..found.bytes.len() / block * block];
+            let new = memrchr(b'\n', full).map_or(0, |at| at + 1);
+            found.early = new > 0 && enough.is_some_and(|enough| enough(&full[..new]));
+            shown += new;
+            match found.early {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        },
+    );
+    if found.early && !request.silent {
+        // Nobody would hear of these any more.
+        for row in missing.into_iter().rev() {
+            if found.errors.iter().all(|(_, said)| *said != row) {
+                found.errors.push((found.bytes.len(), row));
+            }
+        }
+    }
+    (flow.is_continue() || found.early).then_some(found)
 }
