@@ -4,9 +4,9 @@
 #[path = "ignored.rs"]
 mod ignored;
 use super::*;
-use crate::crowd::{Files, SMALL, THREADS, Turns};
+use crate::crowd::{SMALL, THREADS, Turns};
 use serde_json::json;
-use std::{ops::ControlFlow, process::Command, sync::Arc};
+use std::{process::Command, sync::Arc};
 
 const MAX_FILE: u64 = 2 << 20;
 // /usr/bin/git only looks up one of these, which takes longer than the listing.
@@ -833,14 +833,16 @@ pub(super) fn many(
         state.machine = Some((keys.iter().map(|k| k.to_string()).collect(), machine));
     }
     let machine = &state.machine.as_ref().unwrap().1;
-    let search = |path: &&PathBuf, data: &mut Vec<u8>| -> io::Result<Result<Vec<u8>, _>> {
-        let reason = read(path, data)?;
-        turns.note(data.len());
-        if let Some(reason) = reason.or_else(|| excluded(data)) {
-            return Ok(Err(reason));
-        }
+    let paths = &listing.paths;
+    type Found = io::Result<Result<Vec<u8>, &'static str>>;
+    let weight = |found: &Found| {
+        found
+            .as_ref()
+            .map_or(1, |found| found.as_ref().map_or(1, Vec::capacity))
+    };
+    let search = |path: &Path, data: &[u8]| -> Found {
         let mut bytes = Vec::new();
-        if machine.is_match(&*data) {
+        if machine.is_match(data) {
             let doc = Document {
                 path: path.to_path_buf(),
                 data: data.to_vec(),
@@ -867,26 +869,26 @@ pub(super) fn many(
             _ => Ok(()),
         }
     };
-    let mut files = Files::new();
-    for path in &listing.paths {
-        files.push(path);
-    }
-    let end = files.read(
+    warm::each(
+        paths.len(),
         &turns,
-        search,
-        |found| {
-            found
-                .as_ref()
-                .map_or(1, |found| found.as_ref().map_or(1, Vec::capacity))
+        // What a symbol query of this session has kept of an unchanged file.
+        |i| {
+            let found = search(&paths[i], state.sources.bytes(&paths[i])?);
+            let size = weight(&found);
+            Some((found, size))
         },
-        |i, found| {
-            let done = found.map_or(Ok(()), |found| show(files.all[i], found?));
-            done.map_or_else(ControlFlow::Break, ControlFlow::Continue)
+        |i, data| {
+            let reason = read(&paths[i], data)?;
+            turns.note(data.len());
+            match reason.or_else(|| excluded(data)) {
+                Some(reason) => Ok(Err(reason)),
+                None => search(&paths[i], data),
+            }
         },
-    );
-    if let ControlFlow::Break(e) = end {
-        return Err(e);
-    }
+        weight,
+        |i, found| show(&paths[i], found?),
+    )?;
     if !skipped.is_empty() {
         let counts: Vec<_> = skipped
             .iter()

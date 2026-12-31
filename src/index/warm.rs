@@ -185,6 +185,12 @@ pub(super) fn each<R: Send>(
 }
 
 impl<T: Default + Send> Memo<T> {
+    /// The contents of a file that is as it was when they were read.
+    pub(super) fn bytes(&self, path: &Path) -> Option<&[u8]> {
+        let row = self.files.get(path)?;
+        (row.stamp.is_some() && Stamp::of(path) == row.stamp).then_some(&row.bytes)
+    }
+
     pub(super) fn scan(
         &mut self,
         root: &str,
@@ -310,6 +316,8 @@ fn only_changed_files_are_searched_again() {
     assert_eq!(scan("b"), (65, 0));
     // Only the new file has to be opened.
     fs::write(&paths[5], "fn third() {}\n").unwrap();
+    assert_eq!(memo.bytes(&paths[4]), Some(&b"fn first() {}\n"[..]));
+    assert_eq!(memo.bytes(&paths[5]), None);
     let mut opens = |path: &&PathBuf| {
         let old = &mut memo.files.remove(*path);
         known(path, old, None, &|_, _| unreachable!()).is_none()
