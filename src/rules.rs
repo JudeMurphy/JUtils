@@ -10,6 +10,9 @@ use std::{
 
 /// ripgrep reads a larger ignore file itself, line by line.
 const LARGEST: u64 = 1 << 20;
+/// A checkout can bring any number of rules, also in folders inside each other. With more work for
+/// one path than this ripgrep is faster.
+const MOST: usize = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -180,13 +183,16 @@ struct Rule {
     skip: bool,
 }
 
+/// The last rule for everything and the last one for folders.
+type Last = [Option<usize>; 2];
+
 /// One ignore file or all `-g` options. The last rule that fits decides.
 #[derive(Debug, Default)]
 pub(crate) struct Rules {
     rules: Vec<Rule>,
     /// Rules for one name or one extension, found without trying each.
-    names: HashMap<Vec<u8>, Vec<usize>>,
-    ends: HashMap<Vec<u8>, Vec<usize>>,
+    names: HashMap<Vec<u8>, Last>,
+    ends: HashMap<Vec<u8>, Last>,
     others: Vec<usize>,
 }
 
@@ -235,9 +241,9 @@ impl Rules {
             let plain = |text: &[u8]| !text.iter().any(|b| b"*?[\\".contains(b));
             let end = text.strip_prefix(b"*.").filter(|e| !e.contains(&b'.'));
             if name && plain(text) {
-                self.names.entry(text.clone()).or_default().push(index);
+                self.names.entry(text.clone()).or_default()[usize::from(folder)] = Some(index);
             } else if let Some(end) = end.filter(|end| name && plain(end)) {
-                self.ends.entry(end.to_vec()).or_default().push(index);
+                self.ends.entry(end.to_vec()).or_default()[usize::from(folder)] = Some(index);
             } else if self.others.last() != Some(&index) {
                 debug_assert!(!glob.is_empty());
                 self.others.push(index);
@@ -261,13 +267,16 @@ impl Rules {
         Some(())
     }
 
-    /// More work for each path than ripgrep has, which joins all rules to one search. A checkout
-    /// can bring any number of them.
-    fn many(&self) -> bool {
-        let star = |token: &&Token| matches!(token, Token::Star | Token::Before);
+    /// What each path costs here. ripgrep joins all rules of a file to one search.
+    fn work(&self) -> usize {
+        let more = |token: &Token| match token {
+            Token::Star | Token::Before => 1,
+            Token::Class(_, set) => set.len(),
+            _ => 0,
+        };
         let globs = self.others.iter().flat_map(|&i| &self.rules[i].globs);
-        let work = globs.map(|glob| 1 + glob.iter().filter(star).count());
-        work.sum::<usize>() > 1000
+        let work = globs.map(|glob| 1 + glob.iter().map(more).sum::<usize>());
+        usize::from(!self.rules.is_empty()) + work.sum::<usize>()
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -283,7 +292,7 @@ impl Rules {
         for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
             rules.add(line)?;
         }
-        (!rules.many()).then_some(rules)
+        (rules.work() <= MOST).then_some(rules)
     }
 
     /// `path` is relative to the place of the rules. True leaves it out, false takes it.
@@ -293,9 +302,9 @@ impl Rules {
         }
         let name = memchr::memrchr(b'/', path).map_or(path, |i| &path[i + 1..]);
         let end = memchr::memrchr(b'.', name).map(|i| &name[i + 1..]);
-        let last = |list: Option<&Vec<usize>>| {
-            let fit = |&&i: &&usize| folder || !self.rules[i].folder;
-            list.and_then(|list| list.iter().rev().find(fit).copied())
+        let last = |rules: Option<&Last>| {
+            let [all, folders] = *rules?;
+            if folder { all.max(folders) } else { all }
         };
         let known = last(self.names.get(name)).max(last(end.and_then(|end| self.ends.get(end))));
         let mut others = self.others.iter().rev().copied();
@@ -330,6 +339,8 @@ pub(crate) struct Level {
     repository: bool,
     /// This folder or one above it holds a repository.
     any: bool,
+    /// Of all these rules for one path.
+    work: usize,
 }
 
 pub(crate) const FILES: [&str; 3] = [".rgignore", ".ignore", ".gitignore"];
@@ -385,13 +396,18 @@ impl Level {
             files[3] = Rules::read(&path.join(".git/info/exclude"))?;
         }
         let any = repository || above.as_ref().is_some_and(|above| above.any);
-        Some(Arc::new(Self {
-            above,
-            start,
-            files,
-            repository,
-            any,
-        }))
+        let mut work = above.as_ref().map_or(0, |above| above.work);
+        work += files.iter().map(Rules::work).sum::<usize>();
+        (work <= MOST).then(|| {
+            Arc::new(Self {
+                above,
+                start,
+                files,
+                repository,
+                any,
+                work,
+            })
+        })
     }
 }
 
@@ -554,13 +570,46 @@ fn an_ignore_file_that_would_slow_down_every_path_is_left_to_ripgrep() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rules");
     for (text, known) in [
-        ("*a*b\n/c/d\n".repeat(250), true),
+        ("*a*b\n/c/d\n".repeat(249), true),
         ("*a*b\n".repeat(400), false),
-        ("/a/b\n".repeat(1001), false),
+        ("/a/b\n".repeat(1000), false),
+        ("[a-c]x\n".repeat(499), true),
+        ("[a-c]x\n".repeat(500), false),
         ("*.a\nb\n".repeat(5000), true),
         ("#".repeat(LARGEST as usize), false),
     ] {
         fs::write(&path, &text).unwrap();
         assert_eq!(Rules::read(&path).is_some(), known, "{:.20}", text);
+    }
+    // Folders inside each other count together.
+    let mut level = None;
+    let mut place = dir.path().to_owned();
+    for depth in 1..=9 {
+        place.push("in");
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join(".gitignore"), "*a*b\n".repeat(40)).unwrap();
+        let mut has = Present::default();
+        has.note(b".gitignore");
+        level = Level::below(level, &place.join(""), has);
+        assert_eq!(level.is_some(), depth < 9, "{depth}");
+    }
+}
+
+#[test]
+fn the_last_rule_for_a_name_decides() {
+    for (text, file, folder) in [
+        ("a\n!a/\n", Some(true), Some(false)),
+        ("!a/\na\n", Some(true), Some(true)),
+        ("a/\n!a\n", Some(false), Some(false)),
+        ("a/\n", None, Some(true)),
+        ("*.x/\n!*.x\n*.x/\n", Some(false), Some(true)),
+        ("*.x\na.x/\n!a.x/\n", Some(true), Some(false)),
+        ("a\n!?/\n", Some(true), Some(false)),
+    ] {
+        let mut rules = Rules::default();
+        text.lines().for_each(|line| rules.add(line).unwrap());
+        let name: &[u8] = if text.contains(".x") { b"b/a.x" } else { b"b/a" };
+        assert_eq!(rules.judge(name, false), file, "{text}");
+        assert_eq!(rules.judge(name, true), folder, "{text}");
     }
 }
