@@ -1048,7 +1048,7 @@ fn a_search_without_a_reader_ends_with_the_code_of_ripgrep() {
 }
 
 #[test]
-fn rg_list_leaves_shared_stdin_at_the_first_matching_chunk() {
+fn rg_leaves_shared_stdin_at_the_chunk_with_its_last_match() {
     use std::io::{Seek, SeekFrom};
 
     let Some(rg) = ripgrep() else { return };
@@ -1057,13 +1057,13 @@ fn rg_list_leaves_shared_stdin_at_the_first_matching_chunk() {
     let mut data = vec![b'a'; 262_145];
     data[..12].copy_from_slice(b"prefix\n(Y)\n\n");
     fs::write(&path, &data).unwrap();
-    for start in [0, 7] {
+    for (start, flag) in [(0, "-Nl"), (7, "-Nl"), (0, "-Nm1"), (7, "-Nm1")] {
         let run = |program: &str, prefix: &[&str]| {
             let mut file = fs::File::open(&path).unwrap();
             file.seek(SeekFrom::Start(start)).unwrap();
             let result = Command::new(program)
                 .args(prefix)
-                .args(["-Nl", "-i", r"\(y\)"])
+                .args([flag, "-i", r"\(y\)"])
                 .env_clear()
                 .env("PATH", Path::new(&rg).parent().unwrap())
                 .env("HOME", dir.path())

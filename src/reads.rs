@@ -806,6 +806,11 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
     );
     assert_eq!(filter(&["grep", "a"], b"a\0b\n", false), None);
     assert_eq!(filter(&["grep", "-q", "a"], &long, false), None);
+    // These leave before the end of a long text, which ends the command before them.
+    for flag in ["-m1", "-l"] {
+        assert!(filter(&["rg", flag, "a"], &long[..4], false).is_some());
+        assert_eq!(filter(&["rg", flag, "a"], &long, false), None, "{flag}");
+    }
 }
 
 #[cfg(test)]

@@ -1459,13 +1459,17 @@ pub(crate) fn run_in(
     out: &mut impl Write,
 ) -> Outcome {
     let mut ask = Ask::new(args)?;
-    if input.is_some() && (!ask.paths.is_empty() || ask.files) {
+    // With these ripgrep leaves the rest of its input to the next reader. If nobody else reads, the
+    // command before it ends with SIGPIPE, and a shell has to know that.
+    let early = ask.list || ask.most.is_some();
+    let cut = |text: &[u8]| crate::EMBEDDED && early && text.len() >= 4096;
+    if input.is_some_and(|text| cut(text) || !ask.paths.is_empty() || ask.files) {
         return None;
     }
     let globs = std::mem::take(&mut ask.globs);
     let piped = ask.paths.is_empty() && (!quiet || input.is_some()) && !ask.files;
-    // rg -l may leave data for the next reader. Never drain inherited stdin first.
-    if piped && input.is_none() && (ask.list || shell.is_some()) {
+    // Never drain inherited stdin first.
+    if piped && input.is_none() && (early || shell.is_some()) {
         return None;
     }
     let roots = if piped {
