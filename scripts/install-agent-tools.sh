@@ -71,10 +71,12 @@ fi
 
 # The release installer pins and verifies both commands and the JCore library.
 (cd "$base/JUtils" && rustup target add aarch64-apple-darwin x86_64-apple-darwin && ./scripts/release.sh)
-(cd "$base/JBash" && CARGO_TARGET_DIR=target cargo build --release --locked)
+(cd "$base/JBash" && CARGO_TARGET_DIR=target cargo build --release --locked && rm -f target/jbash &&
+    cp target/release/jbash target/jbash &&
+    codesign --force --sign - --timestamp=none --identifier local.jbash --entitlements scripts/dyld-ro.plist target/jbash)
 (cd "$base/JTerm" && rustup target add aarch64-apple-darwin x86_64-apple-darwin && make agent jobs)
 (cd "$base/JUtils" && ./dist/install)
-for src in "$base/JBash/target/release/jbash" "$base/JTerm/.build/jterm-jobs" "$base/JTerm/.build/jterm-exec"; do
+for src in "$base/JBash/target/jbash" "$base/JTerm/.build/jterm-jobs" "$base/JTerm/.build/jterm-exec"; do
     dest="$bin/${src##*/}"
     [ ! -d "$dest" ] || fail "Unexpected directory at $dest"
     [ "$src" -ef "$dest" ] || /usr/bin/install -SC -m 700 "$src" "$dest"

@@ -16,9 +16,10 @@ fn agent_install_includes_jcore_and_preserves_existing_skills() {
     let bin = home.join(".local/bin");
     let base = home.join(".local/share/jude-tools");
     let tools = home.join("tools");
-    for name in ["cargo", "rustup", "make", "xcode-select", "codesign"] {
+    for name in ["cargo", "rustup", "make", "xcode-select"] {
         program(&tools.join(name), "exit 0");
     }
+    program(&tools.join("codesign"), r#"echo "$*" >> "$HOME/signed""#);
     program(
         &tools.join("id"),
         r#"case "$1" in
@@ -85,6 +86,11 @@ echo library > "$HOME/.local/lib/libjcore.dylib""#,
             "JCore missing"
         );
         assert!(!home.join("git-writes").exists(), "unexpected Git update");
+        let signed = fs::read_to_string(home.join("signed")).unwrap();
+        assert!(
+            signed.contains("--entitlements scripts/dyld-ro.plist target/jbash"),
+            "JBash without read-only loader memory: {signed}"
+        );
         for name in [
             "jbash",
             "jutils",
