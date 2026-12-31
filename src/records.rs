@@ -413,7 +413,7 @@ pub(crate) fn ordered(
     if unique {
         let mut lines = Vec::with_capacity(count + 1);
         lines.extend(runs(data).map(|(row, _)| body(row)));
-        lines.sort_unstable();
+        arrange(&mut lines, |line| line);
         lines.dedup();
         return Some(write_lines(lines.into_iter(), out));
     }
@@ -421,7 +421,7 @@ pub(crate) fn ordered(
     let sample: Vec<_> = split(data).map(body).take(129).collect();
     if sample.windows(2).filter(|p| p[0] == p[1]).count() >= 32 {
         let mut runs: Vec<_> = runs(data).map(|(row, n)| (body(row), n)).collect();
-        runs.sort_unstable_by_key(|r| r.0);
+        arrange(&mut runs, |run| run.0);
         if reverse {
             runs.reverse();
         }
@@ -433,11 +433,70 @@ pub(crate) fn ordered(
     } else {
         let mut lines = Vec::with_capacity(count + 1);
         lines.extend(split(data).map(body));
-        lines.sort_unstable();
+        arrange(&mut lines, |line| line);
         if reverse {
             lines.reverse();
         }
         Some(write_lines(lines.into_iter(), out))
+    }
+}
+
+/// Sort lines by their bytes. The first ones after a common start decide most comparisons
+/// without a visit to the text.
+fn arrange<'a, T>(rows: &mut Vec<T>, line: impl Fn(&T) -> &'a [u8]) {
+    let Some(first) = rows.first().map(&line) else {
+        return;
+    };
+    if rows.is_sorted_by_key(&line) {
+        return;
+    }
+    // Short lines are compared as fast as their keys.
+    if first.len() < 16 {
+        rows.sort_unstable_by(|a, b| line(a).cmp(line(b)));
+        return;
+    }
+    let same = rows.iter().fold(first.len(), |same, row| {
+        let pairs = first[..same].iter().zip(line(row));
+        pairs.take_while(|(a, b)| a == b).count()
+    });
+    let key = |row: &T| crate::sorted::prefix(&line(row)[same..], None);
+    let mut keyed: Vec<_> = rows.drain(..).map(|row| (key(&row), row)).collect();
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| line(&a.1).cmp(line(&b.1))));
+    rows.extend(keyed.into_iter().map(|(_, row)| row));
+}
+
+#[test]
+fn arranged_lines_follow_their_bytes() {
+    let mut seed = 3u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % n
+    };
+    for start in [
+        "",
+        "a",
+        "2026-12-30T07:0",
+        "a common start of forty bytes and more..",
+    ] {
+        for count in [0, 1, 2, 3, 40, 900] {
+            let mut lines = vec![start.as_bytes().to_vec(); count];
+            for line in &mut lines {
+                for _ in 0..random(20) {
+                    line.push([0, 1, b'a', b'b', 0xff][random(5)]);
+                }
+            }
+            // The first two lines have more in common than all of them.
+            if count > 1 {
+                lines[1] = lines[0].clone();
+            }
+            let mut want: Vec<_> = lines.iter().map(Vec::as_slice).collect();
+            let mut got = want.clone();
+            want.sort();
+            arrange(&mut got, |line| line);
+            assert_eq!(got, want, "{start:?} {count}");
+        }
     }
 }
 

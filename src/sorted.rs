@@ -23,7 +23,7 @@ struct Row<'a> {
     copies: usize,
 }
 
-fn prefix(key: &[u8], ranks: Option<&Ranks>) -> (u64, u64) {
+pub(crate) fn prefix(key: &[u8], ranks: Option<&Ranks>) -> (u64, u64) {
     if let Some(ranks) = ranks {
         return (
             ranks.prefix(key),
