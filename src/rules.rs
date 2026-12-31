@@ -10,9 +10,9 @@ use std::{
 
 /// ripgrep reads a larger ignore file itself, line by line.
 const LARGEST: u64 = 1 << 20;
-/// A checkout can bring any number of rules, also in folders inside each other. With more work for
-/// one path than this ripgrep is faster.
-const MOST: usize = 1000;
+/// A checkout can bring any number of rules, also in folders inside each other. With more steps for
+/// one path than this ripgrep is faster. The largest real ignore files need a third.
+const MOST: usize = 32_000;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -132,8 +132,76 @@ fn within(set: &[(u8, u8)], b: u8) -> bool {
     set.iter().any(|&(low, high)| low <= b && b <= high)
 }
 
+/// Has each token its byte?
+fn same(tokens: &[Token], text: &[u8]) -> bool {
+    let fits = |(token, &b): (&Token, &u8)| match token {
+        Token::Byte(want) => b == *want,
+        Token::Class(not, set) => within(set, b) != *not,
+        Token::Any => b != b'/',
+        _ => false,
+    };
+    tokens.len() == text.len() && tokens.iter().zip(text).all(fits)
+}
+
+#[derive(Debug)]
+enum Glob {
+    Plain(Vec<Token>),
+    /// What is in front of the only star and what is behind it.
+    Star(Vec<Token>, Vec<Token>),
+    Other(Vec<Token>),
+}
+
+impl Glob {
+    fn new(mut all: Vec<Token>) -> Self {
+        let star = |&i: &usize| matches!(all[i], Token::Star | Token::Before | Token::Behind);
+        let mut stars = (0..all.len()).filter(star);
+        match (stars.next(), stars.next()) {
+            (None, _) => Self::Plain(all),
+            (Some(i), None) if all[i] == Token::Star => {
+                let tail = all.split_off(i + 1);
+                all.pop();
+                Self::Star(all, tail)
+            }
+            _ => Self::Other(all),
+        }
+    }
+
+    fn fits(&self, text: &[u8]) -> bool {
+        match self {
+            Self::Plain(all) => same(all, text),
+            Self::Star(head, tail) => {
+                let end = text.len().checked_sub(tail.len());
+                end.is_some_and(|end| {
+                    end >= head.len()
+                        && same(tail, &text[end..])
+                        && same(head, &text[..head.len()])
+                        && !text[head.len()..end].contains(&b'/')
+                })
+            }
+            Self::Other(all) => follow(all, text),
+        }
+    }
+
+    /// Steps for one path at most.
+    fn work(&self) -> usize {
+        let steps = |tokens: &[Token]| {
+            let step = |token: &Token| match token {
+                Token::Class(_, set) => set.len(),
+                _ => 1,
+            };
+            tokens.iter().map(step).sum::<usize>()
+        };
+        1 + match self {
+            Self::Plain(all) => steps(all),
+            Self::Star(head, tail) => steps(head) + steps(tail),
+            // Every byte of a path can meet all of them.
+            Self::Other(all) => 64 * steps(all),
+        }
+    }
+}
+
 /// Follows every way through the glob at once, so many stars cost no more time than one.
-fn fits(glob: &[Token], text: &[u8]) -> bool {
+fn follow(glob: &[Token], text: &[u8]) -> bool {
     // Bit i: the text so far fits the first i tokens.
     let mut now = 1u128;
     let mut start = true;
@@ -176,7 +244,7 @@ fn fits(glob: &[Token], text: &[u8]) -> bool {
 
 #[derive(Debug)]
 struct Rule {
-    globs: Vec<Vec<Token>>,
+    globs: Vec<Glob>,
     /// The globs are meant for the name alone.
     name: bool,
     folder: bool,
@@ -259,7 +327,7 @@ impl Rules {
             }
         }
         self.rules.push(Rule {
-            globs,
+            globs: globs.into_iter().map(Glob::new).collect(),
             name,
             folder,
             skip,
@@ -269,14 +337,8 @@ impl Rules {
 
     /// What each path costs here. ripgrep joins all rules of a file to one search.
     fn work(&self) -> usize {
-        let more = |token: &Token| match token {
-            Token::Star | Token::Before => 1,
-            Token::Class(_, set) => set.len(),
-            _ => 0,
-        };
         let globs = self.others.iter().flat_map(|&i| &self.rules[i].globs);
-        let work = globs.map(|glob| 1 + glob.iter().map(more).sum::<usize>());
-        usize::from(!self.rules.is_empty()) + work.sum::<usize>()
+        64 * usize::from(!self.rules.is_empty()) + globs.map(Glob::work).sum::<usize>()
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -314,7 +376,7 @@ impl Rules {
             .find(|&i| {
                 let rule = &self.rules[i];
                 let text = if rule.name { name } else { path };
-                (folder || !rule.folder) && rule.globs.iter().any(|glob| fits(glob, text))
+                (folder || !rule.folder) && rule.globs.iter().any(|glob| glob.fits(text))
             });
         found.or(known).map(|i| self.rules[i].skip)
     }
@@ -558,8 +620,34 @@ fn globs_fit_whole_paths_at_their_edges() {
         (&long, &long[1..], false),
     ] {
         let tokens = tokens(glob.as_bytes()).unwrap();
-        assert_eq!(fits(&tokens, path.as_bytes()), want, "{glob} {path}");
+        assert_eq!(follow(&tokens, path.as_bytes()), want, "{glob} {path}");
+        let glob = Glob::new(tokens);
+        assert_eq!(glob.fits(path.as_bytes()), want, "{glob:?} {path}");
     }
+    // Both ways to look at a glob with one star or none give the same answer.
+    let mut seed = 7u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % n
+    };
+    let (mut yes, mut no) = (0, 0);
+    for _ in 0..20_000 {
+        let parts = ["a", "b", "/", "?", "*", "[ab]", "[!a]"];
+        let glob: String = (0..random(6)).map(|_| parts[random(7)]).collect();
+        let text: Vec<u8> = (0..random(7)).map(|_| b"ab/"[random(3)]).collect();
+        let Some(tokens) = tokens(glob.as_bytes()) else {
+            continue;
+        };
+        let want = follow(&tokens, &text);
+        let own = Glob::new(tokens);
+        assert_eq!(own.fits(&text), want, "{glob} {text:?}");
+        if !matches!(own, Glob::Other(_)) {
+            (yes, no) = (yes + usize::from(want), no + usize::from(!want));
+        }
+    }
+    assert!(yes > 1000 && no > 1000, "{yes} {no}");
     // Longer globs are left to ripgrep.
     assert_eq!(tokens(&[b'a'; 127]), None);
     assert_eq!(tokens(&[b'?'; 100_000]), None);
@@ -570,11 +658,16 @@ fn an_ignore_file_that_would_slow_down_every_path_is_left_to_ripgrep() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rules");
     for (text, known) in [
-        ("*a*b\n/c/d\n".repeat(249), true),
-        ("*a*b\n".repeat(400), false),
-        ("/a/b\n".repeat(1000), false),
-        ("[a-c]x\n".repeat(499), true),
-        ("[a-c]x\n".repeat(500), false),
+        // A glob with two stars and two letters takes 257 steps, a path of five letters 6.
+        ("*a*b\n/ab/cd\n".repeat(120), true),
+        ("*a*b\n".repeat(125), false),
+        ("/ab/cd\n".repeat(5400), false),
+        // Letters behind a star count, for all of them can fit to the last one.
+        (format!("*{}bc\n", "a".repeat(119)).repeat(250), true),
+        (format!("*{}bc\n", "a".repeat(119)).repeat(270), false),
+        // Each part of a class is a step of its own.
+        (format!("[{}]x\n", "a-c".repeat(100)).repeat(300), true),
+        (format!("[{}]x\n", "a-c".repeat(100)).repeat(320), false),
         ("*.a\nb\n".repeat(5000), true),
         ("#".repeat(LARGEST as usize), false),
     ] {
@@ -587,7 +680,7 @@ fn an_ignore_file_that_would_slow_down_every_path_is_left_to_ripgrep() {
     for depth in 1..=9 {
         place.push("in");
         fs::create_dir(&place).unwrap();
-        fs::write(place.join(".gitignore"), "*a*b\n".repeat(40)).unwrap();
+        fs::write(place.join(".gitignore"), "*a*b\n".repeat(15)).unwrap();
         let mut has = Present::default();
         has.note(b".gitignore");
         level = Level::below(level, &place.join(""), has);
