@@ -12,7 +12,7 @@ use crate::lines::{Bounds, Expressions, Lines, Syntax};
 use crate::named::{Output, choose};
 use crate::records::verified_utf8_locale;
 use crate::tree::{Matcher, Request};
-use memchr::{memchr, memmem};
+use memchr::{memchr, memchr_iter, memmem};
 use std::io::Write;
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +25,9 @@ const TOTAL: usize = 32 << 20;
 const PACKED: u32 = 32 << 10;
 /// With fewer files the look at their folders is not worth it.
 const MANY: usize = 64;
+/// `head` often has its lines from so many files. The parts behind them are `STEP` times as long.
+const FIRST: usize = 512;
+const STEP: usize = 8;
 /// PCRE takes these two for a `k` and an `s` when the case does not count.
 const ALIKE: [(&str, &str); 2] = [("\u{212a}", "k"), ("\u{17f}", "s")];
 
@@ -503,6 +506,24 @@ struct Hit {
 /// The files with a hit by their row in the index.
 type Hits = Vec<(u32, Hit)>;
 
+/// The answer as far as it is known, in the order of the index.
+#[derive(Default)]
+struct Found {
+    parts: Parts,
+    size: usize,
+    lines: usize,
+}
+
+impl Found {
+    /// None when it gets too long.
+    fn add(&mut self, row: u32, text: Vec<u8>) -> Option<()> {
+        self.size += text.len();
+        self.lines += memchr_iter(b'\n', &text).count();
+        self.parts.push((row, text));
+        (self.size <= TOTAL).then_some(())
+    }
+}
+
 /// What the rows stand for.
 enum Rows<'a> {
     Tracked(&'a Entries<'a>),
@@ -519,6 +540,8 @@ struct Search<'a> {
     from: &'a str,
     /// The file that this program writes, with its device.
     target: Option<(u64, u64)>,
+    /// The reader takes no more lines than this.
+    enough: usize,
     turns: Turns,
 }
 
@@ -647,76 +670,83 @@ impl Search<'_> {
             hits.extend(part.0);
             left.extend(part.1);
         }
+        hits.sort_unstable_by_key(|hit| hit.0);
         left.sort_unstable();
         Some((hits, left))
     }
 
-    /// Whether there was a hit, and the answer.
-    fn run(&self, rows: Vec<u32>, hits: Hits, mut attributes: Attributes) -> Option<(bool, Parts)> {
-        let mut files = Files::new();
-        rows.into_iter().for_each(|row| files.push(row));
+    /// Whether nobody needs more than this.
+    fn done(&self, found: &Found) -> bool {
+        found.lines >= self.enough || self.ask.show == Show::Nothing && !found.parts.is_empty()
+    }
+
+    /// Adds these hits until that is all that anybody needs. The attributes of a file can say
+    /// that it is binary.
+    fn add(&self, hits: Hits, attributes: &mut Attributes, found: &mut Found) -> Option<()> {
         let ask = self.ask;
-        let (mut found, mut parts, mut size) = (false, Parts::new(), 0);
-        let mut take = |row: u32,
-                        Hit {
-                            mut binary,
-                            mut text,
-                        }: Hit| {
+        for (row, Hit { mut binary, mut text }) in hits {
+            if self.done(found) {
+                break;
+            }
             if ask.show == Show::Lines || ask.text_only {
-                let Some(said) = attributes.of(self.path(row)) else {
-                    return ControlFlow::Break(false);
-                };
-                match said.text() {
-                    Some(true) if binary => return ControlFlow::Break(false),
+                match attributes.of(self.path(row))?.text() {
+                    Some(true) if binary => return None,
                     Some(false) if !binary => {
                         binary = true;
                         if ask.show == Show::Lines {
-                            match self.binary(&self.name(row)) {
-                                Some(line) => text = line,
-                                None => return ControlFlow::Break(false),
-                            }
+                            text = self.binary(&self.name(row))?;
                         }
                     }
                     _ => {}
                 }
                 if binary && ask.text_only {
-                    return ControlFlow::Continue(());
+                    continue;
                 }
             }
-            found = true;
-            size += text.len();
-            parts.push((row, text));
-            if ask.show == Show::Nothing || size > TOTAL {
-                return ControlFlow::Break(size <= TOTAL);
-            }
-            ControlFlow::Continue(())
-        };
-        let known = hits.into_iter().try_for_each(|(row, hit)| take(row, hit));
-        let mut read = || {
-            files.read(
-                &self.turns,
-                |&row, buf| self.file(row, buf),
-                |hit| match hit {
-                    Some(None) => 0,
-                    Some(Some(hit)) => hit.text.len() + 1,
-                    None => 1,
-                },
-                |i, hit| match hit {
-                    None | Some(Some(None)) => ControlFlow::Continue(()),
-                    Some(None) => ControlFlow::Break(false),
-                    Some(Some(Some(hit))) => take(files.all[i], hit),
-                },
-            )
-        };
-        let flow = match known {
-            ControlFlow::Continue(()) => read(),
-            done => done,
-        };
-        if flow == ControlFlow::Break(false) {
-            return None;
+            found.add(row, text)?;
         }
-        parts.sort_by_key(|part| part.0);
-        Some((found, parts))
+        Some(())
+    }
+
+    /// Reads these files and puts what they have between the lines that are known.
+    fn run(&self, rows: &[u32], known: Found, attributes: &mut Attributes) -> Option<Found> {
+        let mut files = Files::new();
+        rows.iter().for_each(|&row| files.push(row));
+        let (mut known, mut found) = (known.parts.into_iter().peekable(), Found::default());
+        // There is nothing else to come in front of `row`.
+        let mut give = |row: u32, hit: Option<Hit>| {
+            let all = || {
+                while !self.done(&found)
+                    && let Some((row, text)) = known.next_if(|part| part.0 < row)
+                {
+                    found.add(row, text)?;
+                }
+                self.add(hit.map(|hit| (row, hit)).into_iter().collect(), attributes, &mut found)
+            };
+            let sure = all().is_some();
+            match sure && !self.done(&found) {
+                true => ControlFlow::Continue(()),
+                false => ControlFlow::Break(sure),
+            }
+        };
+        let mut flow = files.read(
+            &self.turns,
+            |&row, buf| self.file(row, buf),
+            |hit| match hit {
+                Some(None) => 0,
+                Some(Some(hit)) => hit.text.len() + 1,
+                None => 1,
+            },
+            |i, hit| match hit {
+                Some(None) => ControlFlow::Break(false),
+                Some(Some(hit)) => give(files.all[i], hit),
+                None => give(files.all[i], None),
+            },
+        );
+        if flow.is_continue() {
+            flow = give(u32::MAX, None);
+        }
+        (flow != ControlFlow::Break(false)).then_some(found)
     }
 }
 
@@ -771,7 +801,12 @@ impl<'a> Start<'a> {
         })
     }
 
-    fn search<'b>(&'b self, rows: Rows<'b>, target: Option<(u64, u64)>) -> Option<Search<'b>> {
+    fn search<'b>(
+        &'b self,
+        rows: Rows<'b>,
+        target: Option<(u64, u64)>,
+        enough: usize,
+    ) -> Option<Search<'b>> {
         Some(Search {
             ask: &self.ask,
             find: Find::new(&self.ask, self.utf8)?,
@@ -779,6 +814,7 @@ impl<'a> Start<'a> {
             rows,
             from: &self.from,
             target,
+            enough,
             turns: Turns::new(),
         })
     }
@@ -798,7 +834,7 @@ impl<'a> Start<'a> {
         if files.iter().any(|(path, _)| private(path)) {
             return None;
         }
-        let search = self.search(Rows::Stored(word, &files), None)?;
+        let search = self.search(Rows::Stored(word, &files), None, usize::MAX)?;
         let rows: Vec<_> = (0..files.len() as u32).collect();
         // Behind the first file that only Git can read nothing else counts.
         let stop = AtomicBool::new(false);
@@ -818,11 +854,13 @@ impl<'a> Start<'a> {
         let data = whole(&open(&repo.own.join("index"))??)?;
         let entries = Entries::read(&data)?;
         let _inside = Inside::new(&self.call)?;
-        search.run(Vec::new(), hits, self.call.attributes(&entries)?)
+        let mut found = Found::default();
+        search.add(hits, &mut self.call.attributes(&entries)?, &mut found)?;
+        Some((!found.parts.is_empty(), found.parts))
     }
 
-    /// Searches the files of the working tree.
-    fn tracked(&self) -> Option<(bool, Parts)> {
+    /// Searches the files of the working tree for so many lines at least.
+    fn tracked(&self, enough: usize) -> Option<(bool, Parts)> {
         let Self {
             call, ask, from, ..
         } = self;
@@ -851,7 +889,7 @@ impl<'a> Start<'a> {
         if rows.is_empty() && !hidden.is_empty() {
             return None;
         }
-        let search = self.search(Rows::Tracked(&entries), call.output)?;
+        let search = self.search(Rows::Tracked(&entries), call.output, enough)?;
         let asked = match hidden.is_empty() {
             true => None,
             false => {
@@ -861,57 +899,85 @@ impl<'a> Start<'a> {
         };
         let _inside = Inside::new(&self.call)?;
         let mut attributes = call.attributes(&entries)?;
-        let mut hits = Hits::new();
-        if rows.len() >= MANY {
+        let (mut known, mut left) = (Found::default(), Vec::new());
+        // Whether a folder was looked at, and which files are as Git left them.
+        let mut looked = vec![false; entries.folders.len()];
+        let mut same = vec![true; entries.len()];
+        let mut step = if enough == usize::MAX { rows.len() } else { FIRST };
+        if rows.len() < MANY {
+            left = std::mem::take(&mut rows);
+        }
+        let objects = (!rows.is_empty()).then(|| repo.objects()).flatten();
+        while !rows.is_empty() && !search.done(&known) {
+            let part: Vec<_> = rows.drain(..step.min(rows.len())).collect();
+            step *= STEP;
             let mut wanted = vec![false; entries.len()];
-            rows.iter().for_each(|&row| wanted[row as usize] = true);
+            part.iter().for_each(|&row| wanted[row as usize] = true);
             let wanted = |&row: &u32| wanted[row as usize];
-            let folders: Vec<_> = (0..entries.folders.len())
-                .filter(|&folder| entries.files(folder).iter().any(wanted))
+            let folders: Vec<_> = (0..looked.len())
+                .filter(|&folder| !looked[folder] && entries.files(folder).iter().any(wanted))
                 .collect();
+            folders.iter().for_each(|&folder| looked[folder] = true);
             // Only Git knows what other attributes do with the bytes of a file.
-            let mut known = true;
+            let mut usual = true;
             let first = || {
-                known = folders.iter().all(|&folder| {
+                usual = folders.iter().all(|&folder| {
                     let first = entries.entry(entries.files(folder)[0] as usize);
                     attributes.of(first.path()).is_some()
                 });
-                known.then_some(())
+                usual.then_some(())
             };
-            let same = untouched(&entries, &index, folders.clone(), first);
-            if !known {
+            let now = untouched(&entries, &index, folders.clone(), first);
+            if !usual {
                 return None;
             }
-            if let (Some(same), Some(objects)) = (same, repo.objects()) {
-                // Such a file has the bytes that a pack holds. With another length Git changed them
-                // when it wrote the file.
-                (hits, rows) = search.unpacked(&rows, |row| {
-                    let entry = entries.entry(row as usize);
-                    let small = same[row as usize] && entry.size() <= PACKED;
-                    let (kind, data) = small.then(|| objects.packed(&entry.id())).flatten()?;
-                    (kind == BLOB && data.len() == entry.size() as usize).then_some(data)
-                })?;
-            }
+            let Some((now, objects)) = now.zip(objects.as_ref()) else {
+                left.extend(part);
+                left.append(&mut rows);
+                break;
+            };
+            same.iter_mut().zip(now).for_each(|(same, now)| *same &= now);
+            // Such a file has the bytes that a pack holds. With another length Git changed them
+            // when it wrote the file.
+            let (hits, others) = search.unpacked(&part, |row| {
+                let entry = entries.entry(row as usize);
+                let small = same[row as usize] && entry.size() <= PACKED;
+                let (kind, data) = small.then(|| objects.packed(&entry.id())).flatten()?;
+                (kind == BLOB && data.len() == entry.size() as usize).then_some(data)
+            })?;
+            search.add(hits, &mut attributes, &mut known)?;
+            left.extend(others);
         }
-        let (mut found, mut parts) = search.run(rows, hits, attributes)?;
-        if let Some(asked) = asked
-            && !(found && ask.show == Show::Nothing)
-        {
+        let last = |found: &Found| found.parts.last().map(|part| part.0);
+        if search.done(&known) {
+            let end = last(&known);
+            left.retain(|&row| ask.show != Show::Nothing && Some(row) < end);
+        }
+        let found = search.run(&left, known, &mut attributes)?;
+        // The lines of private files can come behind all that anybody needs.
+        let late = |asked: &Asked| {
+            search.done(&found)
+                && (ask.show == Show::Nothing || last(&found) < Some(asked.files[0].0))
+        };
+        let asked = asked.filter(|asked| !late(asked));
+        let (mut hit, mut parts) = (!found.parts.is_empty(), found.parts);
+        if let Some(asked) = asked {
             let (also, more) = asked.answer()?;
-            found |= also;
+            hit |= also;
             parts.extend(more);
             parts.sort_by_key(|part| part.0);
         }
-        Some((found, parts))
+        Some((hit, parts))
     }
 }
 
-/// The exit code and the answer.
-pub(crate) fn read(args: &[&str]) -> Option<(u8, Vec<u8>)> {
+/// The exit code and the answer. With `enough` the reader takes only so many lines, and what
+/// would come behind them can be missing.
+pub(crate) fn read(args: &[&str], enough: Option<usize>) -> Option<(u8, Vec<u8>)> {
     let start = Start::new(args)?;
     let (found, parts) = match start.ask.commit {
         Some(word) => start.stored(word)?,
-        None => start.tracked()?,
+        None => start.tracked(enough.unwrap_or(usize::MAX))?,
     };
     let between: &[u8] = if start.ask.context() { b"--\n" } else { b"" };
     let answer: Vec<_> = parts.into_iter().map(|part| part.1).collect();

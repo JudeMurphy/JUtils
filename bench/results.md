@@ -238,6 +238,16 @@ JUtils reads the history itself, too. In the JUtils checkout `git log --oneline 
 
 JUtils `10d22f1` was ahead in every round, 21 with 1 agent, 9 with 10 and 5 with 30. `git grep` takes small unchanged files from the pack instead of opening them. [When it may do that](../docs/guide.md#git-routing) is in the guide.
 
+In front of `head`, `git grep` inside JBash now ends when it has the lines that `head` takes. Median milliseconds for `git grep -nE 'A|B' | head -40` in a private checkout with 4,509 tracked files.
+
+| Agents | Before | Now | Bash with Git |
+|---|---:|---:|---:|
+| 1 | 43.6 | **13.9** | 17.5 |
+| 10 | 220.8 | **35.8** | 48.4 |
+| 30 | 506.9 | **80.1** | 117.0 |
+
+These are 31, 11 and 7 shuffled rounds on December 31, 2026, and the new build was ahead in all of them. With `| cut -c1-200 | head -20` one agent took 16.1 ms instead of 48.4, and Bash with Git 14.4, so Git is still ahead there. Beside four endless ripgrep searches the first command took 149 ms instead of 383, and Bash with Git 132.
+
 Some calls got slower. `status -sb` with more than 4,000 commits between the branch and its upstream looks first and then asks Git, with 63 to 80% more instructions than before. `diff --stat` takes 2 to 5% more than in the last build, because it looks at each changed file once more after reading it. Against that build it was a tie in time.
 
 ### Questions in an open session

@@ -92,6 +92,13 @@ Tools: grep cut head tail cat sed ls find wc sort uniq tr awk nl
        pwd basename dirname realpath readlink stat rg diff shasum date comm rev cp mkdir rm ps
 See README.md for supported fast paths and delegated operations.";
 
+/// How many lines the reader of a search takes. JBash says so in the name of this process, where no
+/// program that starts here finds it.
+fn enough() -> Option<usize> {
+    let name = env::args_os().next()?;
+    name.to_str()?.strip_prefix("jutils:")?.parse().ok()
+}
+
 /// Reads of commits, names and files that need no Git. None starts it.
 fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
     #[cfg(target_os = "macos")]
@@ -101,7 +108,7 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
         let answer = if apple {
             None
         } else if history::grep::form(&args).is_some() {
-            history::grep::read(&args)
+            history::grep::read(&args, enough())
         } else if history::difference::form(&args).is_some() {
             history::difference::read(&args, &mut selected)
         } else {

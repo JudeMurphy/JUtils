@@ -105,14 +105,32 @@ impl Place {
     }
 
     fn sandbox_and(&self, at: &Path, args: &[&str], more: &str) -> Command {
+        self.named("jutils", at, args, more)
+    }
+
+    fn named(&self, name: &str, at: &Path, args: &[&str], more: &str) -> Command {
         let exe = env!("CARGO_BIN_EXE_jutils");
         let rules = format!(
             "(version 1)(allow default)(deny file-write* (subpath \"/private/var\"))\
              (deny process-exec*)(allow process-exec* (literal \"{exe}\")){more}"
         );
         let mut command = self.command("/usr/bin/sandbox-exec", at);
-        command.args(["-p", &rules, exe]).args(args);
+        command.args(["-p", &rules]);
+        if name != "jutils" {
+            // Only a shell gives a program another name.
+            command.args(["/bin/bash", "-c", "exec -a \"$0\" \"$@\"", name]);
+        }
+        command.arg(exe).args(args);
         command
+    }
+
+    /// An answer for a reader that takes so many lines. JBash says so in the name of the process.
+    fn first(&self, at: &Path, lines: usize, args: &[&str], more: &str) -> Option<Output> {
+        let more = format!("(allow process-exec* (literal \"/bin/bash\")){more}");
+        let args = [&["git"], args].concat();
+        let mut command = self.named(&format!("jutils:{lines}"), at, &args, &more);
+        let done = command.output().unwrap();
+        (done.status.code() != Some(126)).then_some(done)
     }
 
     fn alone(&self, at: &Path, args: &[&str]) -> Option<Output> {
@@ -209,6 +227,13 @@ impl Place {
 
 fn show(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// What `head` shows of an answer, and its code.
+fn top(output: &Output, lines: usize) -> (Option<i32>, String) {
+    let lines = output.stdout.split_inclusive(|&b| b == b'\n').take(lines);
+    let text = lines.flatten().copied().collect::<Vec<_>>();
+    (output.status.code(), text.escape_ascii().to_string())
 }
 
 /// Sets the time of the last change, also for a link itself.
@@ -1306,6 +1331,92 @@ fn a_search_takes_untouched_files_out_of_packs() {
     std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
 }
 
+/// `head` takes a few lines. Nobody opens the files behind them, and what Git has to say about
+/// those does not count.
+#[test]
+fn a_search_ends_when_its_reader_has_all_lines() {
+    let check = |git: &'static str| {
+        let mut place = Place::new(git);
+        place.extra = vec![("LC_ALL", "en_US.UTF-8".into())];
+        let repo = place.repo();
+        for (name, text) in [
+            ("few/a", "foo\nbar\nfoo\n"),
+            ("few/b", "bar\n"),
+            ("few/c", "foo\nfoo\n"),
+            ("few/shut", "foo\n"),
+        ] {
+            place.write(name, text);
+        }
+        for i in 0..600 {
+            place.write(&format!("many/{i:03}"), format!("line {i}\nfoo {}\n", i % 7));
+        }
+        // Too large for a look into the pack.
+        place.write("many/100", "foo and more\n".repeat(4000));
+        place.write("many/520", "rare\nfoo\n");
+        place.write("many/590", "rare\n");
+        place.commit();
+        place.run(&["repack", "-adq"]);
+        place.change("many/003", "foo is new\nrare\n");
+        let shut = |path: &str| {
+            fs::set_permissions(repo.join(path), fs::Permissions::from_mode(0o0)).unwrap();
+        };
+        shut("few/shut");
+        let first = |lines, args: &str, more: &str| {
+            let args: Vec<_> = args.split(' ').collect();
+            let own = place.first(&repo, lines, &args, more)?;
+            let real = place.real(&repo, &args);
+            assert_eq!(top(&own, lines), top(&real, lines), "{git} {lines} {args:?}");
+            assert!(own.stderr.is_empty(), "{git} {lines} {args:?} {own:?}");
+            Some(())
+        };
+        for (lines, args) in [
+            (4, "grep -n foo -- few"),
+            (1, "grep foo few"),
+            (4, "grep -h foo -- few"),
+            (2, "grep -c foo -- few"),
+            (2, "grep -l foo -- few"),
+            (5, "grep -nC1 foo -- few"),
+            (4, "-C few grep -n foo"),
+        ] {
+            assert!(first(lines, args, "").is_some(), "{args}");
+        }
+        assert!(first(5, "grep -n foo -- few", "").is_none());
+        // These are opened, and no other one of the many.
+        let but = |names: &str| {
+            let many = repo.join("many");
+            let many = many.display();
+            let rule = "(deny file-read-data (require-all (vnode-type REGULAR-FILE)";
+            format!("{rule} (regex #\"^{many}/\") (require-not (regex #\"/({names})$\"))))")
+        };
+        for lines in [1, 3, 4, 40, 99] {
+            let known = first(lines, "grep -n foo -- many", &but("003"));
+            assert!(known.is_some(), "{lines}");
+        }
+        assert!(first(101, "grep -n foo -- many", &but("003")).is_none());
+        for lines in [101, 4100, 5000] {
+            let known = first(lines, "grep -n foo -- many", &but("003|100"));
+            assert!(known.is_some(), "{lines}");
+        }
+        for lines in 1..5 {
+            let known = first(lines, "grep -n rare -- many", &but("003|100"));
+            assert!(known.is_some(), "{lines}");
+        }
+        // Git alone opens a private file. Its lines count in front of the last one, and behind that
+        // nobody waits for them or for a message.
+        place.write("few/.env.example", "foo 1\n");
+        place.write("few/zz.pem", "foo 2\n");
+        place.run(&["add", "few/.env.example", "few/zz.pem"]);
+        shut("few/zz.pem");
+        for lines in 1..3 {
+            for path in ["zz.pem", ".env.example"] {
+                let args = format!("grep -n foo -- few :!few/{path}");
+                first(lines, &args, "(allow process-exec*)").unwrap();
+            }
+        }
+    };
+    std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
+}
+
 /// Random searches in random files, in many of them right after a change.
 #[test]
 fn random_searches_have_the_lines_of_git() {
@@ -1368,6 +1479,7 @@ fn random_searches_have_the_lines_of_git() {
         "../src",
     ];
     let known = std::sync::atomic::AtomicU64::new(0);
+    let early = std::sync::atomic::AtomicU64::new(0);
     let all = rounds(4);
     let least = 10 * (all.end - all.start);
     each(all, |round| {
@@ -1446,9 +1558,16 @@ fn random_searches_have_the_lines_of_git() {
             known.fetch_add(own.is_some().into(), std::sync::atomic::Ordering::Relaxed);
             let own = own.unwrap_or_else(|| place.own(&at, &args));
             assert_eq!(own, real, "round {round} {} {args:?}", place.git);
+            let lines = 1 + seed.below(9);
+            if let Some(own) = place.first(&at, lines, &args, "") {
+                let at = format!("round {round} {} {lines} {args:?}", place.git);
+                assert_eq!(top(&own, lines), top(&real, lines), "{at}");
+                assert_eq!(own.stderr, real.stderr, "{at}");
+                early.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     });
-    assert!(known.into_inner() >= least);
+    assert!(known.into_inner() >= least && early.into_inner() >= least);
 }
 
 /// Marks in the index that change the answer in a way that only Git knows.
