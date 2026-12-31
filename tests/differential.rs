@@ -2092,7 +2092,8 @@ fn a_closed_pipe_ends_a_search_before_it_comes_to_the_last_folders() {
     }
     let mut folders = fs::read_dir(&tree).unwrap();
     let first = folders.next().unwrap().unwrap().path();
-    fs::write(first.join("a"), "hit\n").unwrap();
+    // macOS grep keeps less than 16 KiB for itself, so a search with fewer lines goes on.
+    fs::write(first.join("a"), "hit\n".repeat(2000)).unwrap();
     // Nobody writes to this pipe, so a search that opens it never ends.
     let pipe = folders.last().unwrap().unwrap().path().join("pipe");
     assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
@@ -2114,8 +2115,48 @@ fn a_closed_pipe_ends_a_search_before_it_comes_to_the_last_folders() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    let want = format!("tree/{}/a:hit\n", first.file_name().unwrap().display());
-    assert_eq!(fs::read_to_string(&place).unwrap(), want);
+    let all = format!("tree/{}/a:hit\n", first.file_name().unwrap().display()).repeat(2000);
+    let part = fs::read_to_string(&place).unwrap();
+    assert!(all.starts_with(&part) && part.len() % 4096 == 0, "{}", part.len());
+}
+
+/// `head` had left after its lines, and the next ones ended the search with 141. macOS grep keeps
+/// up to 16 KiB until its end, so with `set -e` and `pipefail` a script stopped only with JUtils.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_recursive_search_in_front_of_head_has_the_code_of_macos_grep() {
+    let c = Case::new();
+    let root = c.dir.path();
+    // About 6 KiB of lines.
+    for i in 0..80 {
+        let folder = root.join(format!("t/{}", i % 7));
+        fs::create_dir_all(&folder).unwrap();
+        let text = "some words before needle\n".repeat(2) + "none\n";
+        fs::write(folder.join(i.to_string()), text).unwrap();
+    }
+    let short = r#"
+        for paths in t 't none' 'none t' 't none t'; do
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+                "$@" -rn needle $paths 2>error | head -5 >/dev/null
+                echo "$paths: ${PIPESTATUS[0]} $(<error)"
+            done
+        done"#;
+    // More than 16 KiB, and `head` has certainly left before the end.
+    let long = r#"
+        rm -rf z; mkdir z; mkfifo z/pipe
+        "$@" -rn needle t t t t z | { head -5; exec <&-; echo needle >z/pipe; }
+        echo "${PIPESTATUS[0]}""#;
+    let ends = [(short, ": 2 grep: none: No such file or directory\n"), (long, "\n141\n")];
+    for (script, end) in ends {
+        let ask = |grep: &[&OsStr]| {
+            let mut cmd = c.command("/bin/bash");
+            let child = cmd.args(["-c", script, "bash"]).args(grep).spawn().unwrap();
+            process::capture(child, 20).unwrap()
+        };
+        let native = ask(&["/usr/bin/grep".as_ref()]);
+        assert!(native.stdout.ends_with(end.as_bytes()), "{native:?}");
+        same(&["grep -r | head"], ask(&[c.bin.as_ref(), "grep".as_ref()]), native);
+    }
 }
 
 /// One link, missing name, socket or closed folder sent the search of all others to macOS grep.

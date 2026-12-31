@@ -403,7 +403,7 @@ mod recursive {
             let found = (i % 2 == 1 && !answer.files.is_empty()).then(|| b"known".to_vec());
             let mut out = Vec::new();
             let code = answer.add(entry, found, &mut out);
-            assert_eq!((code.unwrap().unwrap(), out.len()), (0, 0));
+            assert_eq!((code.unwrap().unwrap(), answer.rest.len() + out.len()), (0, 0));
         }
         answer.ask(true, &mut Vec::new()).unwrap();
         assert!(answer.files.is_empty() && answer.calls < 75, "{}", answer.calls);
@@ -821,6 +821,22 @@ mod recursive {
         /// Lines around a match have a separator before them, unless nothing of the kind is out.
         context: bool,
         lines: bool,
+        /// Lines that macOS grep would not have written yet, and the size of its blocks.
+        rest: Vec<u8>,
+        block: usize,
+    }
+
+    /// So many lines wait at most.
+    const WAITING: usize = 128 << 10;
+
+    /// macOS grep writes blocks as large as its output asks for, 16 KiB for a pipe, and the rest
+    /// at its end. So a short answer has its usual code also when `head` has left. A screen gets
+    /// each line at once.
+    fn block() -> usize {
+        super::stdout_metadata().map_or(1, |meta| match meta.file_type().is_char_device() {
+            true => 1,
+            false => (meta.blksize() as usize).clamp(1 << 10, WAITING),
+        })
     }
 
     impl<'a> Answer<'a> {
@@ -833,7 +849,34 @@ mod recursive {
                 asked: Instant::now(),
                 context: request.before + request.after > 0 && !request.list,
                 lines: false,
+                rest: Vec::new(),
+                block: block(),
             }
+        }
+
+        /// Takes lines and writes whole blocks when many wait.
+        fn print(&mut self, bytes: &[u8], out: &mut dyn Write) -> std::io::Result<()> {
+            let all = self.rest.len() + bytes.len();
+            if all < WAITING {
+                self.rest.extend_from_slice(bytes);
+                return Ok(());
+            }
+            let (now, later) = bytes.split_at(bytes.len().saturating_sub(all % self.block));
+            out.write_all(&self.rest)?;
+            out.write_all(now)?;
+            self.rest.clear();
+            self.rest.extend_from_slice(later);
+            Ok(())
+        }
+
+        /// Shows what macOS grep has written by now.
+        fn show(&mut self, out: &mut dyn Write) -> std::io::Result<()> {
+            let whole = self.rest.len() / self.block * self.block;
+            if whole > 0 {
+                out.write_all(&self.rest[..whole])?;
+                self.rest.drain(..whole);
+            }
+            out.flush()
         }
 
         /// None leaves the whole search to macOS grep, only while nothing is printed.
@@ -877,7 +920,7 @@ mod recursive {
                     } else if self.status == 1 && (slow || folder && opens()) {
                         return None;
                     } else {
-                        done = (self.ask(true, out).and_then(|()| out.flush()))
+                        done = (self.ask(true, out).and_then(|()| self.show(out)))
                             .and_then(|()| self.other(&path, slow, out));
                     }
                 }
@@ -900,7 +943,7 @@ mod recursive {
             if self.files.is_empty() || !(all || enough || late()) {
                 return Ok(());
             }
-            out.flush()?;
+            self.show(out)?;
             self.calls += 1;
             let mut grep = std::process::Command::new("/usr/bin/grep");
             // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
@@ -970,7 +1013,8 @@ mod recursive {
             if text.is_some() {
                 grep.stdin(Stdio::piped());
             }
-            if self.context {
+            // On a screen the lines of a slow text come one by one.
+            if self.context || self.block > 1 {
                 grep.stdout(Stdio::piped());
             }
             let mut child = grep.spawn()?;
@@ -980,9 +1024,33 @@ mod recursive {
                 unsafe { libc::fcntl(to.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
                 std::thread::Builder::new().spawn(move || std::io::copy(&mut from, &mut to))?;
             }
-            let done = child.wait_with_output()?;
-            self.ended(done.status)?;
-            self.join(&done.stdout, paths, out)
+            if self.context {
+                let done = child.wait_with_output()?;
+                self.ended(done.status)?;
+                return self.join(&done.stdout, paths, out);
+            }
+            let mut done = Ok(());
+            if let Some(mut from) = child.stdout.take() {
+                let mut piece = [0; 16 << 10];
+                while done.is_ok() {
+                    done = match from.read(&mut piece) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            self.status &= 2;
+                            let done = self.print(&piece[..n], out);
+                            done.and_then(|()| self.show(out))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                }
+            }
+            if done.is_err() {
+                // Nobody reads any more, and a large file could take long.
+                let _ = child.kill();
+            }
+            let status = child.wait()?;
+            done.and_then(|()| self.ended(status))
         }
 
         /// Between the lines of two files stands a separator, but not around a binary file.
@@ -993,7 +1061,7 @@ mod recursive {
             out: &mut dyn Write,
         ) -> std::io::Result<()> {
             if !self.context {
-                return out.write_all(bytes);
+                return self.print(bytes, out);
             }
             // The bytes after a note about one of the files. A name can hold a line end, and
             // below a folder it is longer than the path here.
@@ -1014,11 +1082,11 @@ mod recursive {
             while let Some(left) = note(lines) {
                 lines = &lines[lines.len() - left..];
             }
-            out.write_all(&bytes[..bytes.len() - lines.len()])?;
+            self.print(&bytes[..bytes.len() - lines.len()], out)?;
             if !lines.is_empty() && std::mem::replace(&mut self.lines, true) {
-                out.write_all(SEPARATOR)?;
+                self.print(SEPARATOR, out)?;
             }
-            out.write_all(lines)
+            self.print(lines, out)
         }
 
         fn ended(&mut self, status: std::process::ExitStatus) -> std::io::Result<()> {
@@ -1141,6 +1209,8 @@ mod recursive {
             held,
         };
         if early {
+            let mut nowhere = std::io::sink();
+            let out: &mut dyn Write = if discard { &mut nowhere } else { out };
             let mut answer = Answer::new(&request);
             // macOS grep keeps its lines for a while, so its messages come first.
             for (path, e) in missing.iter().rev() {
@@ -1165,13 +1235,10 @@ mod recursive {
                 |found| found.as_ref().map_or(1, Vec::capacity),
                 |found| {
                     let step = match found {
-                        Some((entry, found)) if discard => {
-                            answer.add(entry, found, &mut std::io::sink())
-                        }
                         Some((entry, found)) => answer.add(entry, found, out),
                         // Show what is there before waiting for the next file.
                         None => {
-                            let done = answer.ask(false, out).and_then(|()| out.flush());
+                            let done = answer.ask(false, out).and_then(|()| answer.show(out));
                             answer.outcome(done)
                         }
                     };
@@ -1181,13 +1248,16 @@ mod recursive {
                     }
                 },
             );
-            return match flow {
+            let end = match flow {
                 ControlFlow::Continue(()) => {
                     let done = answer.ask(true, out);
                     answer.outcome(done)
                 }
                 ControlFlow::Break(end) => end,
             };
+            // What was found stays, also behind an error.
+            let rest = out.write_all(&answer.rest);
+            return end.map(|end| end.and_then(|code| rest.map(|()| code)));
         }
         // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
         let grep = |(path, _): &Entry| {
@@ -2332,7 +2402,10 @@ fn recursive_output_precedes_the_end_of_the_read_window() {
     let mut entries = std::fs::read_dir(&root).unwrap();
     let first = entries.next().unwrap().unwrap().path();
     let last = entries.last().unwrap().unwrap().path();
-    std::fs::write(&first, b"hit first\n").unwrap();
+    // Like macOS grep it keeps less than one block.
+    std::fs::write(&first, "hit first\n".repeat(500)).unwrap();
+    let rows = (1..=500).map(|i| format!("{}:{i}:hit first\n", first.display()));
+    let want = rows.collect::<String>() + &format!("{}:1:hit late\n", last.display());
     for c in [true, false] {
         std::fs::write(&last, b"").unwrap();
         let mut out = Observe {
@@ -2344,16 +2417,7 @@ fn recursive_output_precedes_the_end_of_the_read_window() {
             grep_or_native(&args, c, false, &mut out).unwrap().unwrap(),
             0
         );
-        assert_eq!(
-            out.bytes,
-            format!(
-                "{}:1:hit first\n{}:1:hit late\n",
-                first.display(),
-                out.last.display()
-            )
-            .as_bytes(),
-            "C locale: {c}"
-        );
+        assert!(out.bytes == want.as_bytes(), "C locale: {c}");
     }
 }
 
