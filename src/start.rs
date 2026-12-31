@@ -60,7 +60,7 @@ jumps! {
         "posix_spawn_file_actions_adddup2" "posix_spawn_file_actions_destroy"
         "posix_spawn_file_actions_init" "posix_spawnattr_destroy" "posix_spawnattr_init"
         "posix_spawnattr_setflags" "posix_spawnattr_setpgroup" "posix_spawnattr_setsigdefault"
-        "pread" "proc_pid_rusage" "proc_pidinfo" "read" "readlink" "renameatx_np" "setgid" "setgroups" "setpgid"
+        "pread" "proc_pid_rusage" "proc_pidinfo" "read" "readlink" "renameatx_np" "select" "setgid" "setgroups" "setpgid"
         "setrlimit" "setsid" "setuid" "sigpending" "socketpair" "stat" "umask" "unlink"
         "unlinkat" "waitid" "writev";
     "/usr/lib/system/libsystem_pthread.dylib":
