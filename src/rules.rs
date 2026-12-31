@@ -3,10 +3,13 @@
 use std::{
     collections::HashMap,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// ripgrep reads a larger ignore file itself, line by line.
+const LARGEST: u64 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -258,18 +261,29 @@ impl Rules {
         Some(())
     }
 
+    /// More work for each path than ripgrep has, which joins all rules to one search. A checkout
+    /// can bring any number of them.
+    fn many(&self) -> bool {
+        let star = |token: &&Token| matches!(token, Token::Star | Token::Before);
+        let globs = self.others.iter().flat_map(|&i| &self.rules[i].globs);
+        let work = globs.map(|glob| 1 + glob.iter().filter(star).count());
+        work.sum::<usize>() > 1000
+    }
+
     fn read(path: &Path) -> Option<Self> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let mut bytes = Vec::with_capacity(8 << 10);
+        let file = fs::File::open(path);
+        match file.and_then(|file| file.take(LARGEST).read_to_end(&mut bytes)) {
+            Ok(len) if (len as u64) < LARGEST => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return Some(Self::default()),
-            Err(_) => return None,
-        };
+            _ => return None,
+        }
         let text = String::from_utf8(bytes).ok()?;
         let mut rules = Self::default();
         for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
             rules.add(line)?;
         }
-        Some(rules)
+        (!rules.many()).then_some(rules)
     }
 
     /// `path` is relative to the place of the rules. True leaves it out, false takes it.
@@ -533,4 +547,20 @@ fn globs_fit_whole_paths_at_their_edges() {
     // Longer globs are left to ripgrep.
     assert_eq!(tokens(&[b'a'; 127]), None);
     assert_eq!(tokens(&[b'?'; 100_000]), None);
+}
+
+#[test]
+fn an_ignore_file_that_would_slow_down_every_path_is_left_to_ripgrep() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules");
+    for (text, known) in [
+        ("*a*b\n/c/d\n".repeat(250), true),
+        ("*a*b\n".repeat(400), false),
+        ("/a/b\n".repeat(1001), false),
+        ("*.a\nb\n".repeat(5000), true),
+        ("#".repeat(LARGEST as usize), false),
+    ] {
+        fs::write(&path, &text).unwrap();
+        assert_eq!(Rules::read(&path).is_some(), known, "{:.20}", text);
+    }
 }
