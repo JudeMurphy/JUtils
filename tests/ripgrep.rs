@@ -244,6 +244,151 @@ fn ripgrep() -> Option<String> {
     Some(program.to_str()?.to_owned())
 }
 
+/// The later searches of a batch do not open again what the earlier ones have read.
+#[test]
+fn searches_in_a_batch_answer_like_single_ones() {
+    let number = |name, other| std::env::var(name).map_or(other, |v| v.parse().unwrap());
+    let mut pick = Random(number("JUTILS_SEED", 5));
+    let bin = env!("CARGO_BIN_EXE_jutils");
+    let mut own = 0;
+    for case in 0..number("JUTILS_CASES", 12) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let (folders, _) = tree(&home, &mut pick);
+        let stages: Vec<Vec<String>> = (0..2 + pick.below(4))
+            .map(|_| {
+                let mut words = vec!["rg"];
+                let options =
+                    "--hidden --no-ignore --files -d2 -tpy -n -i -w -l -c -v -x -F -A1 -H";
+                for option in options.split(' ').chain(["-I", "-o", "-m2"]) {
+                    if pick.below(9) == 0 {
+                        words.push(option);
+                    }
+                }
+                if pick.below(3) == 0 {
+                    words.extend(["-g", pick.of(GLOBS)]);
+                }
+                if !words.contains(&"--files") {
+                    words.push(pick.of(PATTERNS));
+                }
+                let mut stage: Vec<_> = words.into_iter().map(str::to_owned).collect();
+                if pick.below(2) == 0 {
+                    let place = &folders[pick.below(folders.len())];
+                    let place = place.strip_prefix(&home).unwrap();
+                    stage.push(format!("./{}", place.display()));
+                }
+                let filter = pick.of(&["", "", "", ":: sort", ":: tail -2", ":: head -3"]);
+                stage.extend(filter.split_whitespace().map(str::to_owned));
+                stage
+            })
+            .collect();
+        let (mut code, mut text, mut words) = (0, Vec::new(), String::new());
+        for (i, stage) in stages.iter().enumerate() {
+            let one = run(bin, &["batch"], stage, &home, &home, None);
+            text.extend(one.stdout);
+            let note = String::from_utf8(one.stderr).unwrap();
+            words += &note.replace("stage 1 ", &format!("stage {} ", i + 1));
+            let status = one.status.code().unwrap();
+            if status != 0 && !note.contains("unavailable") {
+                words += &format!("jutils: batch stage {} (rg) returned non-zero\n", i + 1);
+            }
+            own += usize::from(status < 2);
+            code = if code == 0 { status } else { code };
+        }
+        let all = stages.join(&":::".to_owned());
+        let got = run(bin, &["batch"], &all, &home, &home, None);
+        assert_eq!(
+            (
+                got.status.code(),
+                String::from_utf8_lossy(&got.stdout),
+                String::from_utf8_lossy(&got.stderr)
+            ),
+            (
+                Some(code),
+                String::from_utf8_lossy(&text),
+                String::from_utf8_lossy(words.as_bytes())
+            ),
+            "case {case} {stages:?} in {}",
+            dir.keep().display()
+        );
+    }
+    assert!(own > 0);
+}
+
+/// Another program writes beside a batch, always the same size and time. Each search has to show
+/// at least what was written before it began.
+#[test]
+fn a_batch_shows_what_is_written_beside_it() {
+    use std::{
+        os::unix::fs::FileExt,
+        sync::atomic::{AtomicBool, Ordering},
+        time::UNIX_EPOCH,
+    };
+    const FILES: usize = 31;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let [tree, new, clock] = ["tree", "new", "clock"].map(|name| home.join(name));
+    fs::create_dir(&tree).unwrap();
+    let row = |word, n: usize| format!("{word} {n:09}\n");
+    let replace = |path: &Path, row: String| {
+        fs::write(&new, row).unwrap();
+        let file = fs::File::open(&new).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+        fs::rename(&new, path).unwrap();
+    };
+    let write = |n: usize| {
+        let path = tree.join((n % FILES).to_string());
+        if n < FILES || n.is_multiple_of(2) {
+            return replace(&path, row("count", n));
+        }
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all_at(row("count", n).as_bytes(), 0).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+    };
+    (0..FILES).for_each(write);
+    replace(&clock, row("clock", FILES - 1));
+    let searches = [
+        "rg -IN count tree",
+        "rg -IN --no-ignore ^count tree",
+        "rg -INe count ./tree",
+    ];
+    let batch = searches.map(|search| format!("cat clock ::: {search}"));
+    let words: Vec<_> = batch.join(" ::: ").split(' ').map(str::to_owned).collect();
+    let stop = AtomicBool::new(false);
+    let batches: Vec<_> = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in (FILES..).take_while(|_| !stop.load(Ordering::Relaxed)) {
+                write(n);
+                replace(&clock, row("clock", n));
+            }
+        });
+        let bin = env!("CARGO_BIN_EXE_jutils");
+        let batches = (0..40).map(|_| run(bin, &["batch"], &words, &home, &home, None));
+        let batches = batches.collect();
+        stop.store(true, Ordering::Relaxed);
+        batches
+    });
+    let mut changes = 0;
+    for batch in batches {
+        let (mut done, mut rows) = (0, 0);
+        for line in String::from_utf8(batch.stdout).unwrap().lines() {
+            let (word, n) = line.split_once(' ').unwrap();
+            let n: usize = n.parse().unwrap();
+            if word == "clock" {
+                changes += if done > 0 { n - done } else { 0 };
+                done = n;
+                continue;
+            }
+            rows += 1;
+            // The last one for this file that was written before.
+            let least = done - (done - n % FILES) % FILES;
+            assert!(n >= least, "{n} instead of {least} or later");
+        }
+        assert_eq!(rows, 3 * FILES, "{:?}", String::from_utf8(batch.stderr));
+    }
+    assert!(changes > 0);
+}
+
 /// `JUTILS_CASES=2000 JUTILS_SEED=7` for the long comparison.
 #[test]
 fn folder_searches_answer_like_ripgrep() {

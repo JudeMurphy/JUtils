@@ -17,6 +17,9 @@ mod folders;
 #[allow(dead_code)] // Starting Git belongs to the standalone command.
 mod git_config;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)] // Only a batch keeps what it reads.
+mod held;
+#[cfg(target_os = "macos")]
 #[allow(dead_code)] // The state of the files needs threads and moves the current folder.
 mod history;
 #[allow(dead_code)] // Folders belong to the standalone command.
@@ -39,6 +42,9 @@ mod sed;
 mod sha256;
 #[allow(dead_code)]
 mod sorted;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // See above.
+mod stamp;
 pub mod stdio;
 mod streams;
 #[allow(dead_code)]

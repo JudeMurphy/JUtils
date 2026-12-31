@@ -2,6 +2,7 @@
 //! None means that nothing was written and ripgrep itself has to answer.
 use crate::crowd::{OnCrash, THREADS, Turns};
 use crate::files::Outcome;
+use crate::held::{Held, Names};
 use crate::lines::{Bounds, Look, Syntax};
 use crate::named::{Output, choose};
 use crate::rules::{Choice, Level, Present, Rules, kind};
@@ -10,7 +11,7 @@ use memchr::{memchr, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
     cell::Cell,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::File,
     io::{self, Read, Seek, Write},
     os::{
@@ -588,9 +589,12 @@ fn byte_counts_cross_word_boundaries_and_include_an_open_line() {
     }
 }
 
-/// An open folder with the names of its files.
+/// A folder whose files are searched.
 pub(crate) struct Folder {
+    /// Null when the names were known without opening it.
     stream: *mut libc::DIR,
+    /// Its path with a slash at the end, for a search that keeps what it reads.
+    place: Vec<u8>,
     shown: Vec<u8>,
     root: usize,
 }
@@ -601,24 +605,43 @@ unsafe impl Sync for Folder {}
 
 impl Folder {
     pub(crate) fn open(name: &CStr, nofollow: i32, shown: Vec<u8>, root: usize) -> Option<Self> {
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | nofollow | libc::O_CLOEXEC;
-        // SAFETY: the name ends with NUL.
-        let fd = unsafe { libc::open(name.as_ptr(), flags) };
-        if fd < 0 {
-            return None;
-        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | nofollow;
+        Self::of(open(name, flags)?, shown, root)
+    }
+
+    /// This reads the first names.
+    fn of(folder: File, shown: Vec<u8>, root: usize) -> Option<Self> {
         // SAFETY: the descriptor is a folder, the stream takes it over.
-        let stream = unsafe { libc::fdopendir(fd) };
+        let stream = unsafe { libc::fdopendir(folder.as_raw_fd()) };
         if stream.is_null() {
-            // SAFETY: nobody took the descriptor.
-            unsafe { libc::close(fd) };
             return None;
         }
+        std::mem::forget(folder);
         Some(Self {
             stream,
+            place: Vec::new(),
             shown,
             root,
         })
+    }
+
+    fn names(&mut self) -> Option<Names> {
+        let (mut all, mut rules) = (Vec::new(), Present::default());
+        while let Some((name, kind)) = self.next()? {
+            let bytes = name.to_bytes();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            rules.note(bytes);
+            match kind {
+                libc::DT_DIR | libc::DT_REG => {
+                    all.push((name.to_owned(), kind == libc::DT_DIR));
+                }
+                libc::DT_UNKNOWN => return None,
+                _ => {}
+            }
+        }
+        Some(Names { all, rules })
     }
 
     pub(crate) fn next(&mut self) -> Option<Option<(&CStr, u8)>> {
@@ -643,19 +666,36 @@ impl Folder {
     }
 
     fn file(&self, name: &CStr) -> Option<File> {
+        if self.stream.is_null() {
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK;
+            return open(&CString::new(self.path(name)).ok()?, flags);
+        }
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: the stream is open for as long as this value lives.
         let fd = unsafe { libc::openat(libc::dirfd(self.stream), name.as_ptr(), flags) };
         // SAFETY: a new descriptor belongs to nobody else.
         (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
     }
+
+    fn path(&self, name: &CStr) -> Vec<u8> {
+        [&self.place[..], name.to_bytes()].concat()
+    }
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        // SAFETY: opened by fdopendir and closed only here.
-        unsafe { libc::closedir(self.stream) };
+        if !self.stream.is_null() {
+            // SAFETY: opened by fdopendir and closed only here.
+            unsafe { libc::closedir(self.stream) };
+        }
     }
+}
+
+fn open(path: &CStr, flags: i32) -> Option<File> {
+    // SAFETY: the path ends with NUL.
+    let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) };
+    // SAFETY: a new descriptor belongs to nobody else.
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
 enum Task {
@@ -736,6 +776,7 @@ struct Search<'a> {
     searched: AtomicBool,
     size: AtomicUsize,
     found: Mutex<Vec<Found>>,
+    held: Option<Arc<Held>>,
 }
 
 impl<'a> Search<'a> {
@@ -825,31 +866,38 @@ impl<'a> Search<'a> {
         found: &mut Vec<Found>,
     ) -> Option<()> {
         let name = CString::new(&path[..path.len().max(2) - 1]).ok()?;
-        let turn = self.turns.take();
-        let mut folder = Folder::open(&name, libc::O_NOFOLLOW, shown.clone(), root)?;
-        let mut present = Present::default();
-        let mut entries = Vec::new();
-        while let Some((name, kind)) = folder.next()? {
-            let bytes = name.to_bytes();
-            if matches!(bytes, b"." | b"..") {
-                continue;
+        let held = self.held.as_deref();
+        let known = held.and_then(|held| held.folder(name.to_bytes()));
+        let (folder, names) = if let Some(names) = known {
+            let folder = Folder {
+                stream: std::ptr::null_mut(),
+                place: path.clone(),
+                shown: shown.clone(),
+                root,
+            };
+            (folder, Names::clone(&names))
+        } else {
+            let turn = self.turns.take();
+            let folder = open(&name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            let stamp = held.and_then(|_| crate::stamp::Stamp::open(&folder));
+            let mut folder = Folder::of(folder, shown.clone(), root)?;
+            #[cfg(test)]
+            meanwhile(held, &path);
+            let names = folder.names()?;
+            drop(turn);
+            if let Some(held) = held {
+                held.keep_folder(name.to_bytes(), stamp, &names);
+                folder.place.clone_from(&path);
             }
-            present.note(bytes);
-            match kind {
-                libc::DT_DIR | libc::DT_REG => {
-                    entries.push((name.to_owned(), kind == libc::DT_DIR));
-                }
-                libc::DT_UNKNOWN => return None,
-                _ => {}
-            }
-        }
-        drop(turn);
+            (folder, names)
+        };
+        let entries = names.all;
         self.spend(NAME_COST * entries.len())?;
         let level = if self.ask.all {
             None
         } else {
-            let place = Path::new(std::ffi::OsStr::from_bytes(&path));
-            Some(Level::below(level, place, present)?)
+            let place = Path::new(OsStr::from_bytes(&path));
+            Some(Level::below(level, place, names.rules)?)
         };
         let (long, short) = (path.len(), shown.len());
         let mut names = Vec::new();
@@ -906,18 +954,32 @@ impl<'a> Search<'a> {
         }
         #[cfg(test)]
         assert_ne!(name.to_bytes(), b"crash", "as intended");
-        let turn = self.turns.take();
-        let mut file = folder.file(name)?;
-        if self.is_target(&file)? {
-            return Some(());
-        }
-        let size = read(&mut file, buffer)?;
-        drop(file);
-        drop(turn);
-        self.turns.note(size);
-        self.spend(size)?;
+        let held = self.held.as_deref();
+        let path = held.map_or_else(Vec::new, |_| folder.path(name));
+        let known = held.and_then(|held| held.file(&path));
+        let rows = if let Some(rows) = &known {
+            &rows[..]
+        } else {
+            let turn = self.turns.take();
+            let mut file = folder.file(name)?;
+            if self.is_target(&file)? {
+                return Some(());
+            }
+            let stamp = held.and_then(|_| crate::stamp::Stamp::open(&file));
+            let size = read(&mut file, buffer)?;
+            #[cfg(test)]
+            meanwhile(held, &path);
+            drop(file);
+            drop(turn);
+            self.turns.note(size);
+            if let Some(held) = held {
+                held.keep_file(&path, stamp, &buffer[..size]);
+            }
+            &buffer[..size]
+        };
+        self.spend(rows.len())?;
         let shown = || [&folder.shown[..], name.to_bytes()].concat();
-        if let Some(text) = self.text(&buffer[..size], &shown, false)? {
+        if let Some(text) = self.text(rows, &shown, false)? {
             self.keep(folder.root, shown(), text, found)?;
         }
         Some(())
@@ -1325,6 +1387,41 @@ pub(crate) fn quiet(fd: RawFd) -> bool {
     !matches!(mode, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK)
 }
 
+/// Whether a search among these commands goes through a folder of an earlier one.
+pub(crate) fn meet<'a>(stages: impl Iterator<Item = &'a [&'a str]>) -> bool {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for paths in stages.filter_map(roots) {
+        let Ok(here) = crate::paths::current_dir() else {
+            return false;
+        };
+        let mut now: Vec<_> = paths.iter().map(|path| here.join(path)).collect();
+        now.retain(|path| path.is_dir());
+        if paths.is_empty() {
+            now.push(here);
+        }
+        let inside = |now: &Path, old: &Path| now.starts_with(old) || old.starts_with(now);
+        if (now.iter()).any(|now| seen.iter().any(|old| inside(now, old))) {
+            return true;
+        }
+        seen.extend(now);
+    }
+    false
+}
+
+/// The paths of a search that this process answers.
+fn roots<'a>(stage: &'a [&'a str]) -> Option<Vec<&'a str>> {
+    let mut parts = stage.split(|word| *word == "::");
+    let command = parts.next()?;
+    // Programs answer such a search, so that it can end early.
+    if parts.any(|filter| filter.first() == Some(&"head")) {
+        return None;
+    }
+    match command {
+        ["rg", args @ ..] => Ask::new(args).map(|ask| ask.paths),
+        _ => None,
+    }
+}
+
 /// `input` is the text of a filter. Without it `quiet` says that nobody writes to standard input.
 pub(crate) fn run(
     args: &[&str],
@@ -1463,6 +1560,7 @@ pub(crate) fn run_in(
         searched: AtomicBool::new(false),
         size: AtomicUsize::new(0),
         found: Mutex::default(),
+        held: crate::held::held(),
     };
     let mut tasks = Vec::with_capacity(folders.len());
     let mut known = Default::default();
@@ -1762,6 +1860,108 @@ fn named_searches_answer_like_grep_and_ripgrep() {
         }
     }
     assert!(own.iter().all(|&n| n * 4 > cases), "{own:?} of {cases}");
+}
+
+/// Another program writes at the worst moment, when a search has read something and not kept it.
+#[cfg(test)]
+pub(crate) fn meanwhile(held: Option<&Held>, path: &[u8]) {
+    let path = Path::new(OsStr::from_bytes(path));
+    let name = path.file_name().filter(|_| held.is_some());
+    if name.is_some_and(|name| name == "grows") {
+        std::fs::write(path.join("new"), "disk 8\n").unwrap();
+    } else if name.is_some_and(|name| name == "changes") {
+        std::fs::write(path, "disk 9\n").unwrap();
+    }
+}
+
+#[test]
+fn a_change_while_a_batch_reads_shows_in_its_next_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("grows")).unwrap();
+    for name in ["changes", "grows/a"] {
+        std::fs::write(root.join(name), "disk 1\n").unwrap();
+    }
+    crate::held::share();
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        out.clear();
+        let args = ["--no-config", "-I", "disk", root.to_str().unwrap()];
+        run(&args, true, None, &mut out).unwrap().unwrap();
+    }
+    assert_eq!(String::from_utf8(out).unwrap(), "disk 9\ndisk 1\ndisk 8\n");
+}
+
+/// Each search of a batch opened all files of its folders once more.
+#[test]
+fn a_batch_reads_again_only_what_has_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("in")).unwrap();
+    for name in ["a", "b", "in/c", "in/d", "in/left out"] {
+        std::fs::write(root.join(name), "disk 1\n").unwrap();
+    }
+    let rows = || {
+        let mut out = Vec::new();
+        let args = ["--no-config", "disk|memory", root.to_str().unwrap()];
+        run(&args, true, None, &mut out).unwrap().unwrap();
+        let root = format!("{}/", root.display());
+        String::from_utf8(out).unwrap().replace(&root, "")
+    };
+    crate::held::share();
+    let first = "a:disk 1\nb:disk 1\nin/c:disk 1\nin/d:disk 1\nin/left out:disk 1\n";
+    assert_eq!(rows(), first);
+    crate::held::mark();
+    assert_eq!(rows(), "a:memory\nb:memory\nin/c:memory\nin/d:memory\n");
+    // The same size and time, but not the same bytes.
+    let time = std::fs::metadata(root.join("a")).unwrap().modified();
+    std::fs::write(root.join("a"), "disk 2\n").unwrap();
+    let file = File::options().write(true).open(root.join("a")).unwrap();
+    file.set_modified(time.unwrap()).unwrap();
+    assert_eq!(rows(), "a:disk 2\nb:memory\nin/c:memory\nin/d:memory\n");
+    std::fs::write(root.join("in/e"), "disk 3\n").unwrap();
+    std::fs::rename(root.join("in/e"), root.join("in/d")).unwrap();
+    std::fs::remove_file(root.join("b")).unwrap();
+    let last = "a:disk 2\nin/c:memory\nin/d:disk 3\nin/left out:memory\n";
+    assert_eq!(rows(), last);
+}
+
+#[test]
+fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let [one, two] = ["one", "two"].map(|name| format!("{root}/{name}"));
+    for name in [&one, &two] {
+        std::fs::create_dir_all(format!("{name}/in")).unwrap();
+        std::fs::write(format!("{name}/file"), "").unwrap();
+    }
+    let (inner, file) = (format!("{one}/./in"), format!("{one}/file"));
+    for (batch, want) in [
+        (vec!["rg", "a", &one, ":::", "rg", "b", &one], true),
+        (
+            vec!["rg", "a", &one, ":::", "rg", "b", &inner, "::", "sort"],
+            true,
+        ),
+        (
+            vec!["rg", "a", &inner, ":::", "ls", ":::", "rg", "b", &two, &one],
+            true,
+        ),
+        (vec!["rg", "a", ":::", "rg", "-g", "*.rs", "b", "."], true),
+        (vec!["rg", "a", &one, ":::", "rg", "b", &two], false),
+        (vec!["rg", "a", &one, &inner, ":::", "cat", &file], false),
+        (vec!["rg", "a", &file, ":::", "rg", "b", &one], false),
+        (
+            vec!["rg", "a", &one, "::", "head", ":::", "rg", "b", &one],
+            false,
+        ),
+        (
+            vec!["rg", "--json", "a", &one, ":::", "rg", "b", &one],
+            false,
+        ),
+    ] {
+        let stages = batch.split(|word| *word == ":::");
+        assert_eq!(meet(stages), want, "{batch:?}");
+    }
 }
 
 #[test]

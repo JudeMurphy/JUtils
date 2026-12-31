@@ -19,6 +19,8 @@ mod filters;
 mod folders;
 mod git_config;
 #[cfg(target_os = "macos")]
+mod held;
+#[cfg(target_os = "macos")]
 mod history;
 #[cfg(target_os = "macos")]
 mod lines;
@@ -46,6 +48,8 @@ mod sha256;
 mod sorted;
 #[cfg(target_os = "macos")]
 mod stages;
+#[cfg(target_os = "macos")]
+mod stamp;
 mod stdio;
 mod streams;
 #[cfg(target_os = "macos")]
@@ -1915,8 +1919,12 @@ fn recursive_stage(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> 
     recursive::run(args, out, None, !c)
 }
 
-// Each stage opens its inputs afresh. Never pass a batch operand to a shell.
+// Each stage answers from its inputs as they are then. Never pass a batch operand to a shell.
 fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if folders::meet(args.split(|s| *s == ":::")) {
+        held::share();
+    }
     let mut first = None;
     for (i, stage) in args.split(|s| *s == ":::").enumerate() {
         let Some((tool, argv)) = stage.split_first() else {
