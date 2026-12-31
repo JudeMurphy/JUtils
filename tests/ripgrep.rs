@@ -873,6 +873,86 @@ fn capitals_of_every_letter_match_with_the_fold_option() {
     }
 }
 
+/// Agents work in worktrees. Git keeps the list of all of them in the first checkout.
+#[test]
+fn worktrees_use_the_rules_of_their_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let main = home.join("main");
+    let git = main.join(".git/worktrees/one");
+    for folder in [&git, &main.join(".git/info"), &home.join("one/sub")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(main.join(".git/info/exclude"), "secret\nsub/b\n").unwrap();
+    for file in ["a", "secret", "sub/a", "sub/b"] {
+        fs::write(home.join("one").join(file), "x\n").unwrap();
+    }
+    let here = format!("gitdir: {}\n", git.display());
+    let bin = env!("CARGO_BIN_EXE_jutils");
+    for (link, common, want) in [
+        (&*here, Some("../..\n"), Some("a\nsub/a\n")),
+        (&here, main.join(".git").to_str(), Some("a\nsub/a\n")),
+        (&here, None, Some("a\nsecret\nsub/a\nsub/b\n")),
+        // ripgrep itself has to answer for these.
+        ("gitdir: ../main/.git/worktrees/one\n", Some("../..\n"), None),
+        ("something\n", Some("../..\n"), None),
+        ("", Some("../..\n"), None),
+    ] {
+        fs::write(home.join("one/.git"), link).unwrap();
+        let _ = fs::remove_file(git.join("commondir"));
+        if let Some(common) = common {
+            fs::write(git.join("commondir"), common).unwrap();
+        }
+        // The file is found in the folder itself, above it and below it.
+        for at in ["one", "one/sub", "."] {
+            let args = ["-l", "x"].map(str::to_owned);
+            let folder = home.join(at);
+            let got = run(bin, &["batch", "rg"], &args, &folder, &home, None);
+            let list = |out: Output| String::from_utf8(out.stdout).unwrap();
+            assert_eq!(got.status.success(), want.is_some(), "{link} {at}");
+            let got = list(got);
+            assert_eq!(got, if at == "one" { want.unwrap_or("") } else { &got }, "{link}");
+            if let Some(rg) = ripgrep().filter(|_| want.is_some()) {
+                let sorted = ["--no-config", "--sort", "path"];
+                let theirs = list(run(&rg, &sorted, &args, &folder, &home, None));
+                assert_eq!(got, theirs, "{link} {at}");
+            }
+        }
+    }
+}
+
+/// Nobody writes into these pipes, so a search that opened one would never end.
+#[test]
+fn pipes_in_place_of_rules_are_left_to_ripgrep() {
+    use wait_timeout::ChildExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    fs::create_dir(home.join("git")).unwrap();
+    fs::create_dir(home.join("one")).unwrap();
+    fs::write(home.join("one/a"), "x\n").unwrap();
+    fs::write(home.join("one/.git"), format!("gitdir: {}/git\n", home.display())).unwrap();
+    for (name, own) in [("none", true), ("git/commondir", false), ("one/.ignore", false)] {
+        let status = Command::new("mkfifo").arg(home.join(name)).status();
+        assert!(status.unwrap().success());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .args(["batch", "rg", "-l", "x"])
+            .current_dir(home.join("one"))
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ended = child.wait_timeout(std::time::Duration::from_secs(20)).unwrap();
+        if ended.is_none() {
+            child.kill().unwrap();
+        }
+        assert_eq!(ended.map(|status| status.success()), Some(own), "{name}");
+        fs::remove_file(home.join(name)).unwrap();
+    }
+}
+
 /// Any repository can bring such a rule along.
 #[test]
 fn a_rule_with_many_stars_takes_no_time() {

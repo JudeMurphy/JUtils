@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{ErrorKind, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -371,14 +372,11 @@ impl Rules {
     }
 
     fn read(path: &Path) -> Option<Self> {
-        let mut bytes = Vec::with_capacity(8 << 10);
-        let file = fs::File::open(path);
-        match file.and_then(|file| file.take(LARGEST).read_to_end(&mut bytes)) {
-            Ok(len) if (len as u64) < LARGEST => {}
+        let text = match text(path) {
+            Ok(text) => text?,
             Err(e) if e.kind() == ErrorKind::NotFound => return Some(Self::default()),
-            _ => return None,
-        }
-        let text = String::from_utf8(bytes).ok()?;
+            Err(_) => return None,
+        };
         let mut rules = Self::default();
         for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
             rules.add(line)?;
@@ -461,6 +459,39 @@ impl Present {
     }
 }
 
+/// The text of a file, or nothing when ripgrep has to read it itself. That one also waits until
+/// somebody writes into a pipe with such a name.
+fn text(path: &Path) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::with_capacity(8 << 10);
+    let mut options = fs::OpenOptions::new();
+    let file = options.read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let plain = file.metadata()?.is_file();
+    let size = file.take(LARGEST).read_to_end(&mut bytes)?;
+    let whole = plain && (size as u64) < LARGEST;
+    Ok(String::from_utf8(bytes).ok().filter(|_| whole))
+}
+
+/// The folder in which ripgrep looks for `info/exclude`. A file instead of `.git` leads to a
+/// repository elsewhere, for a worktree. If it does not, ripgrep goes on without that list.
+fn repository_of(git: PathBuf) -> Option<Option<PathBuf>> {
+    if fs::metadata(&git).ok()?.is_dir() {
+        return Some(Some(git));
+    }
+    let line = |text: Option<String>| text?.lines().next().map(str::to_owned);
+    let place = line(text(&git).ok()?)?;
+    let place = PathBuf::from(place.strip_prefix("gitdir: ")?);
+    // ripgrep looks for such a place from the current folder.
+    if !place.is_absolute() {
+        return None;
+    }
+    let common = match text(&place.join("commondir")) {
+        Ok(common) => line(common)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    (common.starts_with(['.', '/'])).then(|| Some(place.join(common)))
+}
+
 impl Level {
     /// `path` is absolute and ends with a slash.
     pub(crate) fn below(above: Option<Arc<Level>>, path: &Path, has: Present) -> Option<Arc<Self>> {
@@ -482,12 +513,10 @@ impl Level {
                 *rules = Rules::read(&path.join(name))?;
             }
         }
-        if has.git {
-            // A file instead of a folder leads to a repository elsewhere.
-            if !fs::metadata(path.join(".git")).ok()?.is_dir() {
-                return None;
-            }
-            files[3] = Rules::read(&path.join(".git/info/exclude"))?;
+        if has.git
+            && let Some(git) = repository_of(path.join(".git"))?
+        {
+            files[3] = Rules::read(&git.join("info/exclude"))?;
         }
         let any = repository || above.as_ref().is_some_and(|above| above.any);
         let mut work = above.as_ref().map_or(0, |above| above.work);
