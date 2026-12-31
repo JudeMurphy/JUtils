@@ -1478,6 +1478,11 @@ fn an_unusual_index_is_left_to_git() {
 #[test]
 fn unusual_settings_are_left_to_git() {
     let place = usual(APPLE);
+    // Git names a folder in this list that is gone, also when no file has changed.
+    let others = place.repo().join(".git/objects/info/alternates");
+    fs::write(&others, "/none\n").unwrap();
+    place.left_to_git(STAT);
+    fs::remove_file(&others).unwrap();
     place.change("top.txt", "changed\n");
     let config = place.repo().join(".git/config");
     let usual = fs::read_to_string(&config).unwrap();

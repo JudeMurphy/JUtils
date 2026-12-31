@@ -632,6 +632,9 @@ pub(crate) fn read_for(
             let mut compare = Compare::new(repo, entries, &places)?;
             compare.run(Some(List::Commit(old)), Some(new), "")?;
             files = compare.files;
+        } else if !missing(&repo.common.join("objects/info/alternates")) {
+            // Git names a folder of that list that is gone, also when it needs no object.
+            return None;
         }
         // Known early, this ends the look at the files too.
         (!renames || !moved(files.values())).then_some(())
