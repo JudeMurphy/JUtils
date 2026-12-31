@@ -180,7 +180,18 @@ Those runs with 1, 10 and 30 agents missed a slowdown. Next to a few programs wi
 | 3 | 813 | 2,002 → **1,006** | 14 of 15 |
 | 10 | 1,514 | 2,375 → **1,803** | 13 of 15 |
 
-So next to such programs the version before the turns is still ahead, by 12 to 24%. With nothing beside them the new one is far ahead of it, and there this change is a tie with 30 agents.
+So next to such programs the version before the turns was still ahead, by 12 to 24%. With nothing beside them the new one is far ahead of it, and there this change is a tie with 30 agents.
+
+A search then still needed about 150 ms to see that its neighbors take no turns, and only three searches at a time had more threads. Now it sees that sooner, and each search has up to 24 threads there. This is `1fb91a8` against the commit after it on December 31, 2026, with four endless ripgrep searches beside them and the same two words in 3,216 Python files. Median milliseconds.
+
+| Agents | Before → now | ripgrep | Rounds won |
+|---:|---:|---:|---:|
+| 1 | 436 → **312** | 357 | 9 of 9 |
+| 3 | 711 → **573** | 543 | 9 of 9 |
+| 10 | 1,670 → **1,373** | 1,168 | 9 of 9 |
+| 30 | 4,632 → 4,570, tie | 3,534 | 3 of 4 |
+
+With 5 agents the median was a tie, 853 and 844 ms, and the last one was done after 848 ms instead of 1,153. ripgrep stays ahead beside its own kind with 3 agents or more, except for `rg -l` in one folder, where 3 agents took 520 ms and ripgrep 598. Next to a single ripgrep loop the change is a tie, and ripgrep is 15 to 25% ahead with 3 to 30 agents. With nothing beside them, or with 40 programs that only use the processor, it is a tie with 1 to 30 agents, and there JUtils takes a quarter to nine tenths of the time of ripgrep. `grep -r` is a tie everywhere. A search takes about 3 MB more memory in a crowd.
 
 `grep -rni` no longer leaves files with letters other than ASCII to macOS grep. In one source folder it went from 495 to 16.0 ms alone, from 917 to 244 ms with 10 agents and from 1,928 to 784 ms with 30. ripgrep took 30.3, 434 and 1,303 ms. These 31, 15 and 9 rounds compare the builds just before and after that change. Five other forms of `grep -r` showed no difference.
 
