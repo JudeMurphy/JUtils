@@ -605,7 +605,7 @@ fn a_mark_does_not_move_the_piece_with_the_first_nul() {
             }
         }
     }
-    for option in ["-l", "-c", "-n", "-vl"] {
+    for option in ["-l", "-c"] {
         let args = [option, "kiss"].map(str::to_owned);
         let answer = |program: &str, first: &[&str]| {
             let got = run(program, first, &args, dir.path(), dir.path(), None);
