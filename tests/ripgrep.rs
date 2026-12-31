@@ -628,6 +628,69 @@ fn a_file_ends_at_its_first_nul_however_large_it_is() {
     }
 }
 
+/// One thread of ripgrep keeps the buffer that a long row made larger. The files behind that row
+/// then end at another place before their first NUL.
+#[test]
+fn a_long_row_moves_the_ends_of_other_files() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    for (long, rows) in [(65_535, 40_000), (65_536, 40_000), (300_000, 99_000), (300_000, 20_000)] {
+        let folder = dir.path().join(format!("{long} {rows}"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"), "a".repeat(long) + "\n").unwrap();
+        fs::write(folder.join("b"), format!("kiss\n{}\0", "x\n".repeat(rows))).unwrap();
+        fs::write(folder.join("c"), "kiss\n").unwrap();
+        for (options, around) in [
+            (&["-l"][..], false),
+            (&["-n"], false),
+            (&["-C1"], true),
+            (&["-A9", "-e", "none"], true),
+        ] {
+            for one in ["--sort=path", "-j1"] {
+                let args = [&[one], options, &["-e", "kiss"]].concat();
+                let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+                let answer = |program: &str, first: &[&str]| {
+                    let got = run(program, first, &args, &folder, dir.path(), None);
+                    let text = String::from_utf8(got.stdout).unwrap();
+                    // With `-j1` alone ripgrep has the order of the folder.
+                    let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+                    lines.sort();
+                    (got.status.code(), lines)
+                };
+                let want = answer(&rg, &["--no-config"]);
+                let own = answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]);
+                // ripgrep is not there for what is left to it.
+                let left = own.0 == Some(127) && (long > 65_535 || around);
+                assert!(left || own == want, "{long} {args:?} {own:?} {want:?}");
+            }
+        }
+    }
+}
+
+/// The rows around a hit stay in the buffer of ripgrep. The next piece of the file is shorter then.
+#[test]
+fn rows_around_a_hit_move_the_piece_with_the_first_nul() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let row = "some row.\n";
+    for (before, behind) in [(10_000, 3_049), (6_600, 3), (6_000, 500), (6_000, 9)] {
+        let text = [&row.repeat(before), "needle\n", &row.repeat(behind), "\0"].concat();
+        fs::write(dir.path().join("f"), &text).unwrap();
+        for option in ["-C100", "-B9", "-A9", "-lC9"] {
+            let args = [option, "needle"].map(str::to_owned);
+            let answer = |program: &str, first: &[&str]| {
+                let got = run(program, first, &args, dir.path(), dir.path(), None);
+                (got.status.code(), String::from_utf8(got.stdout).unwrap())
+            };
+            let want = answer(&rg, &["--no-config"]);
+            let own = answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]);
+            // ripgrep is not there for what is left to it.
+            let left = own.0 == Some(127) && text.len() > 65_536;
+            assert!(left || own == want, "{before} {args:?} {own:?} {want:?}");
+        }
+    }
+}
+
 /// ripgrep reads three bytes to look for a mark. They are a piece of their own only without one.
 #[test]
 fn a_mark_does_not_move_the_piece_with_the_first_nul() {

@@ -719,6 +719,10 @@ struct Search<'a> {
     left: Option<AtomicIsize>,
     /// Something was left out, because nobody would read it.
     early: AtomicBool,
+    /// A row did not fit into the buffer of ripgrep, which stays larger from then on.
+    wide: AtomicBool,
+    /// Rows count although there is a NUL behind them. How many depends on that buffer.
+    late: AtomicBool,
     choice: Choice,
     names: bool,
     /// Device and number of the file that takes the answer.
@@ -952,6 +956,7 @@ impl<'a> Search<'a> {
             && matches!(self.judge.as_ref()?.matcher, Some(Matcher::Text(..)))
         {
             drop(turn);
+            self.wide.store(true, Ordering::Relaxed);
             self.count_file(&file, &meta)?
         } else {
             let size = read(&mut file, buffer)?;
@@ -1069,6 +1074,10 @@ impl<'a> Search<'a> {
             if given {
                 return None;
             }
+            // The rows around a hit stay in the buffer of ripgrep, so its pieces end elsewhere.
+            if nul >= PIECE && self.before() + self.after() > 0 {
+                return None;
+            }
             // Only whole lines of the pieces before the one with the NUL are searched.
             // The first three bytes are a piece if a line ends there and they are no mark.
             let mut whole = match memrchr(b'\n', &rows[..rows.len().min(3)]) {
@@ -1076,6 +1085,7 @@ impl<'a> Search<'a> {
                 _ => 0,
             };
             while whole + PIECE <= nul {
+                self.late.store(true, Ordering::Relaxed);
                 whole += memrchr(b'\n', &rows[whole..whole + PIECE]).map(|i| i + 1)?;
             }
             rows = &rows[..whole];
@@ -1091,6 +1101,8 @@ impl<'a> Search<'a> {
                 return None;
             }
             warning = Some(nul);
+        } else if has_long_row(rows) {
+            self.wide.store(true, Ordering::Relaxed);
         }
         let ask = self.ask;
         if ask.count {
@@ -1171,6 +1183,18 @@ impl<'a> Search<'a> {
     fn after(&self) -> usize {
         self.ask.after.unwrap_or(self.ask.around)
     }
+}
+
+/// Whether a row has the length of a piece without its line end.
+fn has_long_row(rows: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(piece) = rows.get(at..at + PIECE) {
+        match memrchr(b'\n', piece) {
+            Some(end) => at += end + 1,
+            None => return true,
+        }
+    }
+    false
 }
 
 /// Reads a file, or its start with the first NUL. ripgrep does not go on behind that either.
@@ -1425,6 +1449,8 @@ pub(crate) fn run_in(
         full: AtomicBool::new(false),
         left: shell.map(|_| AtomicIsize::new(SHELL_LIMIT as isize)),
         early: AtomicBool::new(false),
+        wide: AtomicBool::new(false),
+        late: AtomicBool::new(false),
         limit: if folders.is_empty() && files.len() <= MANY {
             1
         } else {
@@ -1516,7 +1542,9 @@ pub(crate) fn run_in(
         search.turns.pause();
     }
     let nothing = ask.paths.is_empty() && !piped && !ask.files && !search.searched.into_inner();
-    if nothing || search.failed.into_inner() {
+    // Several threads have a buffer each, and nobody knows who gets which file.
+    let moved = alone && search.wide.into_inner() && search.late.into_inner();
+    if nothing || moved || search.failed.into_inner() {
         return None;
     }
     let mut found = search.found.into_inner().unwrap();
