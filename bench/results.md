@@ -152,7 +152,9 @@ These numbers are from a quiet Mac. Turns help while the programs that open file
 | `grep -r`, 4 | 744 → 877, tie | 1,773 → 1,980, slower | 4,093 → 3,958, tie |
 | `grep -r`, 8 | 1,265 → 1,255, tie | 2,508 → **1,745** | 4,041 → 3,725, tie |
 
-There were 25 pairs with 1 agent, 11 to 21 with 10 and 7 with 30, in one random order. The slower case lost 9 of 11 pairs. With 30 agents and `grep -r` the first three rounds took 740 to 838 ms, and the later ones, when the Mac was busier, as long as before.
+There were 25 pairs with 1 agent, 11 to 21 with 10 and 7 with 30, in one random order. With 30 agents and `grep -r` the first three rounds took 740 to 838 ms, and the later ones, when the Mac was busier, as long as before.
+
+The slower case lost 9 of 11 pairs. We ran it again on a calmer Mac, 42 pairs with 4 programs and 21 with 2. It was about 8% slower, because the programs beside it now get a fair share: ours opened 65 to 68% of all files instead of 70 or 71%. With nothing beside it ten agents took 377 ms instead of 456 in 11 of 11 pairs, and a third of the processor time.
 
 `grep -rni` no longer leaves files with letters other than ASCII to macOS grep. In one source folder it went from 495 to 16.0 ms alone, from 917 to 244 ms with 10 agents and from 1,928 to 784 ms with 30. ripgrep took 30.3, 434 and 1,303 ms. These 31, 15 and 9 rounds compare the builds just before and after that change. Five other forms of `grep -r` showed no difference.
 
