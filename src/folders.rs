@@ -10,7 +10,7 @@ use crate::tree::{Matcher, Request};
 use memchr::{memchr, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     ffi::{CStr, CString, OsStr},
     fs::File,
     io::{self, Read, Seek, Write},
@@ -1404,7 +1404,9 @@ pub(crate) fn later<'a>(stages: impl Iterator<Item = &'a [&'a str]>) -> Vec<Vec<
         if paths.is_empty() {
             all.push(here.clone());
         }
-        all
+        // Without a link, once for all commands before it.
+        let real = |path: PathBuf| (path, OnceCell::new());
+        all.into_iter().map(real).collect()
     };
     let all: Vec<_> = all
         .iter_mut()
@@ -1414,8 +1416,10 @@ pub(crate) fn later<'a>(stages: impl Iterator<Item = &'a [&'a str]>) -> Vec<Vec<
     (1..=all.len())
         .map(|next| {
             let later = all[next..].iter().flatten();
-            let read = later.filter(|later| all[next - 1].iter().any(|now| meet(now, later)));
-            read.filter_map(|path| path.canonicalize().ok()).collect()
+            let read =
+                later.filter(|(later, _)| all[next - 1].iter().any(|(now, _)| meet(now, later)));
+            read.filter_map(|(path, real)| real.get_or_init(|| path.canonicalize().ok()).clone())
+                .collect()
         })
         .collect()
 }
@@ -1953,8 +1957,8 @@ fn a_batch_reads_again_only_what_has_changed() {
 fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
-    let [one, two] = ["one", "two"].map(|name| format!("{root}/{name}"));
-    for name in [&one, &two] {
+    let [one, two, long] = ["one", "two", "one2"].map(|name| format!("{root}/{name}"));
+    for name in [&one, &two, &long] {
         std::fs::create_dir_all(format!("{name}/in")).unwrap();
         std::fs::write(format!("{name}/file"), "").unwrap();
     }
@@ -1978,6 +1982,7 @@ fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
         (vec!["grep", "-rn", "a", &one, ":::", "rg", "b", &one], "1 -"),
         (vec!["rg", "a", ":::", "grep", "-r", "-e", "b"], ". -"),
         (vec!["rg", "a", &one, ":::", "rg", "b", &two], "- -"),
+        (vec!["rg", "a", &one, ":::", "rg", "b", &long], "- -"),
         (vec!["rg", "a", &one, ":::", "grep", "-n", "b", &one], ""),
         (vec!["rg", "a", &one, &inner, ":::", "cat", &file], ""),
         (vec!["rg", "a", &file, ":::", "rg", "b", &one], "- -"),
