@@ -243,7 +243,17 @@ An open MCP session or worker now keeps what it has read and asks macOS whether 
 | First question of a new session | 89.2 → 84.7, tie | 2,337 → 2,015 | not measured |
 | Eight reads with `jutils_read` | 0.39 → 0.40, tie | 2.13 → 2.20, tie | 8.18 → 8.17, tie |
 
-There were 15 rounds with 1 session, 7 with 10 and only 2 with 30 on December 31, 2026, and the new build won all but one of them in the first four rows. The first question had 5 and 3 rounds. A session keeps up to 32 MiB of text, so in this project it reads about 1,500 files again for each question. In a project that fits it reads only what has changed. Memory went from 67 to 61 MB per session.
+There were 15 rounds with 1 session, 7 with 10 and only 2 with 30 on December 31, 2026, and the new build won all but one of them in the first four rows. The first question had 5 and 3 rounds. That build kept up to 32 MiB of text per session, so in this project it read about 1,500 files again for each question. Memory went from 67 to 61 MB per session.
+
+A session now keeps a 1,024th of the memory of the Mac, between 32 and 256 MiB. On this Mac with 512 GB the project fits, and only what has changed is read. `10d22f1` → this change, medians in milliseconds.
+
+| Question | 1 session | 10 sessions | 30 sessions |
+|---|---:|---:|---:|
+| `jutils_understand`, another symbol | 60.4 → **19.5** | 423 → **95.9** | 1,171 → **319** |
+| The same symbol after an edit | 47.4 → **7.3** | 407 → **79.4** | 1,200 → **299** |
+| `jutils_search_many`, one word | 51.3 → **15.4** | 437 → **144** | 1,283 → **450** |
+
+It was ahead in each of 15, 7 and 3 rounds. The first question of a new session and eight reads were ties. A session takes 86 MB here instead of 64. A Mac with 32 GB or less keeps the old limit.
 
 ### Long lists of files
 

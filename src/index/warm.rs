@@ -53,6 +53,14 @@ type Checked<T> = io::Result<Result<(Box<Entry<T>>, bool), &'static str>>;
 /// Answers that are made in advance hold no more new memory than this and one per thread.
 const HELD: usize = 2 << 20;
 
+/// What stays for the next question: a 1,024th of the memory of this Mac, 32 to 256 MiB.
+fn room() -> usize {
+    // SAFETY: sysconf only reads two numbers.
+    let size = |name| usize::try_from(unsafe { libc::sysconf(name) }).unwrap_or(0);
+    let memory = size(libc::_SC_PHYS_PAGES).saturating_mul(size(libc::_SC_PAGESIZE));
+    (memory >> 10).clamp(32 << 20, 256 << 20)
+}
+
 /// The answer of a file whose bytes are the ones of `row`.
 fn again<T: Default>(
     path: &Path,
@@ -219,7 +227,9 @@ impl<T: Default + Send> Memo<T> {
             None
         };
         self.files.reserve(old.len());
-        let mut budget = 32usize << 20;
+        // A process with one answer has no next question.
+        let once = crate::stamp::ONCE.load(Ordering::Relaxed);
+        let mut budget = if once { 0 } else { room() };
         let (mut reused, mut rescanned) = (0, 0);
         let mut accept = |p: &Path, row: Checked<T>| -> io::Result<()> {
             match row? {
@@ -333,6 +343,29 @@ fn only_changed_files_are_searched_again() {
     };
     let open: Vec<_> = paths.iter().filter(|path| opens(path)).collect();
     assert_eq!(open, [&paths[5]]);
+}
+
+#[test]
+fn a_mac_with_much_memory_keeps_a_large_project() {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let text = "fn one() {}\n".repeat(160_000);
+    let paths: Vec<_> = (0..20)
+        .map(|i| dir.path().join(format!("{i:02}.rs")))
+        .collect();
+    for path in &paths {
+        std::fs::write(path, &text).unwrap();
+    }
+    let mut memo = Memo::default();
+    let mut scan = |q: &str| {
+        let visit = |_: &Path, _: &[u8]| Ok(((), 0));
+        memo.scan(".", &[q], &paths, &Turns::new(), visit, |_, _| Ok(()))
+            .unwrap();
+        memo.files.len()
+    };
+    // 37 MiB, more than the 32 that every Mac keeps.
+    let kept = paths.len().min(room() / (text.len() + 1024));
+    assert!(kept >= 17);
+    assert_eq!((scan("a"), scan("b")), (kept, kept));
 }
 
 #[test]
