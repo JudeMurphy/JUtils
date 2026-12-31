@@ -462,6 +462,10 @@ impl Present {
 /// The text of a file, or nothing when ripgrep has to read it itself. That one also waits until
 /// somebody writes into a pipe with such a name.
 fn text(path: &Path) -> std::io::Result<Option<String>> {
+    // To open a pipe would let somebody go who waits there for ripgrep.
+    if !fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
     let mut bytes = Vec::with_capacity(8 << 10);
     let mut options = fs::OpenOptions::new();
     let file = options.read(true).custom_flags(libc::O_NONBLOCK).open(path)?;

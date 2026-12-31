@@ -976,6 +976,7 @@ fn worktrees_use_the_rules_of_their_repository() {
 /// Nobody writes into these pipes, so a search that opened one would never end.
 #[test]
 fn pipes_in_place_of_rules_are_left_to_ripgrep() {
+    use std::os::unix::fs::OpenOptionsExt;
     use wait_timeout::ChildExt;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();
@@ -986,21 +987,37 @@ fn pipes_in_place_of_rules_are_left_to_ripgrep() {
     for (name, own) in [("none", true), ("git/commondir", false), ("one/.ignore", false)] {
         let status = Command::new("mkfifo").arg(home.join(name)).status();
         assert!(status.unwrap().success());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_jutils"))
-            .args(["batch", "rg", "-l", "x"])
-            .current_dir(home.join("one"))
-            .env("HOME", &home)
-            .env("PATH", "/usr/bin:/bin")
-            .env_remove("RIPGREP_CONFIG_PATH")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "echo rule > \"$0\""])
+            .arg(home.join(name))
             .spawn()
             .unwrap();
-        let ended = child.wait_timeout(std::time::Duration::from_secs(20)).unwrap();
-        if ended.is_none() {
-            child.kill().unwrap();
+        // In one of these the writer waits already.
+        for _ in 0..5 {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_jutils"))
+                .args(["batch", "rg", "-l", "x"])
+                .current_dir(home.join("one"))
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("RIPGREP_CONFIG_PATH")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let ended = child.wait_timeout(std::time::Duration::from_secs(20)).unwrap();
+            if ended.is_none() {
+                child.kill().unwrap();
+            }
+            assert_eq!(ended.map(|status| status.success()), Some(own), "{name}");
         }
-        assert_eq!(ended.map(|status| status.success()), Some(own), "{name}");
+        // The text is still there for ripgrep.
+        let mut options = fs::File::options();
+        let options = options.read(true).custom_flags(libc::O_NONBLOCK);
+        let mut pipe = options.open(home.join(name)).unwrap();
+        writer.wait().unwrap();
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "rule\n", "{name}");
         fs::remove_file(home.join(name)).unwrap();
     }
 }
