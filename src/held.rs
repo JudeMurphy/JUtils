@@ -9,8 +9,9 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::{CString, OsStr},
-    os::unix::ffi::OsStrExt,
-    path::Path,
+    fs::File,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -37,15 +38,40 @@ pub(crate) struct Held {
     files: Map<[u8]>,
     folders: Map<Names>,
     size: AtomicUsize,
+    /// Where later searches go, without a slash at the end. Nothing else is kept.
+    later: Vec<Vec<u8>>,
 }
 
 thread_local! {
     static HELD: RefCell<Option<Arc<Held>>> = const { RefCell::new(None) };
 }
 
-/// From now on the searches that this thread starts keep what they read.
-pub(crate) fn share() {
-    HELD.set(Some(Arc::default()));
+/// The next search of this thread uses what the ones before it have kept. It keeps what it reads in
+/// these folders, whose paths hold no link.
+pub(crate) fn share(later: Vec<PathBuf>) {
+    let bytes = |path: PathBuf| {
+        let mut path = path.into_os_string().into_vec();
+        path.pop_if(|last| *last == b'/');
+        path
+    };
+    let later = later.into_iter().map(bytes).collect();
+    HELD.with_borrow_mut(|held| {
+        // The search before this one has ended, so nobody else has it.
+        let old = held.take().and_then(Arc::into_inner).unwrap_or_default();
+        *held = Some(Arc::new(Held { later, ..old }));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn forget() {
+    HELD.set(None);
+}
+
+/// Keeps from now on all that a search reads.
+#[cfg(test)]
+pub(crate) fn fresh() {
+    forget();
+    share(vec!["/".into()]);
 }
 
 pub(crate) fn held() -> Option<Arc<Held>> {
@@ -58,6 +84,15 @@ fn known<T: ?Sized>(all: &Map<T>, path: &[u8]) -> Option<Arc<T>> {
 }
 
 impl Held {
+    /// The stamp of an open file or folder that is not read yet, if a later search goes there.
+    pub(crate) fn stamp(&self, path: &[u8], file: &File) -> Option<Stamp> {
+        let inside = |folder: &Vec<u8>| {
+            let rest = path.strip_prefix(&folder[..]);
+            rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
+        };
+        self.later.iter().any(inside).then(|| Stamp::open(file))?
+    }
+
     /// What is in this file now, unless it has to be read for that.
     pub(crate) fn file(&self, path: &[u8]) -> Option<Arc<[u8]>> {
         known(&self.files, path)

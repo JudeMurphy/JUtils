@@ -879,7 +879,7 @@ impl<'a> Search<'a> {
         } else {
             let turn = self.turns.take();
             let folder = open(&name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-            let stamp = held.and_then(|_| crate::stamp::Stamp::open(&folder));
+            let stamp = held.and_then(|held| held.stamp(name.to_bytes(), &folder));
             let mut folder = Folder::of(folder, shown.clone(), root)?;
             #[cfg(test)]
             meanwhile(held, &path);
@@ -965,7 +965,7 @@ impl<'a> Search<'a> {
             if self.is_target(&file)? {
                 return Some(());
             }
-            let stamp = held.and_then(|_| crate::stamp::Stamp::open(&file));
+            let stamp = held.and_then(|held| held.stamp(&path, &file));
             let size = read(&mut file, buffer)?;
             #[cfg(test)]
             meanwhile(held, &path);
@@ -1387,25 +1387,37 @@ pub(crate) fn quiet(fd: RawFd) -> bool {
     !matches!(mode, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK)
 }
 
-/// Whether a search among these commands goes through a folder of an earlier one.
-pub(crate) fn meet<'a>(stages: impl Iterator<Item = &'a [&'a str]>) -> bool {
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for paths in stages.filter_map(roots) {
-        let Ok(here) = crate::paths::current_dir() else {
-            return false;
-        };
-        let mut now: Vec<_> = paths.iter().map(|path| here.join(path)).collect();
-        now.retain(|path| path.is_dir());
+/// For each of these commands the folders in which later searches read again what it reads, without
+/// a link in their paths.
+pub(crate) fn later<'a>(stages: impl Iterator<Item = &'a [&'a str]>) -> Vec<Vec<PathBuf>> {
+    let mut all: Vec<_> = stages.map(roots).collect();
+    let here = match all.iter().flatten().count() {
+        0 | 1 => None,
+        _ => crate::paths::current_dir().ok(),
+    };
+    let Some(here) = here else {
+        return Vec::new();
+    };
+    let folders = |paths: Vec<&str>| {
+        let mut all: Vec<_> = paths.iter().map(|path| here.join(path)).collect();
+        all.retain(|path| path.is_dir());
         if paths.is_empty() {
-            now.push(here);
+            all.push(here.clone());
         }
-        let inside = |now: &Path, old: &Path| now.starts_with(old) || old.starts_with(now);
-        if (now.iter()).any(|now| seen.iter().any(|old| inside(now, old))) {
-            return true;
-        }
-        seen.extend(now);
-    }
-    false
+        all
+    };
+    let all: Vec<_> = all
+        .iter_mut()
+        .map(|paths| paths.take().map_or_else(Vec::new, folders))
+        .collect();
+    let meet = |now: &Path, later: &Path| now.starts_with(later) || later.starts_with(now);
+    (1..=all.len())
+        .map(|next| {
+            let later = all[next..].iter().flatten();
+            let read = later.filter(|later| all[next - 1].iter().any(|now| meet(now, later)));
+            read.filter_map(|path| path.canonicalize().ok()).collect()
+        })
+        .collect()
 }
 
 /// The paths of a search that this process answers.
@@ -1893,7 +1905,7 @@ fn a_change_while_a_batch_reads_shows_in_its_next_search() {
     for name in ["changes", "grows/a"] {
         std::fs::write(root.join(name), "disk 1\n").unwrap();
     }
-    crate::held::share();
+    crate::held::fresh();
     let mut out = Vec::new();
     for _ in 0..2 {
         out.clear();
@@ -1919,7 +1931,7 @@ fn a_batch_reads_again_only_what_has_changed() {
         let root = format!("{}/", root.display());
         String::from_utf8(out).unwrap().replace(&root, "")
     };
-    crate::held::share();
+    crate::held::fresh();
     let first = "a:disk 1\nb:disk 1\nin/c:disk 1\nin/d:disk 1\nin/left out:disk 1\n";
     assert_eq!(rows(), first);
     crate::held::mark();
@@ -1947,34 +1959,48 @@ fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
         std::fs::write(format!("{name}/file"), "").unwrap();
     }
     let (inner, file) = (format!("{one}/./in"), format!("{one}/file"));
+    // For each command the folders that count for it: 1, 2, i for `one/in` and a dot for this one.
     for (batch, want) in [
-        (vec!["rg", "a", &one, ":::", "rg", "b", &one], true),
+        (vec!["rg", "a", &one, ":::", "rg", "b", &one], "1 -"),
         (
             vec!["rg", "a", &one, ":::", "rg", "b", &inner, "::", "sort"],
-            true,
+            "i -",
         ),
         (
             vec!["rg", "a", &inner, ":::", "ls", ":::", "rg", "b", &two, &one],
-            true,
+            "1 - -",
         ),
-        (vec!["rg", "a", ":::", "rg", "-g", "*.rs", "b", "."], true),
-        (vec!["grep", "-rn", "a", &one, ":::", "rg", "b", &one], true),
-        (vec!["rg", "a", ":::", "grep", "-r", "-e", "b"], true),
-        (vec!["rg", "a", &one, ":::", "rg", "b", &two], false),
-        (vec!["rg", "a", &one, ":::", "grep", "-n", "b", &one], false),
-        (vec!["rg", "a", &one, &inner, ":::", "cat", &file], false),
-        (vec!["rg", "a", &file, ":::", "rg", "b", &one], false),
+        (
+            [&["rg", "a", &one, &two][..], &["rg", "b", &two], &["rg", "c"]].join(&":::"),
+            "2 - -",
+        ),
+        (vec!["rg", "a", ":::", "rg", "-g", "*.rs", "b", "."], ". -"),
+        (vec!["grep", "-rn", "a", &one, ":::", "rg", "b", &one], "1 -"),
+        (vec!["rg", "a", ":::", "grep", "-r", "-e", "b"], ". -"),
+        (vec!["rg", "a", &one, ":::", "rg", "b", &two], "- -"),
+        (vec!["rg", "a", &one, ":::", "grep", "-n", "b", &one], ""),
+        (vec!["rg", "a", &one, &inner, ":::", "cat", &file], ""),
+        (vec!["rg", "a", &file, ":::", "rg", "b", &one], "- -"),
         (
             vec!["rg", "a", &one, "::", "head", ":::", "rg", "b", &one],
-            false,
+            "",
         ),
-        (
-            vec!["rg", "--json", "a", &one, ":::", "rg", "b", &one],
-            false,
-        ),
+        (vec!["rg", "--json", "a", &one, ":::", "rg", "b", &one], ""),
     ] {
+        let known = [
+            (".".into(), "."),
+            (one.clone(), "1"),
+            (two.clone(), "2"),
+            (inner.clone(), "i"),
+        ];
+        let known = known.map(|(path, sign)| (std::fs::canonicalize(path).unwrap(), sign));
+        let sign = |path: &PathBuf| known.iter().find(|(known, _)| known == path).unwrap().1;
         let stages = batch.split(|word| *word == ":::");
-        assert_eq!(meet(stages), want, "{batch:?}");
+        let got = later(stages).into_iter().map(|all| match &all[..] {
+            [] => "-".to_owned(),
+            all => all.iter().map(sign).collect(),
+        });
+        assert_eq!(got.collect::<Vec<_>>().join(" "), want, "{batch:?}");
     }
 }
 

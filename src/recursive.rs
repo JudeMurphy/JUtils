@@ -465,7 +465,7 @@ impl Search<'_> {
             Some(rows.len())
         } else {
             let f = file.insert(open(&place).ok()?);
-            stamp = held.and_then(|_| crate::stamp::Stamp::open(f));
+            stamp = held.and_then(|held| held.stamp(place.as_os_str().as_encoded_bytes(), f));
             // One read shows a file as it was at one moment. A longer one is checked at the end.
             f.read(&mut buf[..SMALL]).ok().filter(|&n| n < SMALL)
         };

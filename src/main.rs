@@ -763,15 +763,17 @@ fn recursive_stage(tool: &str, args: &[&str], c: bool, out: &mut impl Write) -> 
 // Each stage answers from its inputs as they are then. Never pass a batch operand to a shell.
 fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
     #[cfg(target_os = "macos")]
-    if folders::meet(args.split(|s| *s == ":::")) {
-        held::share();
-    }
+    let mut later = folders::later(args.split(|s| *s == ":::")).into_iter();
     let mut first = None;
     for (i, stage) in args.split(|s| *s == ":::").enumerate() {
         let Some((tool, argv)) = stage.split_first() else {
             eprintln!("jutils: empty batch stage {}", i + 1);
             return ExitCode::from(2);
         };
+        #[cfg(target_os = "macos")]
+        if let Some(later) = later.next() {
+            held::share(later);
+        }
         #[cfg(target_os = "macos")]
         let filtered = *tool != "pipe" && stages::has_filter(stage);
         #[cfg(not(target_os = "macos"))]
@@ -895,6 +897,10 @@ fn a_batch_keeps_the_files_of_a_folder_that_it_searches_twice() {
     };
     let twice = ["rg", "one", path, ":::", "rg", "-c", "one", path];
     assert_eq!((kept(&twice[..3]), kept(&twice)), (0, 3));
+    // Nobody reads after the last search, and names alone need no file.
+    let names = ["rg", "--files", path, ":::", "rg", "one", path];
+    held::forget();
+    assert_eq!(kept(&names), 0);
 }
 
 /// Each recursive grep of a batch opened all files of its folders once more.
@@ -925,7 +931,7 @@ fn a_batch_greps_again_only_what_has_changed() {
         rows.sort();
         rows.join(", ")
     };
-    held::share();
+    held::fresh();
     assert_eq!(rows("rg"), "a:disk 1, b:disk 1, changes:disk 1");
     let want = "Binary file long matches, a:disk 1, b:disk 1, changes:disk 9";
     assert_eq!(rows("grep"), want);
@@ -934,7 +940,7 @@ fn a_batch_greps_again_only_what_has_changed() {
     std::fs::write(root.join("b"), "disk 2\n").unwrap();
     let want = "a:memory, b:disk 2, changes:disk 9";
     assert_eq!([rows("grep"), rows("rg")], [want, want]);
-    held::share();
+    held::fresh();
     assert_eq!(rows("grep"), "a:disk 1, b:disk 2, changes:disk 9");
     std::fs::write(root.join("changes"), "disk 1\n").unwrap();
     assert_eq!(rows("grep"), "a:disk 1, b:disk 2, changes:disk 1");
