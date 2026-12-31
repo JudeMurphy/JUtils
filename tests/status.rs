@@ -706,7 +706,18 @@ fn commits_with_wrong_dates_are_counted_by_git() {
     const PARENT: &str = "1000;1100 1;500 2;1200 2;1300 3 4";
     // It is further down, and the first commit of all.
     const FIRST: &str = "1000;400 1;500 2;1200 1;1300 3 4";
-    for (git, commits) in gits().flat_map(|git| [(git, PARENT), (git, FIRST)]) {
+    let two = [(4, 2, "ahead 2"), (2, 4, "behind 2")];
+    // The dates are right, but each branch merges the other again and again. So all paths meet only
+    // in the first commit, and Git stops long before that one.
+    let mut cross = "1000;1010 1;1015 1".to_owned();
+    for i in 1..150 {
+        let (one, other) = (2 * i, 2 * i + 1);
+        cross += &format!(";{} {one} {other}", 1010 + 10 * i);
+        cross += &format!(";{} {other} {one}", 1015 + 10 * i);
+    }
+    let last = [(299, 300, "ahead 1, behind 1")];
+    let cases = [(PARENT, &two[..]), (FIRST, &two), (&cross, &last)];
+    for (git, (commits, places)) in gits().flat_map(|git| cases.map(|case| (git, case))) {
         let mut place = Place::new(git);
         place.extra = vec![("LANG", "en_US.UTF-8".into())];
         let repo = place.repo();
@@ -734,7 +745,7 @@ fn commits_with_wrong_dates_are_counted_by_git() {
         };
         stand(4, 4);
         place.same(&repo, ARGS);
-        for (own, other, line) in [(4, 2, "ahead 2"), (2, 4, "behind 2")] {
+        for &(own, other, line) in places {
             stand(own, other);
             place.left_to_git(ARGS);
             let real = place.command(git, &repo).args(ARGS).output().unwrap();
@@ -777,7 +788,12 @@ fn the_line_of_the_branch_is_the_one_of_git() {
         let mut seed = Seed::new(back as u64 + 1);
         let ids = history(&place, &mut seed, back, false);
         fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
-        for _ in 0..25 {
+        for round in 0..25 {
+            if round == 12 {
+                // As `clone --single-branch` writes it.
+                let fetch = "+refs/heads/main:refs/remotes/origin/main";
+                place.run(&["config", "remote.origin.fetch", fetch]);
+            }
             for name in ["heads/main", "remotes/origin/main"] {
                 let id = &ids[seed.below(ids.len())];
                 fs::write(repo.join(".git/refs").join(name), format!("{id}\n")).unwrap();
@@ -790,6 +806,13 @@ fn the_line_of_the_branch_is_the_one_of_git() {
         }
         place.run(&["pack-refs", "--all"]);
         compare(&place);
+        // It says nothing about this branch.
+        let fetch = "+refs/heads/other:refs/remotes/origin/other";
+        place.run(&["config", "remote.origin.fetch", fetch]);
+        place.left_to_git(FORMS[0]);
+        compare(&place);
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        place.run(&["config", "remote.origin.fetch", fetch]);
         // Another language, and a name that needs its long form.
         place.extra = vec![("LANG", "de_DE.UTF-8".into())];
         place.left_to_git(FORMS[0]);
@@ -959,10 +982,23 @@ fn a_difference_between_two_states_is_the_one_of_git() {
         // Git looks at the attributes of a file for the exit code alone too, and can complain.
         place.write(".gitattributes", "!top.txt text\n");
         left("diff --quiet start HEAD -- top.txt");
+        left("diff --exit-code --name-only start HEAD -- top.txt");
+        left("diff --cached --name-status --exit-code start -- top.txt");
         same("diff --name-only start HEAD -- top.txt");
         // A file that was only touched behind one that differs. Git writes its index then.
+        for path in [".gitattributes", "same"] {
+            fs::remove_file(repo.join(path)).unwrap();
+        }
+        same("diff --quiet HEAD -- many");
         old(&repo.join("many/009.txt"), 5);
         left("diff --quiet HEAD -- many");
+        // So many lines take more memory here than in Git, but not one small file after the other.
+        for i in 10..60 {
+            place.change(&format!("many/{i:03}.txt"), "a\n".repeat(50_000));
+        }
+        same("diff --stat -- many/01* many/02* many/03* many/04* many/05*");
+        place.change("many/008.txt", "a\n".repeat(2_200_000));
+        left("diff --stat -- many/008.txt");
         // A commit that has lost its files.
         let tree = show(&place.real(&repo, &["rev-parse", "side^{tree}"]));
         let object = repo
@@ -1707,6 +1743,66 @@ fn a_change_in_the_second_of_the_index_is_seen() {
         let status = place.native(&place.repo(), STATUS).unwrap();
         assert_eq!(show(&status) == " M same\n", seen, "{more}");
     }
+}
+
+/// Without lines in the answer Git reads a changed file only when it has the size of the old one.
+#[test]
+fn another_size_is_enough_for_a_name() {
+    let place = usual(APPLE);
+    let repo = place.repo();
+    let text = |i: usize| format!("{i}\n{}", "some words in a line\n".repeat(200 + i));
+    for i in 0..3 {
+        place.write(&format!("near/{i}"), text(i));
+    }
+    place.commit();
+    let mode = |path: &str, mode| {
+        fs::set_permissions(repo.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for pack in [false, true] {
+        if pack {
+            // Git stores two of them as steps from the third one.
+            place.run(&["repack", "-qadf"]);
+        }
+        for i in 0..3 {
+            let path = &format!("near/{i}");
+            place.change(path, "other\n");
+            // Nobody can read it.
+            mode(path, 0o200);
+            for form in ["--name-only", "--name-status"] {
+                place.same(&repo, &["diff", form, "--", path]);
+            }
+            // For an exit code Git wants to read it all the same, and complains.
+            place.left_to_git(&["diff", "--quiet", "--", path]);
+            place.left_to_git(&["diff", "--exit-code", "--name-only", "--", path]);
+            mode(path, 0o644);
+            place.same(&repo, &["diff", "--quiet", "--", path]);
+            place.run(&["add", path]);
+            // The file is the one of the commit again, and only its content shows that.
+            place.change(path, text(i));
+            place.left_to_git(&["diff", "--name-only", "HEAD", "--", path]);
+            place.run(&["add", path]);
+        }
+    }
+    // The first change is enough for a code without names.
+    place.change("near/0", "other\n");
+    place.change("near/1", "other\n");
+    mode("near/1", 0o200);
+    place.same(&repo, &["diff", "--quiet", "--", "near"]);
+    place.left_to_git(&["diff", "--exit-code", "--name-only", "--", "near"]);
+    mode("near/1", 0o644);
+    place.same(&repo, &["diff", "--exit-code", "--name-only", "--", "near"]);
+}
+
+/// Git follows no such link and says so, also when nothing new is there.
+#[test]
+fn an_ignore_file_that_is_a_link_is_left_to_git() {
+    let place = usual(APPLE);
+    let below = &["status", "--short", "--", "src/deep/er"];
+    place.same(&place.repo(), below);
+    place.link("src/deep/.gitignore", "er/code.rs");
+    place.left_to_git(below);
+    place.commit();
+    place.left_to_git(SHORT);
 }
 
 #[test]

@@ -697,6 +697,11 @@ pub(crate) fn read_for(
     if locks && (0..entries.len()).any(|row| entries.entry(row).written() >= stamp) {
         return None;
     }
+    // It complains about an ignore file that is a link.
+    let mut rows = (0..entries.len()).map(|row| entries.entry(row));
+    if rows.any(|entry| entry.mode() == LINK && entry.path().ends_with(".gitignore")) {
+        return None;
+    }
     let places = Places::new(&paths, &call.from()?, top, "")?;
     // Any other place could be a part of something new that Git shows as a whole.
     if !places.tracked(entries, top) {
@@ -707,18 +712,24 @@ pub(crate) fn read_for(
     let tree = Tree::new(entries, &index, true, false)?;
     let mut compare = Compare::new(repo, entries, &places)?;
     let _inside = Inside::new(&call)?;
+    // Git has to answer when this line is not clear, so it comes before all work on the files.
+    let mut out = match branch {
+        true => repo.heading()?.into_bytes(),
+        false => Vec::new(),
+    };
     let head = || {
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
         let staged = commit.tree()?;
         compare.run(Some(List::Commit(staged)), Some(List::Index(0)), "")?;
+        // Known early, this ends the look at the files too.
+        if moved(compare.files.values()) {
+            return None;
+        }
         // Git reads that tree also when the index holds the same one, and ends when it cannot.
         (repo.objects()?.read(&staged)?.0 == TREE).then_some(())
     };
     let mut found = tree.run(tree.folders(wanted), head)?;
     let staged = compare.files;
-    if moved(staged.values()) {
-        return None;
-    }
     // For each path what is staged, and what the working tree has instead.
     let mut lines = BTreeMap::new();
     for (path, pair) in &staged {
@@ -741,10 +752,6 @@ pub(crate) fn read_for(
         } else {
             found
         })
-    };
-    let mut out = match branch {
-        true => repo.heading()?.into_bytes(),
-        false => Vec::new(),
     };
     for (row, change) in changes {
         let entry = entries.entry(row);

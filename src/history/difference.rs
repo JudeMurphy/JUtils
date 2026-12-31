@@ -6,6 +6,7 @@ use super::entries::{Entries, LINK};
 use super::patch::patch;
 use super::picture::{Content, Row, columns, content, picture, text};
 use super::places::Places;
+use super::state::{Kind, linked};
 use super::status::{Call, Caller, Change, Inside, Tree, blob, front, open, shared, whole};
 use super::*;
 use crate::files::privacy::private;
@@ -16,6 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The answer waits until all files are read.
 const TOTAL: usize = 32 << 20;
+/// What the texts in work at the same time may take, each line with its place in the lists. Git
+/// needs less for more than that.
+const ROOM: usize = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Show {
@@ -301,9 +305,81 @@ struct Work<'a> {
     objects: &'a Objects,
     files: Vec<(String, Pair, Content)>,
     threads: usize,
+    /// Somebody asks for the exit code.
+    code: bool,
+    /// What the files in work take now.
+    taken: AtomicUsize,
 }
 
 impl Work<'_> {
+    /// A file as it is now, and whether its entry has this content. The inner None is one that does
+    /// not differ after all.
+    fn local(
+        &self,
+        row: usize,
+        change: Change,
+        said: Content,
+        old: Option<Stored>,
+    ) -> Option<Option<(Side, bool)>> {
+        let entry = self.entries.entry(row);
+        let (mode, data) = content(entry, said)?;
+        let id = blob(&data)?;
+        // Git asks the content of a file that is as old as the index.
+        let named = change == Change::Recent && (entry.mode(), entry.id()) == (mode, id);
+        if old == Some((mode, id)) {
+            // It writes its index when a file was only touched.
+            return named.then_some(None);
+        }
+        Some(Some((Side { mode, id, data }, named)))
+    }
+
+    /// Whether a file differs, for an answer without its lines. Like Git this reads a file only when
+    /// its kind and its size are the old ones.
+    fn differs(&self, at: usize) -> Option<bool> {
+        let (path, pair, said) = &self.files[at];
+        let New::Local(row, change) = pair.new else {
+            return Some(true);
+        };
+        let entry = self.entries.entry(row);
+        let now = linked(entry.name())??;
+        let kind = match now.kind {
+            Kind::Link => LINK,
+            Kind::File if now.mode & 0o100 != 0 => 0o100755,
+            Kind::File => 0o100644,
+            _ => return None,
+        };
+        let same = match pair.old {
+            None => false,
+            Some((mode, id)) => {
+                let size = self.objects.size(&id)?;
+                mode == kind && (said.ends || size as u64 == now.size)
+            }
+        };
+        if !same {
+            return Some(true);
+        }
+        if private(path) {
+            return None;
+        }
+        Some(self.local(row, change, *said, pair.old)?.is_some())
+    }
+
+    /// For an exit code Git reads a file that differs, and complains when it cannot.
+    fn opens(&self, at: usize) -> Option<()> {
+        let (path, pair, _) = &self.files[at];
+        let New::Local(row, _) = pair.new else {
+            return Some(());
+        };
+        let entry = self.entries.entry(row);
+        if private(path) {
+            return None;
+        }
+        if linked(entry.name())??.kind != Kind::Link {
+            open(Path::new(entry.path()))??;
+        }
+        Some(())
+    }
+
     /// The inner None is a file that does not differ after all.
     fn both(&self, at: usize) -> Option<Option<Both<'_>>> {
         let (path, pair, said) = &self.files[at];
@@ -318,18 +394,13 @@ impl Work<'_> {
         let new = match pair.new {
             New::Gone => None,
             New::Stored(file) => Some(stored(file)?),
-            New::Local(row, change) => {
-                let entry = self.entries.entry(row);
-                let (mode, data) = content(entry, *said)?;
-                let id = blob(&data)?;
-                // Git asks the content of a file that is as old as the index.
-                named = change == Change::Recent && (entry.mode(), entry.id()) == (mode, id);
-                if pair.old == Some((mode, id)) {
-                    // It writes its index when a file was only touched.
-                    return named.then_some(None);
+            New::Local(row, change) => match self.local(row, change, *said, pair.old)? {
+                None => return Some(None),
+                Some((side, known)) => {
+                    named = known;
+                    Some(side)
                 }
-                Some(Side { mode, id, data })
-            }
+            },
         };
         let old = match pair.old {
             None => None,
@@ -354,7 +425,18 @@ impl Work<'_> {
     fn each<'b, T: Send>(&'b self, make: impl Fn(Both<'b>) -> Option<T> + Sync) -> Option<Vec<T>> {
         let run = |at: Range<usize>, made: &mut Vec<(usize, T)>| {
             if let Some(both) = self.both(at.start)? {
+                let sides = [&both.old, &both.new].into_iter().flatten();
+                let rooms = sides.map(|side| match side.data.len() {
+                    // Counting costs more than it helps.
+                    small @ ..0x10000 => 33 * small,
+                    large => large + 32 * memchr::memchr_iter(b'\n', &side.data).count(),
+                });
+                let room: usize = rooms.sum();
+                if self.taken.fetch_add(room, Relaxed) + room > ROOM {
+                    return None;
+                }
                 made.push((at.start, make(both)?));
+                self.taken.fetch_sub(room, Relaxed);
             }
             Some(())
         };
@@ -403,15 +485,29 @@ impl Work<'_> {
                 Some((!clean.is_empty(), Vec::new()))
             }
             Show::Nothing => {
-                // Git reads all files here too, and writes its index when one was only touched.
-                let changed = self.each(|_| Some(()))?;
-                Some((!changed.is_empty(), Vec::new()))
+                // Git looks at all files here too, and writes its index when one was only touched.
+                let count = self.files.len();
+                let run = |at: Range<usize>, first: &mut Option<usize>| {
+                    if self.differs(at.start)? {
+                        first.get_or_insert(at.start);
+                    }
+                    Some(())
+                };
+                let first = shared(count, 1, self.threads.min(count), || Some(()), run)?;
+                let first = first.into_iter().flatten().min();
+                if let Some(at) = first {
+                    self.opens(at)?;
+                }
+                Some((first.is_some(), Vec::new()))
             }
             Show::Names | Show::Kinds => {
                 let mut out = String::new();
                 for (at, (path, pair, _)) in self.files.iter().enumerate() {
-                    if !show.known(pair) && self.both(at)?.is_none() {
+                    if !show.known(pair) && !self.differs(at)? {
                         continue;
+                    }
+                    if self.code {
+                        self.opens(at)?;
                     }
                     if show == Show::Kinds {
                         out.extend([pair.kind()?, '\t']);
@@ -541,11 +637,14 @@ pub(crate) fn read_for(
     let entries = &Entries::read(&data)?;
     let places = Places::new(&paths, &call.from()?, &repo.tree, "")?;
     let mut compare = Compare::new(repo, entries, &places)?;
+    let renames = form.renames && show != Show::Nothing;
     let mut first = || {
         let new = new.map_or(List::Index(0), List::Commit);
-        old.map_or(Some(()), |old| {
-            compare.run(Some(List::Commit(old)), Some(new), "")
-        })
+        if let Some(old) = old {
+            compare.run(Some(List::Commit(old)), Some(new), "")?;
+        }
+        // Known early, this ends the look at the files too.
+        (!renames || !moved(compare.files.values())).then_some(())
     };
     let _inside = Inside::new(&call)?;
     let wanted = |row: usize| places.hold(entries.entry(row).path());
@@ -573,7 +672,7 @@ pub(crate) fn read_for(
         };
         files.insert(path, Pair { old, new });
     }
-    if form.renames && show != Show::Nothing && moved(files.values()) {
+    if renames && moved(files.values()) {
         return None;
     }
     let mut attributes = None;
@@ -590,7 +689,8 @@ pub(crate) fn read_for(
             return None;
         }
         let mut said = Content::default();
-        if !show.known(&pair) {
+        // For an exit code Git reads the attributes too, and can complain about them.
+        if form.code || !show.known(&pair) {
             if attributes.is_none() {
                 attributes = Some(call.attributes(entries)?);
             }
@@ -619,6 +719,8 @@ pub(crate) fn read_for(
         objects: repo.objects()?,
         files: ready,
         threads: tree.threads,
+        code: form.code,
+        taken: AtomicUsize::new(0),
     };
     let size = match show {
         Show::Text(_) => repo.length()?,

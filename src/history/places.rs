@@ -1,5 +1,6 @@
 //! The paths behind a Git command, as Git reads them. None for every form that is not known here.
 use super::entries::{Entries, plain};
+use super::status::open;
 use std::path::Path;
 
 /// One path, as seen from the top of the files.
@@ -117,13 +118,17 @@ impl Places {
     }
 
     /// Whether each one is a tracked file or a folder with one, and none says what to leave out.
-    /// Git complains about a folder in front of them that is gone.
+    /// Git complains about a folder in front of them that is gone, and about an ignore file there
+    /// that is a link.
     pub(super) fn tracked(&self, entries: &Entries<'_>, top: &Path) -> bool {
+        let clear = |folder: &Path| open(&top.join(folder).join(".gitignore")).is_some();
         self.0.iter().all(|place| {
             let path = place.path.trim_end_matches('/');
             let whole = !place.out && place.plain == place.path.len();
             let front = &place.path[..place.path.rfind('/').unwrap_or(0)];
-            whole && (path.is_empty() || entries.knows(path)) && top.join(front).is_dir()
+            let known = path.is_empty()
+                || entries.knows(path) && Path::new(front).ancestors().all(clear);
+            whole && known && top.join(front).is_dir()
         })
     }
 

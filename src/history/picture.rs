@@ -22,7 +22,7 @@ pub(super) struct Content {
     /// Git takes it for text (true) or not. The inner None: it looks at the bytes.
     text: Option<Option<bool>>,
     /// Git can change the ends of lines, but only those with a carriage return.
-    ends: bool,
+    pub(super) ends: bool,
 }
 
 impl Content {

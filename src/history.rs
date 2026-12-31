@@ -24,6 +24,9 @@ pub(crate) mod status;
 
 type Id = [u8; 20];
 const LARGEST: usize = 8 << 20;
+/// Git counts the commits of longer ways. What was read until then must not cost much more than
+/// Git itself.
+const FAR: usize = 4000;
 const COMMIT: u8 = 1;
 const TREE: u8 = 2;
 const BLOB: u8 = 3;
@@ -69,6 +72,30 @@ fn inflate(data: &[u8], room: usize) -> Option<Option<(Vec<u8>, usize)>> {
         -5 => Some(None),
         _ => None,
     }
+}
+
+/// The first bytes of the output.
+fn start(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0; 32];
+    let (mut size, mut used) = (out.len() as libc::c_ulong, data.len() as libc::c_ulong);
+    let uncompress = uncompress()?;
+    // SAFETY: both lengths are those of the buffers.
+    let done = unsafe { uncompress(out.as_mut_ptr(), &mut size, data.as_ptr(), &mut used) };
+    out.truncate(size as usize);
+    // With Z_BUF_ERROR the output is full and there would be more.
+    matches!(done, 0 | -5).then_some(out)
+}
+
+/// A number with its low bits first, seven in a byte. The first byte can have fewer.
+fn number(bytes: &mut impl Iterator<Item = u8>, first: u32) -> Option<usize> {
+    let mut b = bytes.next()?;
+    let (mut number, mut shift) = (usize::from(b) & ((1 << first) - 1), first);
+    while b & 0x80 != 0 {
+        b = bytes.next()?;
+        number |= usize::from(b & 0x7f).checked_shl(shift)?;
+        shift += 7;
+    }
+    Some(number)
 }
 
 fn hex(text: &[u8]) -> Option<Id> {
@@ -229,8 +256,8 @@ impl Pack {
         (place < 1 << 31).then_some(Some(place.into()))
     }
 
-    /// None also for more than `most` bytes.
-    fn record(&self, at: u64, most: usize) -> Option<(Record, Vec<u8>)> {
+    /// The file with the objects and its length.
+    fn data(&self) -> Option<&(File, u64)> {
         let open = || {
             let (file, end) = opened(&self.path).ok()?;
             let mut head = [0; 12];
@@ -244,7 +271,34 @@ impl Pack {
             let fits = head[..] == [*b"PACK", [0, 0, 0, 2], count].concat() && sum == known;
             fits.then_some((file, end))
         };
-        let (file, end) = self.data.get_or_init(open).as_ref()?;
+        self.data.get_or_init(open).as_ref()
+    }
+
+    /// How many bytes an object has. Like Git this reads only the start of its record.
+    fn size(&self, at: u64) -> Option<usize> {
+        let (file, end) = self.data()?;
+        let mut head = [0; 1024];
+        let n = usize::try_from(end.checked_sub(at)?).ok()?.min(head.len());
+        file.read_exact_at(&mut head[..n], at).ok()?;
+        let mut rest = head[..n].iter().copied();
+        let size = number(&mut rest, 4)?;
+        match head[0] >> 4 & 7 {
+            1..=4 => return Some(size),
+            // The place of another object, or its name.
+            6 => while rest.next()? & 0x80 != 0 {},
+            7 => drop(rest.nth(19)?),
+            _ => return None,
+        }
+        // The steps from there start with the sizes of both.
+        let steps = start(&head[n - rest.len()..n])?;
+        let mut steps = steps.iter().copied();
+        number(&mut steps, 7)?;
+        number(&mut steps, 7)
+    }
+
+    /// None also for more than `most` bytes.
+    fn record(&self, at: u64, most: usize) -> Option<(Record, Vec<u8>)> {
+        let (file, end) = self.data()?;
         // Room for a whole commit.
         let mut head = [0; 1024];
         let n = usize::try_from(end.checked_sub(at)?).ok()?.min(head.len());
@@ -411,6 +465,18 @@ impl Objects {
     fn blob(&self, id: &Id, most: usize) -> Option<Vec<u8>> {
         let (kind, data) = self.built(id, most, |id| self.outside(id, most))?;
         (kind == BLOB).then_some(data)
+    }
+
+    /// How many bytes a file has. Git ends when it cannot find it.
+    fn size(&self, id: &Id) -> Option<usize> {
+        if let Some((pack, at)) = self.place(id)? {
+            return pack.size(at);
+        }
+        let name = text(id);
+        let head = start(&small(&self.folder.join(&name[..2]).join(&name[2..]))??)?;
+        let end = memchr::memchr(0, &head)?;
+        let size = head[..end].strip_prefix(b"blob ")?;
+        std::str::from_utf8(size).ok()?.parse().ok()
     }
 
     /// The same without opening a file: None for an object that has one of its own.
@@ -1015,8 +1081,12 @@ impl Repository {
             return None;
         };
         let (from, to) = fetch.strip_prefix('+').unwrap_or(fetch).split_once(':')?;
-        let name = merge.strip_prefix(from.strip_suffix('*')?)?;
-        let full = format!("{}{name}", to.strip_suffix('*')?);
+        let full = match (from.strip_suffix('*'), to.strip_suffix('*')) {
+            (Some(from), Some(to)) => format!("{to}{}", merge.strip_prefix(from)?),
+            // As `clone --single-branch` writes it.
+            (None, None) if from == *merge => to.to_owned(),
+            _ => return None,
+        };
         (usual(&full) && !full.ends_with("/HEAD")).then_some(Some(full))
     }
 
@@ -1034,10 +1104,18 @@ impl Repository {
         // Newest first, until all paths meet in one commit that both have. Every commit before it
         // leads down to it, so none of them can be below it, whatever its date is.
         let mut ended = false;
+        let mut more = 0;
         while let Some((date, id, parents)) = waiting.pop() {
             let side = sides[&id];
-            if side == 3 && !ended && waiting.iter().all(|(_, other, _)| *other == id) {
-                break;
+            if side == 3 && waiting.iter().all(|(_, other, _)| sides[other] == 3) {
+                if !ended && waiting.iter().all(|(_, other, _)| *other == id) {
+                    break;
+                }
+                // Git stops soon after this, so a long way to such a commit is not worth it.
+                more += 1;
+                if more > 128 {
+                    return None;
+                }
             }
             ended |= parents.is_empty();
             for parent in parents {
@@ -1053,7 +1131,7 @@ impl Repository {
                 sides.insert(parent, known | side);
                 waiting.push((commit.date, parent, commit.parents));
             }
-            if sides.len() > 3000 {
+            if sides.len() > FAR {
                 return None;
             }
         }
@@ -1096,7 +1174,7 @@ impl Repository {
                 sides.insert(parent, known | side);
                 waiting.push((commit.date, parent, commit.parents));
             }
-            if sides.len() > 3000 {
+            if sides.len() > FAR {
                 return None;
             }
         }
