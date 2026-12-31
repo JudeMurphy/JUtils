@@ -94,7 +94,7 @@ The installer checks ownership, modes and ACLs, refuses symlinks, and verifies e
 
 The CLI, worker and library each embed the syntax grammars. Each universal file occupies about 11 MiB. Both slices target macOS 11.0 or newer without Rosetta. Testing covered macOS 26.6.2 on an M4 MacBook Air. Older systems, M3 Ultra, other Apple Silicon and Intel Macs remain unverified.
 
-The [release script](../scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. It signs both programs with Apple's hardening entitlement `com.apple.security.hardened-process.dyld-ro`. The loader's memory is then read-only, and on macOS 27 a small read takes about 5% less time. Older systems ignore the entitlement. A plain Cargo build does not have it. Two build directories on the same toolchain produced identical [hashes for all nine files](../bench/m4-core-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
+The [release script](../scripts/release.sh) remaps build paths and sets a content-derived Mach-O UUID before local signing. It signs both programs with Apple's hardening entitlement `com.apple.security.hardened-process.dyld-ro`. The loader's memory is then read-only, and on macOS 27 a small read takes about 4% less time. Older systems ignore the entitlement. A plain Cargo build does not have it. Two build directories on the same toolchain produced identical [hashes for all nine files](../bench/m4-core-SHA256SUMS). Ad-hoc signatures provide no developer identity or notarization.
 
 </details>
 
@@ -362,13 +362,13 @@ Use `apple-git` only when the agent permits it. See the [Git benchmarks](benchma
 <details>
 <summary><strong>How the Rust paths handle data</strong></summary>
 
-Streaming normally uses 128 KiB blocks. For `head`, `tail` and numeric `sed` ranges, short reads through line 128 or from the last 128 lines use 8 KiB windows. [memchr](https://docs.rs/memchr/) selects supported SIMD implementations for byte and substring searches, including runtime AVX2 detection on Intel, baseline NEON on Apple Silicon and portable fallbacks. Search and cut retain a split record across reads, so memory can grow with the longest line.
+Streaming normally uses 128 KiB blocks. For `head`, `tail` and numeric `sed` ranges, short reads through line 128 or from the last 128 lines use 8 KiB windows. [memchr](https://docs.rs/memchr/) selects supported SIMD implementations for byte and substring searches, including runtime AVX2 detection on Intel, baseline NEON on Apple Silicon and portable fallbacks. Searches for several words or with `-i` find candidates in blocks of 16 bytes with the packed search of [aho-corasick](https://docs.rs/aho-corasick/) and compare the whole word there. Search and cut retain a split record across reads, so memory can grow with the longest line.
 
 Literal substitution scans for non-overlapping matches across the file and copies the gaps directly to the output buffer. Delimited `awk` and `cut` share a byte scanner but handle missing fields differently. For adjacent duplicates, `uniq` and `sort` compare progressively larger groups of identical records, then narrow down where each run ends. For `cat -n` and `nl`, JUtils initializes a decimal counter once and advances the digits in place. Most lines need only the final digit to change.
 
 For `sort -u` and `awk '!seen[$0]++'`, JUtils looks for a repeating group of whole lines. Before skipping any copies, it checks the entire overlapping byte range, including the last line. If a single byte differs, it processes the full input span. For large blocks of interleaved names, a 2,048-slot table uses the last eight bytes to locate a candidate. Only a full byte match can skip a lookup. The table expires at the end of the block. The streaming deduplicator keeps one copy of each distinct key and preserves first appearance for awk and byte order for sort.
 
-On macOS, `ls` and `find` read directory entries in libc’s buffered order and pack file names into one allocation that grows with the listing. `ls` sorts offsets into that buffer. `find` checks the file type on each entry. Recursive searches open child directories relative to the parent descriptor without following symlinks. An unknown type during recursion triggers standalone fallback.
+On macOS, `ls` and `find` read directory entries in libc’s buffered order and pack file names into one allocation that grows with the listing. `ls` sorts offsets into that buffer. With `-l`, `-t` or `-S` it asks for the details of hundreds of plain files on APFS at once. Folders, links, compressed files, files with an access list and other file systems are asked one by one. `find` checks the file type on each entry. Recursive searches open child directories relative to the parent descriptor without following symlinks. An unknown type during recursion triggers standalone fallback.
 
 For [file comparisons](../src/diff.rs), JUtils compares 128 KiB blocks and counts preceding lines. It keeps a window around the first difference, aligns the rest of both files at EOF and verifies the entire suffix before emitting a patch. It checks file size and modification and change times again on both open descriptors. Ambiguous alignments and edits outside the window switch to macOS diff when run standalone.
 
@@ -376,7 +376,7 @@ For sparse matches, `awk` searches for the requested text before splitting any f
 
 To locate lines longer than a limit, `awk` searches backward for the last newline within that limit. Every record up to that newline fits, so one search can skip several records. The maximum-length scan raises the limit as it encounters longer lines. Byte totals subtract the block’s newline count from its size.
 
-For deep ranges, `head`, `tail`, `sed` and `awk` count newlines in whole blocks and locate individual line breaks at the boundaries. Once an `awk` range is complete, the scanner still checks the rest of the file for binary data, oversized records and read errors. When neighboring lines frequently match in a sample, `sort` sorts repeated runs together and emits every original copy.
+For deep ranges, `head`, `tail`, `sed` and `awk` count newlines in whole blocks and locate individual line breaks at the boundaries. Once an `awk` range is complete, the scanner still checks the rest of the file for binary data, oversized records and read errors. When neighboring lines frequently match in a sample, `sort` sorts repeated runs together and emits every original copy. Inside a pipeline it first compares the 16 bytes behind the start that the lines share.
 
 To count empty lines, JUtils checks adjacent newline bytes in groups of 16 with NEON or SSE2. It carries the final byte across reads and counts an initial newline as an empty line.
 
@@ -384,7 +384,7 @@ Word counting tracks the whitespace boundary between blocks and counts newlines 
 
 For anchored literals, `grep`, `sed` and `awk` find candidate rows with a substring search and check the requested boundaries. Inverted grep copies consecutive nonmatching lines together. The numbered form visits each output line. Numbered output in `grep`, `cat` and `uniq` shares one decimal formatter. It preserves BSD spacing as counts grow past the minimum field width. For case-insensitive literals of 2–64 bytes, NEON or SSE2 checks the first and last bytes of 16 possible starts together. JUtils verifies the whole candidate with ASCII case folding. A scalar path handles the remaining starts.
 
-Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Each Rust invocation uses one worker. Delegated tools control their own parallelism.
+Single-byte `tr` translates 64 bytes at a time and handles the remainder byte by byte. The M4 build uses four 16-byte NEON selections per group. Folder searches and standalone commands on files from 2 MiB use several threads. Other reads use one. Delegated tools control their own parallelism.
 
 </details>
 

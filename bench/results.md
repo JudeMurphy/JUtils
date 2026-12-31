@@ -4,7 +4,7 @@
 
 ## How it compares
 
-The macOS comparison across three tools before the [Rust changes below](#rust-and-blood) recorded 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons remain open.
+The macOS comparison across three tools before the [Rust changes below](#rust-and-blood) recorded 76 wins, 18 ties, 17 losses and 9 open cases. JUtils losses include four Git status checkouts, two cat cases, sed ranges, head, the first and last lines of a large log, small-file line counts and one search-many tree. JBash loses two startup cases. JTerm loses startup and two job batches. The five real Git diff comparisons were open then. [Git status and diff](#git-status-and-diff) and [`search-many`](#searching-whole-folders) have been measured again since. There is no new score yet.
 
 The score combines measurements from different runs. The tables below show individual workloads. A median within 5% counts as a tie. Otherwise at least three quarters of the pairs must agree for a win or loss.
 
@@ -111,6 +111,99 @@ This earlier run used `wc -l`. The [new test](#rust-and-blood) counts both lines
 [Apple M3 Ultra · macOS 27.0.1 · JUtils 2156e8d · Coreutils 9.13 · grep 3.12 · sed 4.10 · findutils 4.11.0 · uutils 0.13.0 · ripgrep 16.0.0 · fd 10.5.2](utility-results.json)
 
 [31 randomized rounds](utility-rounds.csv) per task with a warm cache. Every run checked output byte for byte, stderr and exit status. [Reproduce the tests and see the tie rule](README.md). Other work kept the Mac busy during this run (load average 51 on 32 cores at the start), so times are higher than on an idle Mac. All tools ran under the same conditions in shuffled order.
+
+### Searching whole folders
+
+macOS checks one after another, for the whole Mac, who may open a file. Many searches at once used to hold each other up. `grep -r`, `rg`, `search-many` and `understand` now [take turns](../docs/guide.md#compatibility). Times are medians in milliseconds until the last agent has finished `jutils grep -rn needle`, before → after.
+
+| Folder | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| 4,000 files, 16 MB | 43 → 34 | 560 → 345 | 3,361 → 1,011 |
+| 4,000 files, 48 MB | 54 → 50, tie | 526 → 303 | 3,231 → 1,005 |
+| 2,000 files, 64 MB | 23 → 23, tie | 265 → 169 | 1,640 → 564 |
+| 1,500 files, 90 MB | 19 → 18, tie | 201 → 171 | 1,100 → 524 |
+| 1,000 files, 100 MB | 14 → 15, tie | 115 → 109 | 779 → 374 |
+| 600 files, 178 MB | 14 → 13, tie | 79 → 81, tie | 477 → 236 |
+| 480 files, 529 MB | 20 → 20, tie | 84 → 87, tie | 349 → 249 |
+
+JUtils `e174b19` and `96ef2a2` on December 30, 2026, 9 shuffled rounds with 1 and 10 agents and 5 with 30. In folders of large files ten agents are not faster than before.
+
+The next table compares JUtils `c79c98e` with the fastest other tool in the same rounds. There were 15 rounds with 1 agent, 7 or 11 with 10 and 5 with 30. ripgrep ran with four threads.
+
+| Search | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| `search-many`, one word, 3,001 files | 24.4, ugrep 34.1 | 321, ugrep 869 | 909, ripgrep 3,619 |
+| `search-many`, three words, same files | 23.4, ripgrep 29.3 | 321, ugrep 878 | 894, ripgrep 3,468 |
+| `search-many`, one word, 4,096 small files | 32.4, ripgrep 40.3 | 460, ugrep 1,057 | 1,150, ugrep 4,400 |
+| `grep -rnF`, 3,001 files | 26.2, ripgrep 31.6 | 273, GNU grep 357* | 952, macOS grep 2,369* |
+| `grep -rnE`, same files | 24.7, ugrep 32.3 | 281, macOS grep 383* | 1,091, macOS grep 2,463* |
+| `grep -rnF`, 4,096 small files | 29.9, ugrep 41.7 | 368, macOS grep 457* | 1,168, macOS grep 2,738* |
+
+\* Only macOS grep and GNU grep ran in this group.
+
+These numbers are from a quiet Mac. Turns help while the programs that open files take them. Beside others that don't, a search [stops waiting](../docs/guide.md#compatibility), which the builds above could not do yet. The next table has JUtils `e174b19` → `3a30767` with a word that is in none of 1,000 small files in 1,013 folders, beside 0, 4 or 8 programs that open files without a pause. The Mac was busy with other work, too, with a load of 27 to 89.
+
+| Search, programs beside it | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| `rg`, none | 37.6 → 41.3, tie | 623 → **226** | 2,485 → **781** |
+| `rg`, 4 | 129 → 134, tie | 1,532 → 1,062, tie | 3,848 → **3,032** |
+| `rg`, 8 | 255 → 266, tie | 1,558 → 1,335, tie | 4,828 → 4,167, tie |
+| `grep -r`, none | 96 → **88** | 434 → **294** | 3,323 → 3,462, tie |
+| `grep -r`, 4 | 744 → 877, tie | 1,773 → 1,980, slower | 4,093 → 3,958, tie |
+| `grep -r`, 8 | 1,265 → 1,255, tie | 2,508 → **1,745** | 4,041 → 3,725, tie |
+
+There were 25 pairs with 1 agent, 11 to 21 with 10 and 7 with 30, in one random order. The slower case lost 9 of 11 pairs. With 30 agents and `grep -r` the first three rounds took 740 to 838 ms, and the later ones, when the Mac was busier, as long as before.
+
+`grep -rni` no longer leaves files with letters other than ASCII to macOS grep. In one source folder it went from 495 to 16.0 ms alone, from 917 to 244 ms with 10 agents and from 1,928 to 784 ms with 30. ripgrep took 30.3, 434 and 1,303 ms. These 31, 15 and 9 rounds compare the builds just before and after that change. Five other forms of `grep -r` showed no difference.
+
+### Several words in a large log
+
+Patterns such as `error|warning` and searches with `-i` now compare 16 bytes at a time. Median milliseconds with the build just before this change → with it.
+
+| Search | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| `rg -n 'error\|warning'`, 32 MiB log | 42.6 → 9.3 | 55.4 → 18.5 | 97.1 → 40.2 |
+| `grep -nE 'error\|warning'`, same log | 10.2 → 3.9 | 30.6 → 15.3 | 60.9 → 26.5 |
+| `grep -niE 'error\|warning'`, same log | 12.5 → 4.0 | 32.8 → 13.2 | 70.1 → 26.9 |
+| `rg -n 'error\|warning'`, 240 files | 49.1 → 11.0 | 97.6 → 52.1 | 216 → 138 |
+| `grep -rnE 'error\|warning'`, 240 files | 45.6 → 10.9 | 116 → 49.1 | 263 → 136 |
+| `grep -nF error`, same log | 3.8 → 3.8, tie | 10.6 → 10.7, tie | 28.7 → 29.1, tie |
+| `rg -n error`, 240 files | 10.1 → 10.2, tie | 42.1 → 42.4, tie | 157 → 194, tie |
+
+There were 31 shuffled pairs with 1 and 10 agents and 15 with 30. Words that begin with several spaces gained nothing. `grep -nE` for two of them in 32 MiB of source code took 16.6 → 17.7 ms in 15 pairs, a tie. No other program ran in these tests.
+
+### Git status and diff
+
+JUtils answers `git status` and `git diff --stat` in [an ordinary checkout](../docs/guide.md#git-routing) without starting Git. Median milliseconds in five private checkouts, next to the faster of Homebrew and Xcode Git.
+
+| Command, tracked files | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| `status`, 1,100 | 5.3, Git 14.6 | 25.3, Git 63.4 | 46.2, Git 134 |
+| `status`, 1,400 | 6.6, Git 17.4 | 17.6, Git 65.0 | 67.1, Git 229 |
+| `status`, 1,700 | 5.9, Git 15.2 | 31.6, Git 76.1 | 72.8, Git 168 |
+| `status`, 4,500 | 8.6, Git 20.0 | 53.5, Git 152 | 151, Git 478 |
+| `status`, 6,600 | 8.4, Git 25.8 | 87.5, Git 208 | 289, Git 702 |
+| `diff --stat`, 1,100 | 5.8, Git 10.6 | 18.0, Git 35.4 | 45.7, Git 86.3 |
+| `diff --stat`, 1,400 | 5.2, Git 9.1 | 17.6, Git 33.1 | 57.6, Git 97.0 |
+| `diff --stat`, 1,700 | 5.1, Git 9.5 | 29.6, Git 54.2 | 66.5, Git 124 |
+| `diff --stat`, 4,500 | 14.0, Git 39.9 | 91.7, Git 152 | 212, Git 428 |
+| `diff --stat`, 6,600 | 8.6, Git 17.2 | 96.0, Git 133 | 315, Git 449 |
+
+JUtils `84f1687` was ahead in every round, 21 with 1 agent and 11 with 10 and 30. `diff --stat` was slower than Git on a file of 60,000 lines that had nearly all changed, 181 ms against 143 ms.
+
+JUtils reads the history itself, too. In the JUtils checkout `git log --oneline -5` took 2.1 ms with 1 agent, 4.6 ms with 10 and 25.3 ms with 30. Homebrew Git took 6.7, 11.3 and 34.0 ms. `git log --oneline -100` took 5.3, 17.4 and 150 ms against 11.1, 25.8 and 157 ms, a tie with 30. These are medians of 31, 21 and 15 rounds.
+
+### Long lists of files
+
+`ls` with `-l`, `-t` or `-S` now asks macOS for the details of hundreds of plain files at once. Median milliseconds with the build just before this change → with it, next to macOS `ls`.
+
+| Command | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| `ls -la`, 1,200 files | 5.9 → 4.1, macOS 7.3 | 37.6 → 16.5, macOS 34.1 | 194 → 68.3, macOS 146 |
+| `ls -t`, 1,200 files | 3.4 → 2.5, macOS 2.6 (tie) | 16.9 → 9.1, macOS 9.9 (tie) | 62.5 → 36.3, macOS 37.5 (tie) |
+| `ls -la`, small folder | 2.8 → 2.6, macOS 2.6 (all tie) | 6.4 → 6.1, macOS 5.7 (all tie) | 22.1 → 21.2 (tie), macOS 17.2 (faster) |
+
+The times are from the first of two runs, 61 rounds each with 1 agent and 41 with 10 and 30. The ties count the pairs of both runs.
 
 ### Read the first and last lines together
 
@@ -220,10 +313,10 @@ Blood checked multibyte text faster, but the gain in real commands stayed below 
 Run `python3 bench/release50.py` from a full clone on macOS with Python 3.10+, Cargo and the pinned Rust toolchain. It generates inputs and reports median paired changes over two sets of 30 pairs. For the optional comparison, add `--blood blood-0.0.25-macos-arm64.tar.gz source.tar.gz` using the release archive and the [tagged source](https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.25). The script checks both hashes and runs Blood in a temporary folder without installing it. It omits the private project searches.
 
 ## Limits
-- `search-many`, measured under “Search 4,096 files”, is close to ripgrep: 211 and 287 ms here, but it led in only 20 of 31 rounds, too few to count as faster by our rule. In an earlier run ripgrep had the lower median. ugrep 7.8.5 was faster than both in a separate run with such files (165 ms, `search-many` 210 ms). `search-many` also leaves out files that Git ignores. If you want every file, use `jutils grep -rnF`.
-- Other tools are still faster at some jobs: GNU `cut` at a column of a large file (19 and 50 ms), macOS `diff` at two files that differ (8 and 12 ms) and macOS `grep -C2` in four small files (7 and 8 ms).
+- `search-many`, measured under “Search 4,096 files”, was close to ripgrep: 211 and 287 ms there, but it led in only 20 of 31 rounds, too few to count as faster by our rule. In an earlier run ripgrep had the lower median. ugrep 7.8.5 was faster than both in a separate run with such files (165 ms, `search-many` 210 ms). Since searches [take turns](#searching-whole-folders) `search-many` was ahead of both on a quiet Mac. It leaves out files that Git ignores. If you want every file, use `jutils grep -rnF`.
+- Other tools are still faster at some jobs, such as GNU `cut` at a column of a large file (19 and 50 ms). With 30 agents macOS `diff` was faster at two files that differ (8.8 and 10.5 ms) and macOS `grep -C2` in four small files (8.8 and 11.7 ms). Alone JUtils was faster at both, 1.8 against 2.1 ms and 2.0 against 2.3 ms.
 - `search-many` and `understand` stay in one Git repository. They leave out other repositories below the folder, and say so. `impact` only works in the repository you are in.
-- macOS head reads the first line faster, by about 2 ms.
+- macOS head reads the first line faster, by about 0.4 ms alone and 5 ms with 30 agents.
 - For `git status` and `git diff --stat`, JUtils opens no private files or folders. Git handles these cases and may read them, but neither command prints file contents.
 - Unsupported forms may call the system utility. A batch only reads: it takes `git status`, `diff`, `log`, `show` and `rev-parse`, but no scripts and no commands that write.
 - In a batch, uncommitted changes inside a Git submodule are left out without a message. A changed file that needs a clean filter, such as Git LFS, is an error. Use plain Git for both.

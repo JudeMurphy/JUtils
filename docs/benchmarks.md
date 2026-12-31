@@ -355,7 +355,7 @@ Files per second at one job. The `diagnostics` fixture contains 1,048,576 genera
 
 The chart pairs `jutils apple-git` with Apple Git and Xcode Git, and `jutils git` with Homebrew Git. The median gives equal weight to each of the [ten operations](../bench/m4-tools.csv).
 
-Reads per second at one job. `apple-git` calls Xcode Git directly. The `git` wrapper calls the Git on PATH, which was Homebrew Git on this Mac. Both wrappers add launch overhead. Direct Xcode Git beat the `apple-git` wrapper on 10 of 10 single-job reads. If the project already uses the intended Git executable, call it directly.
+Reads per second at one job. `apple-git` calls Xcode Git directly. The `git` wrapper calls the Git on PATH, which was Homebrew Git on this Mac. Both wrappers add launch overhead. Direct Xcode Git beat the `apple-git` wrapper on 10 of 10 single-job reads. If the project already uses the intended Git executable, call it directly. JUtils now answers common forms of `status`, `diff --stat`, `log`, `show` and `rev-parse` without starting Git. [Newer results](../bench/results.md#git-status-and-diff) show where that is faster.
 
 <details>
 <summary><strong>View rates for each Git command and route</strong></summary>
@@ -424,7 +424,7 @@ The first four timings are median launch and empty-file copy times in millisecon
 | small file as input | 7.6 (4) | 9.5 (6) | 26 of 31 | won |
 | 18 MB file as input | 9.4 (6) | 9.8 (7) | 15 of 31 | tie |
 
-Why the 4,096 small files are a tie: macOS needs about 20 µs to open a file, for every program, and opens them mostly one after the other. JUtils takes as long there as a program that only opens and reads the files. Repeat it with `python3 bench/ripgrep.py target/release/jutils "$(command -v rg)"`. No number exists for an idle Mac.
+Why the 4,096 small files are a tie: macOS needs about 20 µs to open a file, for every program, and opens them mostly one after the other. JUtils takes as long there as a program that only opens and reads the files. Repeat it with `python3 bench/ripgrep.py target/release/jutils "$(command -v rg)"`. No number exists for an idle Mac. A [newer run](../bench/results.md#searching-whole-folders) includes 4,096 small files.
 
 ## How to reproduce
 
