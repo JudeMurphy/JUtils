@@ -617,12 +617,21 @@ impl Choice {
         })
     }
 
-    /// The levels above a folder, given by its absolute path.
-    pub(crate) fn above(&self, path: &Path) -> Option<Option<Arc<Level>>> {
+    /// The levels above a folder, given by its absolute path. `known` keeps them for the next one.
+    pub(crate) fn above(
+        &self,
+        path: &Path,
+        known: &mut HashMap<PathBuf, Arc<Level>>,
+    ) -> Option<Option<Arc<Level>>> {
         let mut level = None;
         let mut folders: Vec<_> = path.ancestors().skip(1).collect();
         folders.reverse();
         for folder in folders {
+            if let Some(seen) = known.get(folder) {
+                level = Some(seen.clone());
+                continue;
+            }
+            let place = folder.to_owned();
             let mut has = Present::default();
             for name in FILES.iter().copied().chain([".git", ".jj"]) {
                 if folder.join(name).symlink_metadata().is_ok() {
@@ -634,6 +643,7 @@ impl Choice {
                 folder.push("/");
             }
             level = Some(Level::below(level, Path::new(&folder), has)?);
+            known.insert(place, level.clone()?);
         }
         Some(level)
     }

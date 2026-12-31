@@ -1321,7 +1321,7 @@ pub(crate) fn run_in(
     // Explicit files and pipe input never consult directory ignore rules or start workers.
     let current = match shell {
         _ if folders.is_empty() => PathBuf::new(),
-        Some(shell) => std::fs::canonicalize(shell.cwd).ok()?,
+        Some(shell) => crate::paths::real(shell.cwd).ok()?,
         None => crate::paths::current_dir().ok()?,
     };
     let target = match shell {
@@ -1378,15 +1378,16 @@ pub(crate) fn run_in(
         found: Mutex::default(),
     };
     let mut tasks = Vec::with_capacity(folders.len());
-    for (root, path, place) in folders {
-        let place = std::fs::canonicalize(place).ok()?;
+    let mut known = Default::default();
+    for (root, path, _) in folders {
+        let place = crate::paths::real(&current.join(path)).ok()?;
         if crate::EMBEDDED && crate::files::privacy::private(place.to_str()?) {
             return None;
         }
         let level = if ask.all {
             None
         } else {
-            search.choice.above(&place)?
+            search.choice.above(&place, &mut known)?
         };
         let slash = |mut path: Vec<u8>| {
             if path.last() != Some(&b'/') {

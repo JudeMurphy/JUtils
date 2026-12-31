@@ -48,6 +48,8 @@ use filters::Buffer;
 pub use filters::run as filter;
 pub use folders::last_piece;
 pub use paths::current_dir;
+#[cfg(target_os = "macos")]
+pub use paths::physical;
 use std::{fs, io, path::Path};
 
 /// Let the shell defer explicit native commands before opening a private input.

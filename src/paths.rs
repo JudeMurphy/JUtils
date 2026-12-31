@@ -19,32 +19,7 @@ pub fn current_dir() -> io::Result<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn present_folder() -> Option<PathBuf> {
-    #[repr(C)]
-    struct Answer {
-        length: u32,
-        path: libc::attrreference_t,
-        text: [u8; libc::PATH_MAX as usize],
-    }
-    // SAFETY: zeros are valid for both structures.
-    let (mut wanted, mut answer): (libc::attrlist, Answer) = unsafe { std::mem::zeroed() };
-    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    wanted.commonattr = libc::ATTR_CMN_FULLPATH;
-    // SAFETY: the name ends with a NUL, and the kernel writes no more than this size.
-    let status = unsafe {
-        libc::getattrlist(
-            c".".as_ptr(),
-            (&raw mut wanted).cast(),
-            (&raw mut answer).cast(),
-            size_of::<Answer>(),
-            0,
-        )
-    };
-    let start = std::mem::offset_of!(Answer, text) - std::mem::offset_of!(Answer, path);
-    if status != 0 || usize::try_from(answer.path.attr_dataoffset) != Ok(start) {
-        return None;
-    }
-    let text = std::ffi::CStr::from_bytes_until_nul(&answer.text).ok()?;
-    let path = PathBuf::from(std::ffi::OsStr::from_bytes(text.to_bytes()));
+    let path = physical(Path::new("."))?;
     // As `getcwd` does: the path must still lead to this folder. One that may not be read is left
     // to it. `access` would cost as much as the opening.
     let (there, here) = (fs::metadata(&path).ok()?, fs::metadata(".").ok()?);
@@ -155,4 +130,78 @@ pub(crate) fn run_in(cwd: &Path, tool: &str, args: &[&str], out: &mut impl Write
         }
     }
     Some(Ok(0))
+}
+
+/// The path that macOS has for a file or folder, behind all links. This opens nothing.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The worker follows no links.
+pub fn physical(path: &Path) -> Option<PathBuf> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeros are valid for this structure.
+    let mut wanted: libc::attrlist = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.commonattr = libc::ATTR_CMN_FULLPATH;
+    let mut room = [0u8; 12 + libc::PATH_MAX as usize];
+    // SAFETY: the name ends with NUL, and the size is that of the buffer.
+    let done = unsafe {
+        libc::getattrlist(
+            name.as_ptr(),
+            (&raw mut wanted).cast(),
+            room.as_mut_ptr().cast(),
+            room.len(),
+            0,
+        )
+    };
+    // The size of all comes first, then the distance of the text from here.
+    let start = 4 + u32::from_ne_bytes(room[4..8].try_into().unwrap()) as usize;
+    let text = std::ffi::CStr::from_bytes_until_nul(room.get(start..)?).ok()?;
+    (done == 0 && text.to_bytes().starts_with(b"/"))
+        .then(|| std::ffi::OsStr::from_bytes(text.to_bytes()).into())
+}
+
+/// The same as `realpath`. That one opens a folder, for which macOS lets only one process of the
+/// whole Mac in at a time.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The worker follows no links.
+pub(crate) fn real(path: &Path) -> std::io::Result<PathBuf> {
+    // With another answer there is a link, or one of the two names of the data volume.
+    match physical(path) {
+        Some(real) if real == path => Ok(real),
+        _ => fs::canonicalize(path),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn real_paths_are_those_of_realpath() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(home.join("caf\u{e9}/Sub")).unwrap();
+    fs::write(home.join("caf\u{e9}/file"), "").unwrap();
+    std::os::unix::fs::symlink("caf\u{e9}", home.join("link")).unwrap();
+    std::os::unix::fs::symlink("none", home.join("broken")).unwrap();
+    let mut direct = 0;
+    for start in [dir.path(), &home, Path::new("/System/Volumes/Data/private/tmp")] {
+        for end in [
+            "",
+            ".",
+            "caf\u{e9}/Sub",
+            "./caf\u{e9}//./Sub/",
+            "caf\u{e9}/sub",
+            "cafe\u{301}/Sub",
+            "link",
+            "link/Sub",
+            "link/..",
+            "caf\u{e9}/Sub/..",
+            "caf\u{e9}/file",
+            "broken",
+            "none",
+        ] {
+            let path = start.join(end);
+            let want = fs::canonicalize(&path).ok();
+            assert_eq!(real(&path).ok(), want, "{path:?}");
+            direct += usize::from(want.is_some() && physical(&path) == want);
+        }
+    }
+    assert!(direct >= 12, "{direct}");
 }
