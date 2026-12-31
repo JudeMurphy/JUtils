@@ -94,6 +94,7 @@ pub fn rg(
         target: output,
         enough,
         end: Default::default(),
+        errors: Default::default(),
     };
     let mut out = Buffer::default();
     let code = folders::run_in(Some(&shell), args, quiet, None, None, &mut out)?.ok()?;
@@ -108,6 +109,7 @@ pub fn rg(
         early,
         threads,
         unread,
+        errors: shell.errors.take(),
     })
 }
 
@@ -122,6 +124,8 @@ pub struct Search {
     pub threads: bool,
     /// The code of ripgrep when its reader leaves before it has all of the answer.
     pub unread: u8,
+    /// What ripgrep says about paths that are not there, on standard error and before the rest.
+    pub errors: String,
 }
 
 /// Whether this input is one that ripgrep does not search without being told to.

@@ -71,6 +71,8 @@ struct Ask<'a> {
     after: Option<usize>,
     threads: usize,
     sorted: bool,
+    /// Without words about paths that are not there.
+    silent: bool,
 }
 
 impl<'a> Ask<'a> {
@@ -132,6 +134,10 @@ impl<'a> Ask<'a> {
                         continue;
                     }
                     "no-heading" => continue,
+                    "no-messages" => {
+                        ask.silent = true;
+                        continue;
+                    }
                     _ => return None,
                 };
                 if "egABCj".contains(letter) {
@@ -623,6 +629,8 @@ pub(crate) struct Shell<'a> {
     /// Gets each piece of the answer from several threads, which may stop once it says so.
     pub(crate) enough: Option<&'a (dyn Fn(&[u8]) -> bool + Sync)>,
     pub(crate) end: Cell<End>,
+    /// What ripgrep says on standard error.
+    pub(crate) errors: Cell<String>,
 }
 
 /// How a search for a shell ended.
@@ -1182,17 +1190,21 @@ pub(crate) fn run_in(
     };
     let mut folders = Vec::new();
     let mut files = Vec::new();
+    let mut missing = Vec::new();
     for (root, &path) in roots.iter().enumerate() {
         if !crate::tree::rg_path(path) {
             return None;
         }
         let place = shell.map_or_else(|| path.into(), |shell| shell.cwd.join(path));
-        let mut meta = std::fs::symlink_metadata(&place).ok()?;
-        if meta.is_symlink() {
-            meta = std::fs::metadata(&place)
-                .ok()
-                .filter(|meta| meta.is_file())?;
-        }
+        // ripgrep follows a link that it gets as an argument.
+        let meta = match std::fs::metadata(&place) {
+            Ok(meta) => meta,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                missing.push((path, e));
+                continue;
+            }
+            Err(_) => return None,
+        };
         if meta.is_file() {
             files.push((root, path, place));
             continue;
@@ -1204,6 +1216,10 @@ pub(crate) fn run_in(
     }
     // ripgrep searches these with one thread, which writes while it searches.
     let mut alone = ask.sorted || ask.threads == 1 || folders.is_empty() && roots.len() < 2;
+    // One thread tells about such a path when it comes to it.
+    if alone && roots.len() > 1 && !missing.is_empty() {
+        return None;
+    }
     // Explicit files and pipe input never consult directory ignore rules or start workers.
     let current = match shell {
         _ if folders.is_empty() => PathBuf::new(),
@@ -1355,9 +1371,27 @@ pub(crate) fn run_in(
         shell.end.set(End {
             early: search.early.into_inner(),
             threads: !alone,
-            unread: (alone && found.first().is_some_and(seen)).into(),
+            unread: if missing.is_empty() {
+                (alone && found.first().is_some_and(seen)).into()
+            } else {
+                2
+            },
         });
     }
+    if !missing.is_empty() && !ask.silent {
+        let text = complaints(&missing, alone);
+        if let Some(shell) = shell {
+            shell.errors.set(text);
+        } else {
+            let _ = out.flush();
+            // ripgrep ends here when nobody can read that.
+            if let Err(e) = io::stderr().write_all(text.as_bytes()) {
+                let gone = e.kind() == io::ErrorKind::BrokenPipe;
+                return Some(Ok(if gone { 0 } else { 2 }));
+            }
+        }
+    }
+    let failed = if missing.is_empty() { None } else { Some(2) };
     let around = ask.before.unwrap_or(ask.around) + ask.after.unwrap_or(ask.around) > 0;
     let plain = ask.list || ask.files;
     let mut write = || {
@@ -1376,14 +1410,26 @@ pub(crate) fn run_in(
             alone = false;
             out.write_all(&found.text[cut..])?;
         }
-        Ok(u8::from(found.is_empty()))
+        Ok(failed.unwrap_or(found.is_empty().into()))
     };
     let done: io::Result<u8> = write();
     Some(match done {
         // Several threads count a file before they write it. One thread counts it afterwards.
-        Err(e) if !alone && e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        Err(e) if !alone && e.kind() == io::ErrorKind::BrokenPipe => Ok(failed.unwrap_or(0)),
         done => done,
     })
+}
+
+/// The words of ripgrep about paths that are not there. With one thread it has more of them.
+fn complaints(missing: &[(&str, io::Error)], alone: bool) -> String {
+    let line = |(path, error): &(&str, io::Error)| {
+        if alone {
+            format!("rg: {path}: IO error for operation on {path}: {error}\n")
+        } else {
+            format!("rg: {path}: {error}\n")
+        }
+    };
+    missing.iter().map(line).collect()
 }
 
 #[test]

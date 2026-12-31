@@ -255,6 +255,8 @@ fn folder_searches_answer_like_ripgrep() {
             fs::create_dir_all(home.join(".config/git")).unwrap();
             fs::write(home.join(".config/git/ignore"), pick.of(RULES)).unwrap();
         }
+        let link = root.join("to");
+        std::os::unix::fs::symlink(&folders[pick.below(folders.len())], &link).unwrap();
         for _ in 0..5 {
             let at = &folders[pick.below(folders.len())];
             let mut args: Vec<String> = Vec::new();
@@ -300,6 +302,14 @@ fn folder_searches_answer_like_ripgrep() {
                 pick.of(&[0, 1, 1, 2])
             };
             for _ in 0..paths {
+                if pick.below(9) == 0 {
+                    let link = match at.strip_prefix(&root) {
+                        Ok(below) if below.as_os_str().is_empty() => pick.of(&["to", "./to/"]),
+                        _ => link.to_str().unwrap(),
+                    };
+                    args.push(pick.of(&[link, "none", "./none/x"]).to_owned());
+                    continue;
+                }
                 let list = if pick.below(4) == 0 && !files.is_empty() {
                     &files
                 } else {
@@ -319,14 +329,25 @@ fn folder_searches_answer_like_ripgrep() {
                 &["batch", "rg"]
             };
             let got = run(bin, first, &args, at, &home, input);
+            // One thread has more words about a path that is not there.
+            let words = |out: &Output| -> Vec<String> {
+                let short = |line: &str| match line.split_once(": IO error for operation on ") {
+                    Some((path, rest)) => format!("{path}: {}", rest.rsplit_once(": ").unwrap().1),
+                    None => line.to_owned(),
+                };
+                let text = String::from_utf8_lossy(&out.stderr).into_owned();
+                text.lines().map(short).collect()
+            };
+            let missing = words(&got).iter().any(|line| line.contains("none"));
             // A direct call starts ripgrep, which is not there.
-            if matches!(got.status.code(), Some(2 | 127)) {
+            if matches!(got.status.code(), Some(2 | 127)) && !missing {
                 assert!(got.stdout.is_empty(), "{args:?}");
                 continue;
             }
             own += 1;
             let sorted = ["--no-config", "--sort", "path"];
             let want = run(&rg, &sorted, &args, at, &home, input);
+            assert_eq!(words(&got), words(&want), "{args:?}");
             assert_eq!(
                 (got.status.code(), String::from_utf8_lossy(&got.stdout)),
                 (want.status.code(), String::from_utf8_lossy(&want.stdout)),
@@ -433,6 +454,36 @@ fn recursive_searches_answer_like_macos_grep() {
                 dir.keep().display()
             );
         }
+    }
+}
+
+/// Agents often name a folder that is not there. That needs no other program.
+#[test]
+fn a_missing_path_gets_the_words_and_the_code_of_ripgrep() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/a"), "x\n").unwrap();
+    std::os::unix::fs::symlink("none", dir.path().join("broken")).unwrap();
+    for args in [
+        &["-n", "x", "none", "sub"][..],
+        &["-n", "x", "none"],
+        &["-l", "x", "none", "broken", "none/x"],
+        &["--files", "sub/a/b", "sub"],
+        &["--files", "none"],
+        &["--no-messages", "x", "sub", "none"],
+        &["-c", "x", "sub/a/", "sub/a"],
+        &["y", "sub", "none"],
+    ] {
+        let args: Vec<_> = args.iter().map(|&arg| arg.to_owned()).collect();
+        let answer = |program: &str, first: &[&str]| {
+            let got = run(program, first, &args, dir.path(), dir.path(), None);
+            let text = |bytes| String::from_utf8(bytes).unwrap();
+            (got.status.code(), text(got.stdout), text(got.stderr))
+        };
+        let want = answer(&rg, &["--no-config"]);
+        assert_eq!(want.0, Some(2));
+        assert_eq!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]), want, "{args:?}");
     }
 }
 
