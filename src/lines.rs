@@ -1,8 +1,8 @@
 //! Does a line match a grep pattern? Only yes or no, so one table answers exactly.
 //! Every form this parser does not know, errors included, belongs to macOS grep.
 
-use aho_corasick::AhoCorasick;
-use memchr::{memchr, memrchr};
+use aho_corasick::{AhoCorasick, packed};
+use memchr::{memchr, memmem::Finder, memrchr};
 use std::{
     ffi::CString,
     sync::{
@@ -70,7 +70,7 @@ pub(crate) struct Lines {
     /// The line matches when it ends in this state.
     end: Vec<bool>,
     /// Finds texts of which every matching line has at least one.
-    texts: Option<AhoCorasick>,
+    texts: Option<Texts>,
     /// Small sets of required literals for case-sensitive ripgrep block checks.
     pub(crate) required: Vec<Vec<u8>>,
     /// The locale or ripgrep can answer otherwise where a character has several bytes.
@@ -656,6 +656,139 @@ impl Look {
     }
 }
 
+/// Finds the first line that has one of these texts.
+pub(crate) struct Texts {
+    pub(crate) all: AhoCorasick,
+    one: Option<Finder<'static>>,
+    /// Takes 16 bytes at a time where the automaton takes one after the other.
+    fast: Option<packed::Searcher>,
+    /// `fast` knows only how these texts start. It knows all of them if this is empty.
+    starts: Vec<Vec<u8>>,
+    fold: bool,
+}
+
+impl Texts {
+    /// Up to this many texts a look at each of them is cheap.
+    const FEW: usize = 8;
+
+    /// No text may be empty or have a newline.
+    pub(crate) fn new<T: AsRef<[u8]>>(texts: &[T], fold: bool) -> Option<Self> {
+        let mut found = Self {
+            all: AhoCorasick::builder()
+                .ascii_case_insensitive(fold)
+                .build(texts)
+                .ok()?,
+            one: None,
+            fast: None,
+            starts: Vec::new(),
+            fold,
+        };
+        let texts: Vec<_> = texts.iter().map(AsRef::as_ref).collect();
+        if let ([text], false) = (&texts[..], fold) {
+            found.one = Some(Finder::new(text).into_owned());
+        } else if rare(&texts, fold) {
+            // The automaton jumps from one such byte to the next. No look at every place
+            // is as fast.
+        } else if texts.len() <= Self::FEW {
+            let mut starts: Vec<_> = texts
+                .iter()
+                .flat_map(|text| spellings(text, fold))
+                .collect();
+            starts.sort_unstable();
+            starts.dedup();
+            found.fast = packed::Searcher::new(starts);
+            found.starts = texts.into_iter().map(<[u8]>::to_vec).collect();
+        } else if !fold {
+            found.fast = packed::Searcher::new(texts);
+        }
+        Some(found)
+    }
+
+    /// A place in the first line with one of the texts.
+    pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
+        if let Some(one) = &self.one {
+            return one.find(data);
+        }
+        let Some(fast) = &self.fast else {
+            return self.all.find(data).map(|hit| hit.start());
+        };
+        let mut span = aho_corasick::Span::from(0..data.len());
+        let (mut wrong, mut since) = (0, 0);
+        loop {
+            let at = fast.find_in(data, span)?.start();
+            let here = |text: &Vec<u8>| {
+                data[at..].get(..text.len()).is_some_and(|part| {
+                    part == &text[..] || self.fold && part.eq_ignore_ascii_case(text)
+                })
+            };
+            if self.starts.is_empty() || self.starts.iter().any(here) {
+                return Some(at);
+            }
+            span.start = at + 1;
+            wrong += 1;
+            if wrong == 8 {
+                // In rows of spaces nearly every place looks like a start. The automaton is
+                // faster there, so it takes the next stretch and all texts that start in it.
+                if at - since < 256 {
+                    span.start = data.len().min(at + 1024);
+                    let end = data.len().min(span.start + self.all.max_pattern_len());
+                    if let Some(hit) = self.all.find(&data[at..end]) {
+                        return Some(at + hit.start());
+                    }
+                }
+                (wrong, since) = (0, span.start);
+            }
+        }
+    }
+
+    pub(crate) fn is_match(&self, data: &[u8]) -> bool {
+        self.find(data).is_some()
+    }
+}
+
+/// Hardly found in most files, the rarest first.
+const RARE: &[u8] = b"Q^@+X?~ZY*j$K\\qVJW][!#H`z<&UB%G";
+
+/// Has every text such a byte, and are these three at most?
+fn rare(texts: &[&[u8]], fold: bool) -> bool {
+    let mut found = Vec::new();
+    for text in texts {
+        let ways = |b: u8| match fold {
+            true => vec![b.to_ascii_lowercase(), b.to_ascii_uppercase()],
+            false => vec![b],
+        };
+        let here = |b: &u8| {
+            let ways = ways(*b);
+            ways.iter().all(|b| RARE.contains(b)) && ways.iter().any(|b| text.contains(b))
+        };
+        let Some(b) = RARE.iter().copied().find(here) else {
+            return false;
+        };
+        found.extend(ways(b));
+    }
+    found.sort_unstable();
+    found.dedup();
+    found.len() <= 3
+}
+
+/// The first three bytes, with `fold` in every mix of small and capital letters.
+fn spellings(text: &[u8], fold: bool) -> Vec<Vec<u8>> {
+    text.iter().take(3).fold(vec![Vec::new()], |all, &b| {
+        let both = [b.to_ascii_lowercase(), b.to_ascii_uppercase()];
+        let ways = if fold && both[0] != both[1] {
+            &both[..]
+        } else {
+            &[b]
+        };
+        let longer = |start: &Vec<u8>| {
+            ways.iter()
+                .map(|&b| [&start[..], &[b]].concat())
+                .collect::<Vec<_>>()
+        };
+        all.iter().flat_map(longer).collect()
+    })
+}
+
 impl Lines {
     /// A line matches when one of the patterns does.
     /// With `utf8` the answer holds for valid text, and with `only_ascii` for ASCII alone.
@@ -711,10 +844,7 @@ impl Lines {
         let texts = texts(&ast, fold)
             .filter(|all| all.len() <= 64 && all.iter().all(|text| text.len() > 2))
             .and_then(|all| {
-                let ac = AhoCorasick::builder()
-                    .ascii_case_insensitive(fold)
-                    .build(&all)
-                    .ok()?;
+                let ac = Texts::new(&all, fold)?;
                 if ripgrep && !fold && (2..=4).contains(&all.len()) {
                     required = all;
                 }
@@ -896,7 +1026,7 @@ impl Lines {
     }
 
     /// Texts of which every match contains one.
-    pub(crate) fn texts(&self) -> Option<&AhoCorasick> {
+    pub(crate) fn texts(&self) -> Option<&Texts> {
         self.texts.as_ref()
     }
 
@@ -910,7 +1040,7 @@ impl Lines {
         };
         let mut at = 0;
         while let Some(hit) = texts.find(&data[at..]) {
-            let hit = at + hit.start();
+            let hit = at + hit;
             let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
             let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
             if !data[start..end].is_ascii() {
@@ -934,7 +1064,7 @@ impl Lines {
         };
         let mut at = 0;
         loop {
-            let hit = at + texts.find(&data[at..])?.start();
+            let hit = at + texts.find(&data[at..])?;
             let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
             let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i + 1);
             if let Some(i) = self.rows(&data[start..end]) {
@@ -1267,4 +1397,92 @@ fn lines_match_like_macos_grep() {
     assert!(known > cases / 5, "{known}");
     // Lines that only the locale can decide.
     assert!(asked > cases / 20, "{asked}");
+}
+
+/// The packed search takes blocks of 16 bytes, so 16 places to start are all there are.
+#[test]
+fn packed_texts_name_the_same_line_at_every_place_and_length() {
+    let mut seed = 5u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % n
+    };
+    let long: Vec<String> = (0..70).map(|i| format!("{:b}", i + 8)).collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let sets: [&[&str]; 9] = [
+        &["abc"],
+        // In `aaaab` the word starts right behind a place that only looks like its start.
+        &["aaab", "bbba"],
+        &["abc", "cab"],
+        &["a", "bc"],
+        &["abca", "abcb", "ABab"],
+        &["aab", "aba", "abb", "baa", "bab", "bba", "bbb", "aaaa"],
+        &[
+            "abc", "acb", "bac", "bca", "cab", "cba", "aabb", "bbcc", "ccaa",
+        ],
+        &long[..40],
+        &long,
+    ];
+    let inputs = [
+        &b"abcABC\n"[..],
+        b"abcdefgh \n",
+        b"ab\n\0\xc3\xa9",
+        b"aabb\n",
+        b"01\n",
+    ];
+    for letters in inputs {
+        let data: Vec<u8> = (0..272).map(|_| letters[random(letters.len())]).collect();
+        let line = |at: usize| data[..at].iter().filter(|&&b| b == b'\n').count();
+        for (texts, fold) in sets
+            .iter()
+            .flat_map(|texts| [(texts, false), (texts, true)])
+        {
+            let same = |part: &[u8], text: &str| {
+                part == text.as_bytes() || fold && part.eq_ignore_ascii_case(text.as_bytes())
+            };
+            let hits: Vec<_> = (0..data.len())
+                .flat_map(|at| texts.iter().map(move |text| (at, at + text.len(), *text)))
+                .filter(|&(at, end, text)| data.get(at..end).is_some_and(|part| same(part, text)))
+                .map(|(at, end, _)| (at, end, line(at)))
+                .collect();
+            let found = Texts::new(texts, fold).unwrap();
+            for from in 0..16 {
+                for end in from..=from + 256 {
+                    let inside = hits.iter().filter(|hit| hit.0 >= from && hit.1 <= end);
+                    let want = inside.map(|hit| hit.2).min();
+                    let got = found.find(&data[from..end]).map(|at| line(from + at));
+                    assert_eq!(got, want, "{texts:?} {fold} {from} {end}");
+                }
+            }
+        }
+    }
+}
+
+/// Nearly every place looks like a start, so the automaton takes stretches of 1 KiB.
+#[test]
+fn texts_behind_rows_of_one_letter_are_found_at_every_distance() {
+    let found = Texts::new(&["aaab", "aaaaacd"], false).unwrap();
+    for len in 0..2600 {
+        let mut text = vec![b'a'; len];
+        for (end, least) in [(&b"\n"[..], usize::MAX), (b"b", 3), (b"cd", 5)] {
+            text.truncate(len);
+            text.extend(end);
+            let start = (len >= least).then(|| len - least);
+            assert_eq!(found.find(&text), start, "{len} {end:?}");
+        }
+    }
+}
+
+/// `workerz|timeoutz` took twice the time while every "wor" and "tim" was looked at.
+#[test]
+fn texts_with_rare_bytes_stay_with_the_automaton() {
+    let fast = |texts: &[&str], fold| Texts::new(texts, fold).unwrap().fast.is_some();
+    assert!(!fast(&["workerz", "timeoutz"], false));
+    assert!(!fast(&["quiet"], true));
+    assert!(fast(&["worker", "timeout"], false));
+    assert!(fast(&["workerz", "timeout"], false));
+    assert!(fast(&["Kernel"], true));
+    assert!(fast(&["aq", "bz", "cj", "dX"], false));
 }

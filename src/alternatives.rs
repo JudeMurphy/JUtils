@@ -1,6 +1,6 @@
 //! A deliberately small grep grammar. Other expressions belong to BSD grep.
 use crate::files::{self, Outcome};
-use aho_corasick::AhoCorasick;
+use crate::lines::Texts;
 use memchr::{memchr, memchr_iter, memrchr};
 use std::{fs::File, io::Write};
 
@@ -67,10 +67,7 @@ pub(crate) fn run(
     }
     let insensitive = flags.contains('i');
     let anchored = anchors.iter().any(|&(a, b)| a || b);
-    let matcher = AhoCorasick::builder()
-        .ascii_case_insensitive(insensitive)
-        .build(&literals)
-        .ok()?;
+    let matcher = Texts::new(&literals, insensitive)?;
     let invert = flags.contains('v');
     // Nobody sees discarded lines, so their numbers and text do not matter.
     let count = first || flags.contains('c');
@@ -78,7 +75,7 @@ pub(crate) fn run(
     // The first hit in the buffer names the next line to look at. A line whose
     // own hits all miss their anchors is passed over as a whole.
     let selected = |text: &[u8]| {
-        matcher.find_overlapping_iter(text).any(|m| {
+        matcher.all.find_overlapping_iter(text).any(|m| {
             let (start, end) = anchors[m.pattern().as_usize()];
             (!start || m.start() == 0) && (!end || m.end() == text.len())
         })
@@ -108,7 +105,7 @@ pub(crate) fn run(
                 let Some(hit) = matcher.find(&rows[from..]) else {
                     break (rows.len(), rows.len());
                 };
-                let hit = from + hit.start();
+                let hit = from + hit;
                 let start = memrchr(b'\n', &rows[at..hit]).map_or(at, |i| at + i + 1);
                 let end = memchr(b'\n', &rows[hit..]).map_or(rows.len(), |i| hit + i + 1);
                 if !anchored

@@ -1,5 +1,5 @@
 //! The arguments of a recursive grep. None leaves the search to macOS grep.
-use crate::lines::{Bounds, Lines, Syntax};
+use crate::lines::{Bounds, Lines, Syntax, Texts};
 use memchr::{memchr, memmem::Finder, memrchr};
 use std::ffi::CString;
 
@@ -14,7 +14,7 @@ pub(crate) fn rg_path(path: &str) -> bool {
 pub(crate) enum Matcher<'a> {
     /// Fixed text, `true` only at the start of a line.
     Text(Finder<'a>, bool),
-    Choices(aho_corasick::AhoCorasick),
+    Choices(Texts),
     Lines(Lines),
 }
 
@@ -27,7 +27,7 @@ impl Matcher<'_> {
             Self::Text(needle, true) => needle
                 .find_iter(rows)
                 .find(|&i| i == 0 || rows[i - 1] == b'\n'),
-            Self::Choices(terms) => terms.find(rows).map(|hit| hit.start()),
+            Self::Choices(terms) => terms.find(rows),
             Self::Lines(lines) => lines.find(rows),
         }
     }
@@ -55,8 +55,8 @@ impl Matcher<'_> {
     pub(crate) fn longest(&self) -> Option<usize> {
         match self {
             Self::Text(needle, _) => Some(needle.needle().len()),
-            Self::Choices(terms) => Some(terms.max_pattern_len()),
-            Self::Lines(lines) => lines.texts().map(|all| all.max_pattern_len()),
+            Self::Choices(terms) => Some(terms.all.max_pattern_len()),
+            Self::Lines(lines) => lines.texts().map(|texts| texts.all.max_pattern_len()),
         }
     }
 }
@@ -332,8 +332,8 @@ impl<'a> Request<'a> {
                     .split('|')
                     .all(|s| !s.is_empty() && crate::records::literal(s))
             {
-                let terms = aho_corasick::AhoCorasick::new(pattern.split('|')).ok()?;
-                return Some(Matcher::Choices(terms));
+                let terms: Vec<_> = pattern.split('|').collect();
+                return Some(Matcher::Choices(Texts::new(&terms, false)?));
             }
         }
         Some(Matcher::Lines(match utf8 {

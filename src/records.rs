@@ -1037,7 +1037,7 @@ fn keep_prefix(
 #[cfg(target_os = "macos")]
 fn long_literal_rows_keep_only_the_prefix_and_overlap() {
     use crate::tree::Matcher;
-    let matcher = Matcher::Choices(aho_corasick::AhoCorasick::new(["error", "warning"]).unwrap());
+    let matcher = Matcher::Choices(crate::lines::Texts::new(&["error", "warning"], false).unwrap());
     for text in ["warning", "error", "absent"] {
         for cut in 1..text.len() {
             let mut row = Vec::new();
@@ -1169,8 +1169,10 @@ fn tail_start(
     let large = !crate::SESSION && size > crate::tree::RG_FILE_LIMIT as u64;
     let cheap = match matcher {
         Matcher::Text(..) => true,
-        Matcher::Choices(ac) => ac.patterns_len() <= 4,
-        Matcher::Lines(lines) => lines.texts().is_some_and(|ac| ac.patterns_len() <= 4),
+        Matcher::Choices(words) => words.all.patterns_len() <= 4,
+        Matcher::Lines(lines) => lines
+            .texts()
+            .is_some_and(|words| words.all.patterns_len() <= 4),
     };
     let (width, blocks) = if cheap || matches!(matcher, Matcher::Lines(lines) if lines.skips_rows())
     {
@@ -1281,7 +1283,9 @@ pub(crate) fn rg_preview(
     let mut literals = Vec::new();
     if start == 0 && meta.len() >= 1 << 20 {
         match &matcher {
-            Matcher::Choices(ac) if ac.patterns_len() <= 4 && ac.min_pattern_len() >= 2 => {
+            Matcher::Choices(words)
+                if words.all.patterns_len() <= 4 && words.all.min_pattern_len() >= 2 =>
+            {
                 literals.extend(needle.split('|').map(Finder::new));
             }
             Matcher::Lines(lines) => literals.extend(lines.required.iter().map(Finder::new)),
