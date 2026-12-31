@@ -11,6 +11,7 @@ use memchr::{memchr, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
 use std::{
     cell::{Cell, OnceCell},
+    collections::VecDeque,
     ffi::{CStr, CString, OsStr},
     fs::File,
     io::{self, Read, Seek, Write},
@@ -40,6 +41,8 @@ const LARGE: usize = 1 << 20;
 pub(crate) const PRINTED: usize = 8 << 10;
 /// Files that a thread takes at a time. Threads in one folder wait for each other.
 const GROUP: usize = 128;
+/// A thread keeps so many of them when others have nothing to do.
+const PART: usize = 4;
 /// More named files than this are read by several threads. With fewer they only wait for each other.
 const MANY: usize = 128;
 /// A shell gives up after so many bytes. It shows nothing before the end of a search, and
@@ -707,16 +710,15 @@ enum Task {
         /// Levels of folders to open, with this one.
         deep: usize,
     },
-    Files(Arc<Folder>, Vec<CString>),
+    Files(Arc<Folder>, VecDeque<CString>),
     /// Files that the call names: their number in it, the name and the place.
-    Named(Vec<(usize, String, PathBuf)>),
+    Named(VecDeque<(usize, String, PathBuf)>),
 }
 
 #[derive(Default)]
 struct Queue {
     tasks: Vec<Task>,
     busy: usize,
-    waiting: usize,
     threads: usize,
 }
 
@@ -771,6 +773,8 @@ struct Search<'a> {
     turns: Turns,
     queue: Mutex<Queue>,
     more: Condvar,
+    /// Threads that will take the next tasks. They wait for one or have just been started.
+    waiting: AtomicUsize,
     failed: AtomicBool,
     /// ripgrep explains itself when its filters leave nothing in the current folder.
     searched: AtomicBool,
@@ -780,7 +784,7 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn work<'s>(&'s self, scope: &'s Scope<'s, '_>) {
+    fn work<'s>(&'s self, scope: &'s Scope<'s, '_>, mut started: bool) {
         let _crash = OnCrash(|| {
             self.failed.store(true, Ordering::Relaxed);
             // Nobody is between a look at that and the wait now.
@@ -789,7 +793,7 @@ impl<'a> Search<'a> {
         });
         let mut found = Vec::new();
         let mut buffer = Vec::new();
-        while let Some(task) = self.next() {
+        while let Some(task) = self.next(std::mem::take(&mut started)) {
             let done = match task {
                 Task::Folder {
                     path,
@@ -798,12 +802,26 @@ impl<'a> Search<'a> {
                     root,
                     deep,
                 } => self.folder(scope, path, shown, level, (root, deep), &mut found),
-                Task::Files(folder, names) => names
-                    .iter()
-                    .try_for_each(|name| self.member(&folder, name, &mut buffer, &mut found)),
-                Task::Named(files) => files.iter().try_for_each(|(root, name, place)| {
-                    self.named((*root, name, place), &mut buffer, &mut found)
-                }),
+                Task::Files(folder, mut names) => loop {
+                    self.share(scope, &mut names, |half| Task::Files(folder.clone(), half));
+                    let Some(name) = names.pop_front() else {
+                        break Some(());
+                    };
+                    let done = self.member(&folder, &name, &mut buffer, &mut found);
+                    if done.is_none() {
+                        break None;
+                    }
+                },
+                Task::Named(mut files) => loop {
+                    self.share(scope, &mut files, Task::Named);
+                    let Some((root, name, place)) = files.pop_front() else {
+                        break Some(());
+                    };
+                    let done = self.named((root, &name, &place), &mut buffer, &mut found);
+                    if done.is_none() {
+                        break None;
+                    }
+                },
             };
             if done.is_none() {
                 self.failed.store(true, Ordering::Relaxed);
@@ -818,10 +836,17 @@ impl<'a> Search<'a> {
         self.found.lock().unwrap().append(&mut found);
     }
 
-    fn next(&self) -> Option<Task> {
+    fn next(&self, started: bool) -> Option<Task> {
         let mut queue = self.queue.lock().unwrap();
+        self.waiting.fetch_sub(started.into(), Ordering::Relaxed);
         loop {
             if self.failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if queue.threads > self.limit() {
+                queue.threads -= 1;
+                // This thread can have been called for a task.
+                self.more.notify_one();
                 return None;
             }
             if let Some(task) = queue.tasks.pop() {
@@ -835,23 +860,66 @@ impl<'a> Search<'a> {
             if queue.busy == 0 {
                 return None;
             }
-            queue.waiting += 1;
+            self.waiting.fetch_add(1, Ordering::Relaxed);
             queue = self.more.wait(queue).unwrap();
-            queue.waiting -= 1;
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     fn give<'s>(&'s self, scope: &'s Scope<'s, '_>, tasks: Vec<Task>) {
         let mut queue = self.queue.lock().unwrap();
         queue.tasks.extend(tasks);
-        // The thread that gives takes one of them itself.
         let free = queue.tasks.len().saturating_sub(1);
-        for _ in 0..free.min(queue.waiting) {
+        for _ in 0..free.min(self.waiting.load(Ordering::Relaxed)) {
             self.more.notify_one();
         }
-        for _ in queue.waiting..free.min(queue.waiting + self.limit - queue.threads) {
+        // This thread takes one itself.
+        self.start(scope, &mut queue, 1);
+    }
+
+    /// Whoever has nothing to do gets half of the files that this thread has left. Next to a crowd
+    /// a file takes milliseconds, and the others waited for the last thread as long as they had
+    /// searched.
+    fn share<'s, T>(
+        &'s self,
+        scope: &'s Scope<'s, '_>,
+        files: &mut VecDeque<T>,
+        task: impl FnOnce(VecDeque<T>) -> Task,
+    ) {
+        if self.waiting.load(Ordering::Relaxed) == 0 && self.turns.more() == 0 {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        let waiting = self.waiting.load(Ordering::Relaxed);
+        let free = waiting + self.limit().saturating_sub(queue.threads);
+        if files.len() >= 2 * PART && queue.tasks.len() < free {
+            let half = files.split_off(files.len().div_ceil(2));
+            queue.tasks.push(task(half));
+            self.more.notify_one();
+        }
+        self.start(scope, &mut queue, 0);
+    }
+
+    /// Starts threads for the tasks that nobody waits for, except for `own` of them.
+    fn start<'s>(&'s self, scope: &'s Scope<'s, '_>, queue: &mut Queue, own: usize) {
+        let waiting = self.waiting.load(Ordering::Relaxed);
+        let free = queue.tasks.len().saturating_sub(own + waiting);
+        for _ in 0..free.min(self.limit().saturating_sub(queue.threads)) {
+            let thread = std::thread::Builder::new();
+            let work = || self.work(scope, true);
+            if thread.spawn_scoped(scope, work).is_err() {
+                break;
+            }
             queue.threads += 1;
-            scope.spawn(|| self.work(scope));
+            self.waiting.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How many threads there may be now.
+    fn limit(&self) -> usize {
+        match self.limit {
+            1 => 1,
+            limit => limit + self.turns.more(),
         }
     }
 
@@ -934,7 +1002,7 @@ impl<'a> Search<'a> {
         let folder = Arc::new(folder);
         while !names.is_empty() {
             let rest = names.split_off(names.len().min(GROUP));
-            tasks.push(Task::Files(folder.clone(), names));
+            tasks.push(Task::Files(folder.clone(), names.into()));
             names = rest;
         }
         self.give(scope, tasks);
@@ -953,7 +1021,7 @@ impl<'a> Search<'a> {
             return Some(());
         }
         #[cfg(test)]
-        assert_ne!(name.to_bytes(), b"crash", "as intended");
+        meet(name, &self.waiting, self.turns.more());
         let held = self.held.as_deref();
         let path = held.map_or_else(Vec::new, |_| folder.path(name));
         let known = held.and_then(|held| held.file(&path));
@@ -1583,6 +1651,7 @@ pub(crate) fn run_in(
         turns: Turns::new(),
         queue: Mutex::default(),
         more: Condvar::new(),
+        waiting: AtomicUsize::new(0),
         failed: AtomicBool::new(false),
         searched: AtomicBool::new(false),
         size: AtomicUsize::new(0),
@@ -1662,7 +1731,7 @@ pub(crate) fn run_in(
         search.queue.get_mut().unwrap().threads = 1;
         std::thread::scope(|scope| {
             search.give(scope, tasks);
-            search.work(scope);
+            search.work(scope, false);
         });
         search.turns.pause();
     }
@@ -1889,6 +1958,29 @@ fn named_searches_answer_like_grep_and_ripgrep() {
     assert!(own.iter().all(|&n| n * 4 > cases), "{own:?} of {cases}");
 }
 
+/// Threads wait here for each other, so that a test knows how many there are.
+#[cfg(test)]
+fn meet(name: &CStr, waiting: &AtomicUsize, more: usize) {
+    use crate::crowd::tests::{Meeting, soon};
+    static MEETINGS: [Meeting; 3] = [const { Meeting::new() }; 3];
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    match name.to_bytes() {
+        b"crash" => panic!("as intended"),
+        b"folders" if more > 0 => MEETINGS[0].come(12),
+        name if name.starts_with(b"files") && more > 0 => MEETINGS[1].come(12),
+        name if name.starts_with(b"shared") => {
+            if FIRST.swap(false, Ordering::Relaxed) {
+                // The other thread has nothing to do, or it has got its half already.
+                let ready = || waiting.load(Ordering::Relaxed) > 0 || MEETINGS[2].begun();
+                assert!(soon(ready), "nobody waits");
+            } else {
+                MEETINGS[2].come(2);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Another program writes at the worst moment, when a search has read something and not kept it.
 #[cfg(test)]
 pub(crate) fn meanwhile(held: Option<&Held>, path: &[u8]) {
@@ -2007,6 +2099,51 @@ fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
         });
         assert_eq!(got.collect::<Vec<_>>().join(" "), want, "{batch:?}");
     }
+}
+
+/// With four threads a search next to programs that take no turns got a small share.
+#[test]
+fn more_threads_search_next_to_a_crowd() {
+    use crate::crowd::tests::{OWN, mark, places};
+    let (_dir, places) = places();
+    OWN.set(Some(places));
+    let _mark = mark(places);
+    let file = |folder: usize, n: usize| (format!("{folder:03}"), format!("files{n:04}"));
+    let both = |i| ["a", "folders"].map(|name| (format!("{i:03}"), name.to_owned()));
+    let folders = (0..300).flat_map(both).collect::<Vec<_>>();
+    for files in [folders, (0..600).map(|n| file(0, n)).collect()] {
+        let root = tempfile::tempdir().unwrap();
+        let mut want = String::new();
+        for (folder, name) in files {
+            let folder = root.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(&name), "fn x\n").unwrap();
+            want += &format!("{}/{name}:1:fn x\n", folder.display());
+        }
+        let mut got = Vec::new();
+        let args = ["-n", "fn", root.path().to_str().unwrap()];
+        assert_eq!(run(&args, true, None, &mut got).unwrap().unwrap(), 0);
+        assert_eq!(String::from_utf8(got).unwrap(), want);
+    }
+    OWN.set(None);
+}
+
+#[test]
+fn a_thread_without_work_gets_half_of_the_files_of_another() {
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..101 {
+        let (folder, name) = match i {
+            100 => ("a", "x"),
+            _ => ("b", "shared"),
+        };
+        let folder = root.path().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{name}{i}")), "fn x\n").unwrap();
+    }
+    let mut got = Vec::new();
+    let args = ["-c", "fn", root.path().to_str().unwrap()];
+    assert_eq!(run(&args, true, None, &mut got).unwrap().unwrap(), 0);
+    assert_eq!(got.iter().filter(|&&byte| byte == b'\n').count(), 101);
 }
 
 #[test]

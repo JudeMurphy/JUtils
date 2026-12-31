@@ -172,6 +172,16 @@ Since `9a36df9` a search goes on without turns after three slow ones in a row, o
 
 ripgrep itself is still ahead beside its own kind. The slower row lost 2 to 13% in three later runs, with 4 of 11, 6 of 15 and 9 of 21 rounds won. With one or no ripgrep loop beside them, `grep -rln` and `grep -rnC2` had no clear winner.
 
+Those runs with 1, 10 and 30 agents missed a slowdown. Next to a few programs without turns our four threads got a small share, and one or three searches took about twice as long as before there were turns. Now three searches at a time have up to 16 threads there, and a thread without work gets half of the files of another. This is `e174b19`, from before the turns, against `5a8e67b` and the commit after it: `rg` with two words in 3,233 Python files, while other searches without turns ran all the time. There were 15 rounds next to four such searches, with a load of 52 to 86. Median milliseconds.
+
+| Agents | `e174b19` | `5a8e67b` → now | Rounds won |
+|---:|---:|---:|---:|
+| 1 | 753 | 1,493 → **840** | 14 of 15 |
+| 3 | 813 | 2,002 → **1,006** | 14 of 15 |
+| 10 | 1,514 | 2,375 → **1,803** | 13 of 15 |
+
+So next to such programs the version before the turns is still ahead, by 12 to 24%. With nothing beside them the new one is far ahead of it, and there this change is a tie with 30 agents.
+
 `grep -rni` no longer leaves files with letters other than ASCII to macOS grep. In one source folder it went from 495 to 16.0 ms alone, from 917 to 244 ms with 10 agents and from 1,928 to 784 ms with 30. ripgrep took 30.3, 434 and 1,303 ms. These 31, 15 and 9 rounds compare the builds just before and after that change. Five other forms of `grep -r` showed no difference.
 
 ### Several words in a large log

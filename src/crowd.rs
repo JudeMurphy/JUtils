@@ -3,7 +3,8 @@
 //! The kernel checks for the whole machine one after another who may open a file. Threads and
 //! programs that ask at the same time wait for each other, and that costs more than the check:
 //! 30 searches at once take three times as long as the same searches in turns. Next to programs
-//! that take no turns it is the other way round, so a search looks how fast it gets on.
+//! that take no turns it is the other way round, so a search looks how fast it gets on. There
+//! every thread gets the same share, and three searches at a time have more of them.
 use std::{
     collections::VecDeque,
     fs::{File, TryLockError},
@@ -19,6 +20,11 @@ use std::{
 
 /// More threads than this make a search slower.
 pub(crate) const THREADS: usize = 4;
+/// Next to programs that take no turns ripgrep has 12 threads. So many more has a search there
+/// that found a place for it.
+const MORE: usize = 12;
+/// Such files are left to the usual threads, because each one needs memory for a whole file.
+const HUGE: usize = 4 << 20;
 /// A file with less than this comes with one read, as it was at one moment.
 pub(crate) const SMALL: usize = 64 << 10;
 
@@ -38,6 +44,8 @@ const FAR: u32 = 4;
 const SETTLED: Duration = Duration::from_millis(100);
 /// Files between two tries to take turns again, and the time until all are back in the line.
 const WITHOUT: isize = 4096;
+/// Files between two looks for a place with more threads.
+const LOOK: isize = 512;
 const BACK: Duration = Duration::from_millis(30);
 /// A stopped program keeps its turn. Nobody waits longer than this for it.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
@@ -48,11 +56,16 @@ static PLACES: Places = [
     Place::at("/usr/bin/awk"),
     Place::at("/usr/bin/tr"),
     Place::at("/usr/bin/uniq"),
+    Place::at("/usr/bin/cut"),
+    Place::at("/usr/bin/wc"),
+    Place::at("/usr/bin/head"),
 ];
 /// A search has this place while it knows that turns do not help. Then nobody waits for one.
 const MARK: usize = 4;
+/// Without turns so many searches at a time have more threads. With all of them it would be worse.
+const WIDE: Range<usize> = 5..8;
 
-type Places = [Place; MARK + 1];
+type Places = [Place; WIDE.end];
 
 pub(crate) struct Place {
     path: &'static str,
@@ -71,7 +84,7 @@ impl Place {
 
 #[derive(Default)]
 pub(crate) struct Turn {
-    files: [Option<Arc<File>>; MARK + 1],
+    files: [Option<Arc<File>>; WIDE.end],
     /// The place, the start of the turn, the work until then and the files opened since. None
     /// between two turns.
     since: Option<(usize, Instant, Work, u32)>,
@@ -82,8 +95,12 @@ pub(crate) struct Turn {
     /// So many slow turns came one after another.
     slow: u32,
     marked: bool,
+    /// The place for more threads.
+    wide: Option<usize>,
     /// So many more files come one at a time.
     single: isize,
+    /// So many more files come before the next try to take turns.
+    out: isize,
 }
 
 impl Turn {
@@ -100,6 +117,10 @@ impl Turn {
     /// one is not spent in the queue.
     fn next(&mut self, places: &'static Places, size: impl FnOnce() -> usize) -> Option<isize> {
         const ALL: isize = isize::MAX / 2;
+        if self.out > 0 {
+            self.count = at_once(size());
+            return self.without(places);
+        }
         let settled = *self.settled.get_or_insert_with(|| Instant::now() + SETTLED);
         if let Some((_, start, before, files)) = &mut self.since {
             *files += STEP as u32;
@@ -124,7 +145,7 @@ impl Turn {
                 let marked = mark.is_some_and(|file| file.try_lock().is_ok());
                 self.end();
                 self.marked = marked;
-                return Some(WITHOUT);
+                return self.without(places);
             }
             self.end();
             // The next program needs a moment to come.
@@ -133,13 +154,9 @@ impl Turn {
         if self.end() {
             self.settled = Some(Instant::now() + BACK);
         }
-        self.count = match size() {
-            0..80_000 => 1,
-            80_000..700_000 => 2,
-            _ => 4,
-        };
+        self.count = at_once(size());
         if self.crowded(places) {
-            return Some(WITHOUT);
+            return self.without(places);
         }
         let count = self.count as usize;
         let first = std::process::id() as usize % count;
@@ -157,7 +174,7 @@ impl Turn {
         let place = free.unwrap_or(own);
         if queued && self.crowded(places) {
             let _ = self.files[place].as_ref().map(|file| file.unlock());
-            return Some(WITHOUT);
+            return self.without(places);
         }
         self.since = Some((place, Instant::now(), work(), 0));
         Some(STEP)
@@ -167,6 +184,28 @@ impl Turn {
     fn crowd(&mut self, time: Duration, share: Duration) -> bool {
         self.slow = if time > share { self.slow + 1 } else { 0 };
         self.slow >= CROWD || time > share * FAR
+    }
+
+    /// Goes on without turns, and with more threads as soon as a place for that is free. They help
+    /// to open files, not to read large ones.
+    fn without(&mut self, places: &'static Places) -> Option<isize> {
+        if self.out == 0 {
+            self.out = WITHOUT;
+        }
+        self.out -= LOOK;
+        if self.count > 1 {
+            let place = self.wide.take().and_then(|i| self.files[i].as_ref());
+            let _ = place.map(|file| file.unlock());
+        } else if self.wide.is_none() {
+            let first = std::process::id() as usize;
+            let mut all = WIDE.map(|i| WIDE.start + (first + i) % WIDE.len());
+            let mut free = |&i: &usize| {
+                let file = self.file(places, i);
+                file.is_some_and(|file| file.try_lock().is_ok())
+            };
+            self.wide = all.find(|i| free(i));
+        }
+        Some(LOOK)
     }
 
     /// Another search has the mark.
@@ -182,12 +221,23 @@ impl Turn {
 
     /// Gives back what this search has. False if it had nothing.
     fn end(&mut self) -> bool {
+        self.out = 0;
         let place = self.since.take().map(|(i, ..)| i);
         let mark = std::mem::take(&mut self.marked).then_some(MARK);
-        for i in place.into_iter().chain(mark) {
+        let all = [place, mark, self.wide.take()];
+        for i in all.into_iter().flatten() {
             let _ = self.files[i].as_ref().map(|file| file.unlock());
         }
-        place.or(mark).is_some()
+        all != [None; 3]
+    }
+}
+
+/// So many searches with files of this size go on at the same time.
+fn at_once(size: usize) -> u32 {
+    match size {
+        0..80_000 => 1,
+        80_000..700_000 => 2,
+        _ => 4,
     }
 }
 
@@ -220,10 +270,15 @@ pub(crate) struct Turns {
     busy: AtomicUsize,
     /// Number and size of the files since the last turn.
     read: [AtomicUsize; 2],
+    more: AtomicUsize,
 }
 
 impl Turns {
     pub(crate) fn new() -> Self {
+        #[cfg(test)]
+        if let Some(places) = tests::OWN.get() {
+            return Self::at(places);
+        }
         Self::at(&PLACES)
     }
 
@@ -234,7 +289,18 @@ impl Turns {
             turn: Mutex::default(),
             busy: AtomicUsize::new(0),
             read: Default::default(),
+            more: AtomicUsize::new(0),
         }
+    }
+
+    /// So many threads more than usual can open files now.
+    pub(crate) fn more(&self) -> usize {
+        self.more.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, turn: &Turn) {
+        let more = if turn.wide.is_some() { MORE } else { 0 };
+        self.more.store(more, Ordering::Relaxed);
     }
 
     /// Comes before a file or folder is opened. The answer has to live until it is read.
@@ -257,7 +323,9 @@ impl Turns {
             let count = count.swap(0, Ordering::Relaxed);
             size.swap(0, Ordering::Relaxed) / count.max(1)
         };
-        if let Some(left) = turn.next(self.places, size) {
+        let next = turn.next(self.places, size);
+        self.set(&turn);
+        if let Some(left) = next {
             self.left.store(left - 1, Ordering::Relaxed);
             return None;
         }
@@ -275,6 +343,9 @@ impl Turns {
     pub(crate) fn note(&self, size: usize) {
         self.read[0].fetch_add(1, Ordering::Relaxed);
         self.read[1].fetch_add(size, Ordering::Relaxed);
+        if size > HUGE {
+            self.more.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Nothing is opened for a while.
@@ -283,6 +354,7 @@ impl Turns {
         if let Ok(mut turn) = self.turn.try_lock()
             && turn.end()
         {
+            self.set(&turn);
             self.left.store(0, Ordering::Relaxed);
         }
     }
@@ -466,6 +538,43 @@ impl<F: Send, T: Send, L: Fn(F) -> Option<List<F, T>> + Sync> Walker<'_, F, T, L
     }
 }
 
+/// The threads that read. There are more of them while `turns` allows it.
+struct Crew<'a> {
+    turns: &'a Turns,
+    usual: usize,
+    now: AtomicUsize,
+}
+
+impl Crew<'_> {
+    /// The one who gives the answers starts more threads as soon as that helps.
+    fn turn<T>(&self, giver: &Condvar, queue: &Mutex<T>) -> Option<MutexGuard<'_, Turn>> {
+        let before = self.turns.more();
+        let turn = self.turns.take();
+        if self.turns.more() > before {
+            // Whoever has just looked for more threads waits by now.
+            drop(queue.lock());
+            giver.notify_one();
+        }
+        turn
+    }
+
+    fn grow(&self, start: impl Fn() -> bool) {
+        while self.turns.more() > 0
+            && self.now.load(Ordering::Relaxed) < self.usual + self.turns.more()
+            && start()
+        {
+            self.now.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the thread that asks is one too many.
+    fn leaves(&self) -> bool {
+        let less = |now| (now > self.usual + self.turns.more()).then(|| now - 1);
+        let order = Ordering::Relaxed;
+        self.now.try_update(order, order, less).is_ok()
+    }
+}
+
 /// Files in the order of the answer, in groups that one thread reads.
 pub(crate) struct Files<T> {
     pub(crate) all: Vec<T>,
@@ -608,6 +717,11 @@ impl<T> Files<T> {
             slots,
         });
         let (space, ready) = (Condvar::new(), Condvar::new());
+        let crew = Crew {
+            turns,
+            usual: threads,
+            now: threads.into(),
+        };
         let stop = || {
             let _ = queue.lock().map(|mut q| q.stopped = true);
             space.notify_all();
@@ -623,7 +737,7 @@ impl<T> Files<T> {
                     let _away = turns.away();
                     q = space.wait(q).unwrap();
                 }
-                if q.stopped || q.next == count {
+                if q.stopped || q.next == count || crew.leaves() {
                     break;
                 }
                 let group = self.claim(q.next, q.head);
@@ -631,7 +745,7 @@ impl<T> Files<T> {
                 q.next = end;
                 drop(q);
                 for i in group {
-                    let turn = turns.take();
+                    let turn = crew.turn(&ready, &queue);
                     let answer = read(&self.all[i], &mut buf);
                     drop(turn);
                     let size = weight(&answer);
@@ -683,6 +797,7 @@ impl<T> Files<T> {
                         q = queue.lock().unwrap();
                         while q.slots[next % WINDOW].is_none() {
                             assert!(!q.stopped, "a reader has crashed");
+                            crew.grow(|| start(&0));
                             q = ready.wait(q).unwrap();
                         }
                     }
@@ -863,6 +978,11 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
     let all = Mutex::new(all);
     // Something to do, room for its answer, the next answer.
     let (more, space, ready) = (Condvar::new(), Condvar::new(), Condvar::new());
+    let crew = Crew {
+        turns,
+        usual: threads,
+        now: threads.into(),
+    };
     // Spares the rest of a group.
     let enough = AtomicBool::new(false);
     let stop = || {
@@ -877,7 +997,7 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
         let mut buf = Vec::new();
         turns.enter();
         let mut now = all.lock().unwrap();
-        while !now.queue.stopped {
+        while !now.queue.stopped && !crew.leaves() {
             if let Some(group) = now.claim() {
                 let end = now.queue.next;
                 let mut start = end - group.len();
@@ -886,7 +1006,7 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
                     if enough.load(Ordering::Relaxed) {
                         break;
                     }
-                    let turn = turns.take();
+                    let turn = crew.turn(&ready, &all);
                     let answer = read(&file, &mut buf);
                     drop(turn);
                     let size = weight(&answer);
@@ -966,6 +1086,7 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
                     now = all.lock().unwrap();
                     while !now.ready() {
                         assert!(!now.queue.stopped, "a reader has crashed");
+                        crew.grow(|| start(&0));
                         now = ready.wait(now).unwrap();
                     }
                 }
@@ -994,10 +1115,15 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
 pub(crate) mod tests {
     use super::*;
 
+    thread_local! {
+        /// The places of a test for the searches that its thread starts.
+        pub(crate) static OWN: std::cell::Cell<Option<&'static Places>> = const { std::cell::Cell::new(None) };
+    }
+
     /// Places of its own for each test.
     pub(crate) fn places() -> (tempfile::TempDir, &'static Places) {
         let dir = tempfile::tempdir().unwrap();
-        let places = ["a", "b", "c", "d", "mark"].map(|name| {
+        let places = ["a", "b", "c", "d", "mark", "x", "y", "z"].map(|name| {
             let path = dir.path().join(name);
             std::fs::write(&path, "").unwrap();
             Place::at(path.to_str().unwrap().to_owned().leak())
@@ -1006,7 +1132,7 @@ pub(crate) mod tests {
     }
 
     fn nowhere() -> Turns {
-        static NOWHERE: Places = [const { Place::at("/no/such/file") }; MARK + 1];
+        static NOWHERE: Places = [const { Place::at("/no/such/file") }; WIDE.end];
         Turns::at(&NOWHERE)
     }
 
@@ -1018,7 +1144,7 @@ pub(crate) mod tests {
     }
 
     /// Soon, because another thread can be on its way.
-    fn soon(mut test: impl FnMut() -> bool) -> bool {
+    pub(crate) fn soon(mut test: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
         while !test() {
             if start.elapsed() > Duration::from_secs(5) {
@@ -1051,8 +1177,18 @@ pub(crate) mod tests {
         turns.left.store(0, Ordering::Relaxed);
     }
 
+    /// Somebody else knows that turns do not help, as long as this file is open.
+    pub(crate) fn mark(places: &Places) -> File {
+        let file = File::open(places[MARK].path).unwrap();
+        file.lock().unwrap();
+        file
+    }
+
     fn taken(places: &Places, i: usize) -> bool {
-        File::open(places[i].path).unwrap().try_lock().is_err()
+        let file = File::open(places[i].path).unwrap();
+        let taken = file.try_lock().is_err();
+        file.unlock().unwrap();
+        taken
     }
 
     /// Between other programs a search gave up its turns after a single slow one, and went on with
@@ -1116,6 +1252,133 @@ pub(crate) mod tests {
         first.pause();
         assert!(third.take().is_none());
         assert!(taken(places, 0), "there are turns again");
+    }
+
+    /// Threads wait here until so many of them have come.
+    pub(crate) struct Meeting(AtomicUsize);
+
+    impl Meeting {
+        pub(crate) const fn new() -> Self {
+            Self(AtomicUsize::new(0))
+        }
+
+        pub(crate) fn begun(&self) -> bool {
+            self.0.load(Ordering::Relaxed) > 0
+        }
+
+        pub(crate) fn come(&self, count: usize) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let here = || self.0.load(Ordering::Relaxed);
+            assert!(soon(|| here() >= count), "{} of {count}", here());
+        }
+    }
+
+    /// Next to four ripgreps in a loop a search took 1.6 s with four threads, and 0.7 s before
+    /// there were turns.
+    #[test]
+    fn three_searches_have_more_threads_next_to_programs_without_turns() {
+        has_worked();
+        let (_dir, places) = places();
+        let first = Turns::at(places);
+        assert!((0..=FIRST).all(|_| first.take().is_none()));
+        assert_eq!(first.more(), 0);
+        slow(&first);
+        assert!(first.take().is_none());
+        assert_eq!(first.more(), MORE);
+        // To read large files they would only need memory.
+        let large = Turns::at(places);
+        large.note(1 << 20);
+        assert!((0..=FIRST).all(|_| large.take().is_none()));
+        assert_eq!(large.more(), 0);
+        // The others see the mark. A place for more threads is left for two of them.
+        let others: Vec<_> = (0..4).map(|_| Turns::at(places)).collect();
+        for turns in &others {
+            assert!((0..=FIRST).all(|_| turns.take().is_none()));
+        }
+        let more = |all: &[Turns]| all.iter().filter(|turns| turns.more() > 0).count();
+        assert_eq!(more(&others), 2);
+        // A place that somebody gives back goes to one of those without.
+        first.pause();
+        for turns in &others {
+            assert!((0..=LOOK).all(|_| turns.take().is_none()));
+        }
+        assert_eq!(more(&others), 3);
+        let one = others.iter().find(|turns| turns.more() > 0).unwrap();
+        one.note(HUGE + 1);
+        assert_eq!(more(&others), 2);
+        // Whoever opens nothing gives the place back.
+        others.iter().for_each(Turns::pause);
+        assert_eq!(more(&others), 0);
+        assert!(first.more() == 0 && free(places));
+        // With the crowd gone there are turns and the usual threads again.
+        assert!(first.take().is_none());
+        assert!(first.more() == 0 && taken(places, 0));
+    }
+
+    #[test]
+    fn more_threads_come_next_to_a_crowd_and_leave_with_it() {
+        const FILES: usize = 3000;
+        for listed in [true, false] {
+            let (_dir, places) = places();
+            let (turns, mut mark) = (Turns::at(places), Some(mark(places)));
+            let (meeting, last) = (Meeting::new(), Mutex::new(std::collections::HashSet::new()));
+            let read = |&file: &usize, _: &mut Vec<u8>| {
+                // The first answer comes last, so nothing but the crowd calls for more threads.
+                if file == 0 || turns.more() > 0 {
+                    meeting.come(THREADS * 3);
+                }
+                // No more looks at the clock. On a busy Mac they would find a crowd again.
+                if file > 1000 {
+                    turns.left.store(isize::MAX / 2, Ordering::Relaxed);
+                }
+                // Whoever got an older file had it before the crowd was gone.
+                if file >= 1200 + WINDOW {
+                    last.lock().unwrap().insert(thread::current().id());
+                    thread::sleep(Duration::from_micros(50));
+                }
+                file
+            };
+            let mut got = Vec::new();
+            let mut give = |file: Option<usize>| {
+                // What there is goes to a slow reader, and the crowd is seen meanwhile.
+                if file.is_none() {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                if file == Some(1000) {
+                    // A program that another test starts now has a copy of the file.
+                    mark.take().unwrap().unlock().unwrap();
+                    let gone = || {
+                        turns.pause();
+                        turns.more() == 0
+                    };
+                    assert!(soon(gone), "the place is not given back");
+                }
+                got.extend(file);
+                ControlFlow::<()>::Continue(())
+            };
+            let done = if listed {
+                let mut files = Files::new();
+                (0..FILES).for_each(|file| files.push(file));
+                files.read(&turns, read, |_| 1, |_, file| give(file))
+            } else {
+                let list = |id: usize| match id {
+                    0 => List {
+                        files: Vec::new(),
+                        folders: (1..=FILES / 20).map(|id| (0, id)).collect(),
+                    },
+                    _ => List {
+                        files: (id * 20 - 20..id * 20).collect(),
+                        folders: Vec::new(),
+                    },
+                };
+                let give = |found: Option<(usize, usize)>| give(found.map(|(file, _)| file));
+                stream(vec![Part::Folder(0)], &turns, list, read, |_| 1, give)
+            };
+            assert!(done.is_continue());
+            assert!(got.iter().copied().eq(0..FILES));
+            let last = last.into_inner().unwrap().len();
+            assert!((1..=THREADS).contains(&last), "{last}");
+        }
     }
 
     /// Whoever waits looks for the mark as soon as it has the place, so the mark has to be there
