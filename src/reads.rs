@@ -20,7 +20,7 @@ mod git_config;
 #[allow(dead_code)] // Only a batch keeps what it reads.
 mod held;
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // The state of the files needs threads and moves the current folder.
+#[allow(dead_code)] // The standalone command also searches, and it answers for its own folder.
 mod history;
 #[allow(dead_code)] // Folders belong to the standalone command.
 mod lines;
@@ -63,20 +63,38 @@ pub fn private_path(path: &[u8]) -> bool {
     path.split(|&b| b == b'/').any(files::privacy::component)
 }
 
-/// What this Git would print for the arguments after its name, read from the repository alone.
-/// The folder and the exported variables are those of the shell.
+/// The exit code of this Git for the arguments after its name, and what it would print, read from
+/// the repository and its files alone. The folder and the exported variables are those of the
+/// shell. `output` is the device and number of the regular file that takes the answer.
 #[cfg(target_os = "macos")]
 pub fn git(
     cwd: &Path,
     program: &Path,
     variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     args: &[&str],
-) -> Option<Vec<u8>> {
-    history::answer_in(cwd, program, &history::Variables::new(variables), args)
+    output: Option<(u64, u64)>,
+) -> Option<(u8, Vec<u8>)> {
+    use history::{difference, status};
+    let caller = status::Caller {
+        folder: cwd,
+        vars: history::Variables::new(variables),
+        git: program.to_path_buf(),
+        output,
+        shell: true,
+    };
+    if difference::form(args).is_some() {
+        return difference::read_for(caller, args, &mut None);
+    }
+    let answer = if status::form(args).is_some() {
+        status::read_for(caller, args, &mut None)
+    } else {
+        history::answer_in(cwd, program, &caller.vars, args)
+    };
+    answer.map(|answer| (0, answer))
 }
 
-/// Whether the standalone command can answer these arguments of Git, which are about the state of
-/// the files. It hands over to the first Git on PATH when it finds that it can not.
+/// Whether these arguments of Git are about the state of the files, in a form that the standalone
+/// command knows. It hands over to the first Git on PATH when it finds that it can not answer.
 #[cfg(target_os = "macos")]
 pub fn git_state(args: &[&str]) -> bool {
     history::status::form(args).is_some()
@@ -881,6 +899,7 @@ fn ls_answers_like_the_program() {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
+    use std::os::unix::fs::MetadataExt;
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path().canonicalize().unwrap();
@@ -901,18 +920,32 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
         let home = ("HOME", dir.to_str().unwrap());
         let variables = [home].into_iter().chain(extra);
         let variables = variables.map(|(key, value)| (key.into(), value.into()));
-        git(&dir.join(cwd), program, variables, args)
+        let (code, answer) = git(&dir.join(cwd), program, variables, args, None)?;
+        assert_eq!(code, 0, "{args:?}");
+        Some(answer)
     };
     real(&["init", "-q", "one/two"]);
     fs::write(dir.join("one/two/file"), "text\n").unwrap();
+    // Older than the index, or Git would write that one again.
+    let file = fs::File::options().write(true).open(dir.join("one/two/file"));
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+    file.unwrap().set_modified(old).unwrap();
     real(&["-C", "one/two", "add", "file"]);
     let name = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
     let commit = ["-C", "one/two", "commit", "-qm", "first"];
     real(&[&name[..], &commit].concat());
+    fs::create_dir(dir.join("one/two/below")).unwrap();
+    for path in ["one/two/file", "one/two/below/new"] {
+        fs::write(dir.join(path), "another text\n").unwrap();
+    }
+    let here = std::env::current_dir().unwrap();
     for args in [
         &["log", "--oneline", "-1"][..],
         &["rev-parse", "HEAD"],
         &["show", "HEAD:file"],
+        &["status", "--short"],
+        &["diff"],
+        &["diff", "--stat", "HEAD"],
     ] {
         let whole = Some(real(&[&["-C", "one/two"], args].concat()));
         assert_eq!(own("one/two", args, None), whole);
@@ -931,7 +964,9 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
                     program,
                     [(extra.0.into(), extra.1.into())].into_iter(),
                     args,
+                    None,
                 )
+                .map(|answer| answer.1)
             } else {
                 own("one/two", args, Some(extra))
             };
@@ -939,6 +974,19 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
         }
         assert_eq!(own("one", args, None), None);
     }
+    // This process stays in its folder, and its variables do not count.
+    assert_eq!(std::env::current_dir().unwrap(), here);
+    let stat = ["-C", "one/two", "diff", "--stat"];
+    let narrow = own("", &stat, Some(("COLUMNS", "1"))).unwrap();
+    assert!(narrow.starts_with(b" file | "), "{narrow:?}");
+    let ask = |args: &[&str], output| {
+        let home = [("HOME".into(), dir.clone().into())].into_iter();
+        git(&dir.join("one/two"), program, home, args, output)
+    };
+    assert_eq!(ask(&["diff", "--quiet"], None), Some((1, Vec::new())));
+    // Git would write into the file that it reads.
+    let file = fs::metadata(dir.join("one/two/file")).unwrap();
+    assert_eq!(ask(&["diff"], Some((file.dev(), file.ino()))), None);
     for (args, known) in [
         ("status --short", true),
         ("-C one --no-pager diff --stat", true),

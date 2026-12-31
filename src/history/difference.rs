@@ -6,7 +6,7 @@ use super::entries::{Entries, LINK};
 use super::patch::patch;
 use super::picture::{Content, Row, columns, content, picture, text};
 use super::places::Places;
-use super::status::{Call, Change, Inside, Tree, blob, front, open, output, shared, whole};
+use super::status::{Call, Caller, Change, Inside, Tree, blob, front, open, shared, whole};
 use super::*;
 use crate::files::privacy::private;
 use std::cmp::Ordering;
@@ -365,16 +365,17 @@ impl Work<'_> {
         Some(made.into_iter().map(|made| made.1).collect())
     }
 
-    /// Whether something differs, and the answer. `length` is the usual one of a short name.
-    fn answer(&self, show: Show, length: usize) -> Option<(bool, Vec<u8>)> {
+    /// Whether something differs, and the answer. `size` is the usual one of a short name, or the
+    /// width of the picture.
+    fn answer(&self, show: Show, size: usize) -> Option<(bool, Vec<u8>)> {
         match show {
             Show::Text(around) => {
-                let size = AtomicUsize::new(0);
+                let sum = AtomicUsize::new(0);
                 let texts = self.each(|both| {
                     let name = |side: &Option<Side>| {
                         let id = side.as_ref().map_or([0; 20], |side| side.id);
                         let mut name = super::text(&id);
-                        name.truncate(self.objects.short(&id, length)?);
+                        name.truncate(self.objects.short(&id, size)?);
                         Some(name)
                     };
                     let mut out = Vec::new();
@@ -384,19 +385,18 @@ impl Work<'_> {
                         [name(&both.old)?, name(&both.new)?],
                         around,
                     )?;
-                    let all = size.fetch_add(out.len(), Relaxed) + out.len();
+                    let all = sum.fetch_add(out.len(), Relaxed) + out.len();
                     (all <= TOTAL).then_some(out)
                 })?;
                 Some((!texts.is_empty(), texts.concat()))
             }
             Show::Stat => {
-                let columns = columns()?;
                 let rows = self.each(|both| {
                     let sides = [both.old, both.new].map(|side| side.map(|side| side.data));
                     let sides = sides.each_ref().map(Option::as_deref);
                     Some(Row::new(both.path, both.said, sides, both.same))
                 })?;
-                Some((!rows.is_empty(), picture(&rows, columns).into_bytes()))
+                Some((!rows.is_empty(), picture(&rows, size).into_bytes()))
             }
             Show::Check => {
                 let clean = self.each(|both| clean(&both).then_some(()))?;
@@ -519,8 +519,16 @@ fn trees(repo: &Repository, commits: &[&str], staged: bool) -> Option<[Option<Id
 
 /// The exit code and the answer. `selected` is the program for a call that goes to Git.
 pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<(u8, Vec<u8>)> {
+    read_for(Caller::new()?, args, selected)
+}
+
+pub(crate) fn read_for(
+    caller: Caller<'_>,
+    args: &[&str],
+    selected: &mut Option<&'static str>,
+) -> Option<(u8, Vec<u8>)> {
     let form = form(args)?;
-    let call = Call::new(form.folder)?;
+    let call = Call::new(caller, &form.folder)?;
     *selected = call.direct();
     let (repo, show, mut words) = (&call.repo, form.show, form.words);
     let paths = match form.paths {
@@ -539,7 +547,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
             compare.run(Some(List::Commit(old)), Some(new), "")
         })
     };
-    let _inside = Inside::new(&repo.tree)?;
+    let _inside = Inside::new(&call)?;
     let wanted = |row: usize| places.hold(entries.entry(row).path());
     let tree = Tree::new(entries, &index, false, false)?;
     let changes = if form.staged || new.is_some() {
@@ -568,17 +576,16 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     if form.renames && show != Show::Nothing && moved(files.values()) {
         return None;
     }
-    let output = output()?;
     let mut attributes = None;
     let mut ready = Vec::new();
     for (path, pair) in files {
         // Git writes a part of its answer into this file before it reads it.
         if matches!((show, pair.new), (Show::Text(_), New::Local(..)))
-            && output.is_some()
+            && call.output.is_some()
             && fs::metadata(&path)
                 .ok()
                 .map(|file| (file.dev(), file.ino()))
-                == output
+                == call.output
         {
             return None;
         }
@@ -613,10 +620,11 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         files: ready,
         threads: tree.threads,
     };
-    let length = match show {
+    let size = match show {
         Show::Text(_) => repo.length()?,
+        Show::Stat => columns(&call.vars)?,
         _ => 0,
     };
-    let (changed, answer) = work.answer(show, length)?;
+    let (changed, answer) = work.answer(show, size)?;
     Some((u8::from(form.code && changed), answer))
 }

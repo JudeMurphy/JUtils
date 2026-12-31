@@ -11,10 +11,11 @@ use super::places::Places;
 use super::state::{Kind, State, linked, list, state};
 use super::*;
 use crate::files::privacy::private;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::ops::Range;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -112,6 +113,7 @@ pub(super) fn shared<T: Default + Send>(
     each: impl Fn(Range<usize>, &mut T) -> Option<()> + Sync,
 ) -> Option<Vec<T>> {
     let next = AtomicUsize::new(0);
+    let folder = FOLDER.get();
     let run = || {
         let mut found = T::default();
         loop {
@@ -127,7 +129,14 @@ pub(super) fn shared<T: Default + Send>(
     };
     std::thread::scope(|scope| {
         let others: Vec<_> = (1..threads)
-            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+            .map_while(|_| {
+                let help = move || {
+                    // SAFETY: the descriptor stays open, this thread ends before the call does.
+                    let there = folder < 0 || unsafe { pthread_fchdir_np(folder) } == 0;
+                    if there { run() } else { None }
+                };
+                std::thread::Builder::new().spawn_scoped(scope, help).ok()
+            })
             .collect();
         let done = first();
         if done.is_none() {
@@ -140,27 +149,61 @@ pub(super) fn shared<T: Default + Send>(
     })
 }
 
+unsafe extern "C" {
+    /// Gives this thread a folder of its own, and with -1 the one of the process again.
+    fn pthread_fchdir_np(folder: RawFd) -> libc::c_int;
+}
+
+thread_local! {
+    /// The folder that only this thread has, for those that help it.
+    static FOLDER: Cell<RawFd> = const { Cell::new(-1) };
+}
+
 /// Paths below the current folder are short to look up, so the work is done from the top of the
-/// files. The process returns to its folder in the end.
-pub(super) struct Inside(File);
+/// files. In the end everybody is back in the old folder.
+pub(super) enum Inside {
+    /// The process goes there. This is its folder.
+    All(File),
+    /// Only this thread goes there. This is the top.
+    Alone { _top: File },
+}
 
 impl Inside {
-    pub(super) fn new(top: &Path) -> Option<Self> {
-        // Only a place to come back to, which costs less than a folder to read.
-        let back = File::options()
-            .read(true)
-            .custom_flags(libc::O_SEARCH)
-            .open(".")
-            .ok()?;
+    pub(super) fn new(call: &Call) -> Option<Self> {
+        // Only a place to go to, which costs less than a folder to read.
+        let open = |path: &Path| {
+            let mut options = File::options();
+            let options = options.read(true).custom_flags(libc::O_SEARCH);
+            options.open(path).ok()
+        };
+        let top = &call.repo.tree;
+        if call.shell {
+            let top = open(top)?;
+            // SAFETY: the descriptor is open.
+            if unsafe { pthread_fchdir_np(top.as_raw_fd()) } != 0 {
+                return None;
+            }
+            FOLDER.set(top.as_raw_fd());
+            return Some(Self::Alone { _top: top });
+        }
+        let back = open(Path::new("."))?;
         std::env::set_current_dir(top).ok()?;
-        Some(Self(back))
+        Some(Self::All(back))
     }
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
-        // SAFETY: the descriptor is open.
-        if unsafe { libc::fchdir(self.0.as_raw_fd()) } != 0 {
+        let done = match self {
+            // SAFETY: the descriptor is open.
+            Self::All(back) => unsafe { libc::fchdir(back.as_raw_fd()) },
+            Self::Alone { .. } => {
+                FOLDER.set(-1);
+                // SAFETY: this only takes the thread back to the folder of the process.
+                unsafe { pthread_fchdir_np(-1) }
+            }
+        };
+        if done != 0 {
             // Git would start in the wrong folder.
             eprintln!(
                 "fatal: cannot return to the current folder: {}",
@@ -498,28 +541,61 @@ pub(crate) fn form<'a>(args: &[&'a str]) -> Option<Form<'a>> {
     })
 }
 
+/// Who asks: this program, or a shell with another folder and other variables than its process.
+pub(crate) struct Caller<'a> {
+    pub(crate) folder: &'a Path,
+    pub(crate) vars: Variables,
+    /// The Git that it would start.
+    pub(crate) git: PathBuf,
+    /// The device and number of the file that takes the answer.
+    pub(crate) output: Option<(u64, u64)>,
+    /// Then the process has to stay in its folder.
+    pub(crate) shell: bool,
+}
+
+impl Caller<'_> {
+    pub(super) fn new() -> Option<Self> {
+        let vars = Variables::new(std::env::vars_os());
+        Some(Self {
+            folder: Path::new("."),
+            git: vars.git()?,
+            vars,
+            output: output()?,
+            shell: false,
+        })
+    }
+}
+
 /// The repository of a call, and the Git that would answer it.
 pub(super) struct Call {
-    vars: Variables,
+    pub(super) vars: Variables,
     pub(super) git: PathBuf,
     /// The program behind Apple's launcher.
     pub(super) program: Option<&'static str>,
     pub(super) folder: PathBuf,
     pub(super) repo: Repository,
+    pub(super) output: Option<(u64, u64)>,
+    shell: bool,
 }
 
 impl Call {
-    pub(super) fn new(folder: PathBuf) -> Option<Self> {
-        let vars = Variables::new(std::env::vars_os());
+    /// `folder` is seen from the one of the caller.
+    pub(super) fn new(caller: Caller<'_>, folder: &Path) -> Option<Self> {
+        let Caller {
+            folder: start,
+            vars,
+            git,
+            output,
+            shell,
+        } = caller;
         if !vars.usual() || vars.get("DEVELOPER_DIR").is_some() {
             return None;
         }
-        let git = vars.git()?;
         let apple = git == Path::new("/usr/bin/git");
         if !apple && git != Path::new("/opt/homebrew/bin/git") {
             return None;
         }
-        let folder = fs::canonicalize(folder).ok()?;
+        let folder = fs::canonicalize(start.join(folder)).ok()?;
         let repo = Repository::open(&folder, &git, &vars, true)?;
         let program = apple.then(crate::git_config::apple_git);
         Some(Self {
@@ -528,6 +604,8 @@ impl Call {
             program,
             folder,
             repo,
+            output,
+            shell,
         })
     }
 
@@ -570,7 +648,16 @@ impl Call {
     }
 }
 
+/// `selected` is the program for a call that goes to Git.
 pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
+    read_for(Caller::new()?, args, selected)
+}
+
+pub(crate) fn read_for(
+    caller: Caller<'_>,
+    args: &[&str],
+    selected: &mut Option<&'static str>,
+) -> Option<Vec<u8>> {
     let Form {
         folder,
         mut locks,
@@ -579,8 +666,8 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         paths,
     } = form(args)?;
     // Git has this line in other languages. Without a variable it asks the Mac for one.
-    let language = |key| std::env::var_os(key).filter(|value| !value.is_empty());
-    let english = |value: OsString| {
+    let language = |key| caller.vars.get(key).filter(|value| !value.is_empty());
+    let english = |value: &OsStr| {
         matches!(value.as_bytes(), b"C" | b"POSIX") || value.as_bytes().starts_with(b"en_US")
     };
     let mut set = ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -590,12 +677,12 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     if branch && (language("LANGUAGE").is_some() || set.peek().is_none() || !set.all(english)) {
         return None;
     }
-    match std::env::var("GIT_OPTIONAL_LOCKS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("1" | "true") => {}
-        Ok("0" | "false") => locks = false,
+    match caller.vars.get("GIT_OPTIONAL_LOCKS").map(OsStr::as_bytes) {
+        None | Some(b"1" | b"true") => {}
+        Some(b"0" | b"false") => locks = false,
         _ => return None,
     }
-    let call = Call::new(folder)?;
+    let call = Call::new(caller, &folder)?;
     let (repo, top) = (&call.repo, &call.repo.tree);
     *selected = call.direct();
     // This form shows paths as seen from the current folder.
@@ -619,7 +706,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     let inside = |folder: usize| places.hold(&format!("{}/", entries.folders[folder].path));
     let tree = Tree::new(entries, &index, true, false)?;
     let mut compare = Compare::new(repo, entries, &places)?;
-    let _inside = Inside::new(top)?;
+    let _inside = Inside::new(&call)?;
     let head = || {
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
         let staged = commit.tree()?;

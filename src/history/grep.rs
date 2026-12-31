@@ -4,7 +4,7 @@
 use super::entries::{Entries, LINK};
 use super::picture::Attributes;
 use super::places::Places;
-use super::status::{Call, Inside, open, output, shared, untouched, whole};
+use super::status::{Call, Caller, Inside, open, shared, untouched, whole};
 use super::*;
 use crate::crowd::{Files, SMALL, THREADS, Turns};
 use crate::files::privacy::private;
@@ -735,7 +735,7 @@ impl<'a> Start<'a> {
         if utf8 && !verified_utf8_locale() {
             return None;
         }
-        let call = Call::new(folder)?;
+        let call = Call::new(Caller::new()?, &folder)?;
         let (repo, folder) = (&call.repo, &call.folder);
         let from = call.from()?;
         // Without `--` a single word that is no file can be a commit too.
@@ -810,7 +810,7 @@ impl<'a> Start<'a> {
         // Git takes the attributes of the working tree here too.
         let data = whole(&open(&repo.own.join("index"))??)?;
         let entries = Entries::read(&data)?;
-        let _inside = Inside::new(&repo.tree)?;
+        let _inside = Inside::new(&self.call)?;
         search.run(Vec::new(), hits, self.call.attributes(&entries)?)
     }
 
@@ -844,7 +844,7 @@ impl<'a> Start<'a> {
         if rows.is_empty() && !hidden.is_empty() {
             return None;
         }
-        let search = self.search(Rows::Tracked(&entries), output()?)?;
+        let search = self.search(Rows::Tracked(&entries), call.output)?;
         let asked = match hidden.is_empty() {
             true => None,
             false => {
@@ -852,7 +852,7 @@ impl<'a> Start<'a> {
                 Some(Asked::new(ask, git, &call.folder, &paths, hidden)?)
             }
         };
-        let _inside = Inside::new(&repo.tree)?;
+        let _inside = Inside::new(&self.call)?;
         let mut attributes = call.attributes(&entries)?;
         let mut hits = Hits::new();
         if rows.len() >= MANY {

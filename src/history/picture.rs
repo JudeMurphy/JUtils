@@ -213,10 +213,10 @@ pub(super) fn content(entry: Entry<'_>, said: Content) -> Option<(u32, Vec<u8>)>
 }
 
 /// The width for the picture.
-pub(super) fn columns() -> Option<usize> {
-    match std::env::var("COLUMNS") {
-        Ok(text) => text.parse().ok().filter(|n| (1..10_000).contains(n)),
-        _ => Some(80),
+pub(super) fn columns(vars: &Variables) -> Option<usize> {
+    match vars.get("COLUMNS") {
+        Some(text) => (text.to_str()?.parse().ok()).filter(|n| (1..10_000).contains(n)),
+        None => Some(80),
     }
 }
 

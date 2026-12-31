@@ -774,7 +774,17 @@ pub(crate) struct Variables(Vec<(OsString, OsString)>);
 
 impl Variables {
     pub(crate) fn new(all: impl Iterator<Item = (OsString, OsString)>) -> Self {
-        const OTHERS: [&str; 4] = ["PATH", "HOME", "XDG_CONFIG_HOME", "DEVELOPER_DIR"];
+        const OTHERS: [&str; 9] = [
+            "PATH",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "DEVELOPER_DIR",
+            "LANGUAGE",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "LANG",
+            "COLUMNS",
+        ];
         let read = |key: &OsStr| {
             key.as_bytes().starts_with(b"GIT_") || OTHERS.iter().any(|other| key == *other)
         };
