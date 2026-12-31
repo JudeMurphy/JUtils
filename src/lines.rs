@@ -4,6 +4,7 @@
 use aho_corasick::{AhoCorasick, packed};
 use memchr::{memchr, memmem::Finder, memrchr};
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     sync::{
         LazyLock,
@@ -660,17 +661,14 @@ impl Look {
 pub(crate) struct Texts {
     pub(crate) all: AhoCorasick,
     one: Option<Finder<'static>>,
-    /// Takes 16 bytes at a time where the automaton takes one after the other.
+    /// Finds how the texts start, 16 bytes at a time where the automaton takes one after the other.
     fast: Option<packed::Searcher>,
-    /// `fast` knows only how these texts start. It knows all of them if this is empty.
-    starts: Vec<Vec<u8>>,
+    /// The texts with each of these starts.
+    texts: Vec<Vec<Vec<u8>>>,
     fold: bool,
 }
 
 impl Texts {
-    /// Up to this many texts a look at each of them is cheap.
-    const FEW: usize = 8;
-
     /// No text may be empty or have a newline.
     pub(crate) fn new<T: AsRef<[u8]>>(texts: &[T], fold: bool) -> Option<Self> {
         let mut found = Self {
@@ -680,7 +678,7 @@ impl Texts {
                 .ok()?,
             one: None,
             fast: None,
-            starts: Vec::new(),
+            texts: Vec::new(),
             fold,
         };
         let texts: Vec<_> = texts.iter().map(AsRef::as_ref).collect();
@@ -689,17 +687,17 @@ impl Texts {
         } else if rare(&texts, fold) {
             // The automaton jumps from one such byte to the next. No look at every place
             // is as fast.
-        } else if texts.len() <= Self::FEW {
-            let mut starts: Vec<_> = texts
-                .iter()
-                .flat_map(|text| spellings(text, fold))
-                .collect();
-            starts.sort_unstable();
-            starts.dedup();
-            found.fast = packed::Searcher::new(starts);
-            found.starts = texts.into_iter().map(<[u8]>::to_vec).collect();
-        } else if !fold {
-            found.fast = packed::Searcher::new(texts);
+        } else {
+            let mut starts = BTreeMap::<_, Vec<_>>::new();
+            for text in &texts {
+                for start in spellings(text, fold) {
+                    starts.entry(start).or_default().push(text.to_vec());
+                }
+            }
+            // It names the first start in this order that is at a place. A start with another one
+            // in front of it is longer, so that other one is a whole text.
+            found.fast = packed::Searcher::new(starts.keys());
+            found.texts = starts.into_values().collect();
         }
         Some(found)
     }
@@ -713,15 +711,16 @@ impl Texts {
             return self.all.find(data).map(|hit| hit.start());
         };
         let mut span = aho_corasick::Span::from(0..data.len());
-        let (mut wrong, mut since) = (0, 0);
+        let (mut wrong, mut since, mut stretch) = (0, 0, 1024);
         loop {
-            let at = fast.find_in(data, span)?.start();
+            let start = fast.find_in(data, span)?;
+            let at = start.start();
             let here = |text: &Vec<u8>| {
                 data[at..].get(..text.len()).is_some_and(|part| {
                     part == &text[..] || self.fold && part.eq_ignore_ascii_case(text)
                 })
             };
-            if self.starts.is_empty() || self.starts.iter().any(here) {
+            if self.texts[start.pattern().as_usize()].iter().any(here) {
                 return Some(at);
             }
             span.start = at + 1;
@@ -730,11 +729,14 @@ impl Texts {
                 // In rows of spaces nearly every place looks like a start. The automaton is
                 // faster there, so it takes the next stretch and all texts that start in it.
                 if at - since < 256 {
-                    span.start = data.len().min(at + 1024);
+                    span.start = data.len().min(at + stretch);
                     let end = data.len().min(span.start + self.all.max_pattern_len());
                     if let Some(hit) = self.all.find(&data[at..end]) {
                         return Some(at + hit.start());
                     }
+                    stretch = (2 * stretch).min(1 << 16);
+                } else {
+                    stretch = 1024;
                 }
                 (wrong, since) = (0, span.start);
             }
@@ -759,7 +761,9 @@ fn rare(texts: &[&[u8]], fold: bool) -> bool {
         };
         let here = |b: &u8| {
             let ways = ways(*b);
-            ways.iter().all(|b| RARE.contains(b)) && ways.iter().any(|b| text.contains(b))
+            // A small x is rare enough where the capital one counts too.
+            ways.iter().all(|b| RARE.contains(b) || *b == b'x')
+                && ways.iter().any(|b| text.contains(b))
         };
         let Some(b) = RARE.iter().copied().find(here) else {
             return false;
@@ -771,9 +775,10 @@ fn rare(texts: &[&[u8]], fold: bool) -> bool {
     found.len() <= 3
 }
 
-/// The first three bytes, with `fold` in every mix of small and capital letters.
+/// The first four bytes, or with `fold` the first three in every mix of small and capital letters.
 fn spellings(text: &[u8], fold: bool) -> Vec<Vec<u8>> {
-    text.iter().take(3).fold(vec![Vec::new()], |all, &b| {
+    let first = text.iter().take(if fold { 3 } else { 4 });
+    first.fold(vec![Vec::new()], |all, &b| {
         let both = [b.to_ascii_lowercase(), b.to_ascii_uppercase()];
         let ways = if fold && both[0] != both[1] {
             &both[..]
@@ -1464,7 +1469,7 @@ fn packed_texts_name_the_same_line_at_every_place_and_length() {
 #[test]
 fn texts_behind_rows_of_one_letter_are_found_at_every_distance() {
     let found = Texts::new(&["aaab", "aaaaacd"], false).unwrap();
-    for len in 0..2600 {
+    for len in (0..2600).chain(3000..3300).chain(7100..7400) {
         let mut text = vec![b'a'; len];
         for (end, least) in [(&b"\n"[..], usize::MAX), (b"b", 3), (b"cd", 5)] {
             text.truncate(len);
@@ -1485,4 +1490,30 @@ fn texts_with_rare_bytes_stay_with_the_automaton() {
     assert!(fast(&["workerz", "timeout"], false));
     assert!(fast(&["Kernel"], true));
     assert!(fast(&["aq", "bz", "cj", "dX"], false));
+    assert!(fast(&["index", "maximum"], false));
+    assert!(!fast(&["index", "context", "max"], true));
+}
+
+/// Twelve words behind eight spaces took ten times the time in rows of 70 spaces: every place was
+/// compared with all of them. Now the automaton takes most of such rows.
+#[test]
+fn many_texts_that_start_alike_are_left_to_the_automaton_where_nothing_else_is() {
+    let texts: Vec<_> = (0..12).map(|i| format!("        word{i}")).collect();
+    let found = Texts::new(&texts, false).unwrap();
+    assert!(found.fast.is_some());
+    let mut data = format!("{}}}\n", " ".repeat(70)).repeat(20_000).into_bytes();
+    let time = |find: &dyn Fn(&[u8]) -> Option<usize>, data: &[u8]| {
+        let run = || {
+            let start = std::time::Instant::now();
+            assert_eq!(find(data), None);
+            start.elapsed()
+        };
+        (0..3).map(|_| run()).min().unwrap()
+    };
+    let own = time(&|data| found.find(data), &data);
+    let automaton = time(&|data| found.all.find(data).map(|hit| hit.start()), &data);
+    assert!(own < 3 * automaton, "{own:?} {automaton:?}");
+    let end = data.len();
+    data.extend(b"        word7\n");
+    assert_eq!(found.find(&data), Some(end));
 }
