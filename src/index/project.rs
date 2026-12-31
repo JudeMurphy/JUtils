@@ -400,7 +400,8 @@ mod tests {
         remove_file(inner.join("two.rs")).unwrap();
         let list = || index.listing(&root, true, &Turns::new()).unwrap();
         let mut last = list();
-        let changes: &[(&str, usize, &dyn Fn() -> io::Result<()>)] = &[
+        type Change<'a> = &'a dyn Fn() -> io::Result<()>;
+        let changes: &[(&str, usize, Change)] = &[
             ("a new file", 3, &|| write(inner.join("two.rs"), "")),
             ("a rule", 2, &|| write(&rules, "two.*\n")),
             ("a rule file", 1, &|| write(&own, "o*\n")),
@@ -426,6 +427,22 @@ mod tests {
             let sources = |path: &&PathBuf| path.extension().is_some_and(|end| end == "rs");
             assert_eq!(last.paths.iter().filter(sources).count(), *count, "{what}");
         }
+    }
+
+    #[test]
+    fn a_folder_without_a_stamp_ends_the_kept_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (none, link) = (root.join("none"), root.join("link"));
+        // There is something, but it has no stamp.
+        std::os::unix::fs::symlink(".", &link).unwrap();
+        let proof = Proof::new();
+        let facts = |path: &Path| {
+            proof.note(path.to_owned());
+            proof.0.lock().unwrap().as_ref().map(Vec::len)
+        };
+        let facts = [&root, &none, &link, &root].map(|path| facts(path));
+        assert_eq!(facts, [Some(1), Some(2), None, None]);
     }
 
     /// One session lives through all changes. A new one says each time what is right.
@@ -492,8 +509,12 @@ mod tests {
             )
         };
         let warm = Index::default();
-        let mut last = String::new();
+        let (mut last, mut git) = (String::new(), None);
         for step in 0..steps {
+            // Git makes each listing while there is a repository below. That is slow and never kept.
+            if let Some(git) = git.take() {
+                fs::remove_dir(git).unwrap();
+            }
             let mut place = || dir.path().join(FOLDERS[pick(FOLDERS.len())]);
             let (folder, second) = (place(), place());
             let (path, other) = (
@@ -523,8 +544,9 @@ mod tests {
                 11 => fs::hard_link(&path, &other),
                 12 => fs::write(folder.join(".gitignore"), RULES[pick(RULES.len())]),
                 13 => fs::remove_file(folder.join(".gitignore")),
-                14 if folder != dir.path() && fs::create_dir(folder.join(".git")).is_err() => {
-                    fs::remove_dir(folder.join(".git"))
+                14 if folder != dir.path() => {
+                    let path = folder.join(".git");
+                    fs::create_dir_all(&path).map(|()| git = Some(path))
                 }
                 15 => {
                     let _ = fs::remove_file(&other);
@@ -544,7 +566,7 @@ mod tests {
             assert_eq!(ask(&warm), want, "step {step}, change {kind}");
             assert_eq!(ask(&warm), want, "step {step}, asked again");
             if step % 16 == 0 && path.is_file() {
-                fs::set_permissions(&path, PermissionsExt::from_mode(0)).unwrap();
+                fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
                 assert_eq!(ask(&warm), ask(&Index::default()), "step {step}, closed");
                 fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
                 assert_eq!(ask(&warm), want, "step {step}, open again");
@@ -580,6 +602,31 @@ mod tests {
             );
         }
         drop(dir);
+    }
+
+    /// Another agent has closed a file or writes it. Then the next request parsed all files again.
+    #[test]
+    fn a_request_that_fails_loses_no_symbols() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (dir, root) = project();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(dir.path().join(name), "fn one() {}\n").unwrap();
+        }
+        let index = Index::default();
+        let parsed = || {
+            let run = |sources: &mut Sources<'_>| sources.query("one", &[], false);
+            let answer = index.with_sources(&root, &["one"], &[], run).ok()?;
+            answer["index"]["parsed"].as_u64()
+        };
+        let rights = |mode| {
+            let rights = PermissionsExt::from_mode(mode);
+            fs::set_permissions(dir.path().join("b.rs"), rights).unwrap();
+        };
+        assert_eq!(parsed(), Some(3));
+        rights(0o000);
+        assert_eq!(parsed(), None);
+        rights(0o644);
+        assert_eq!(parsed(), Some(0));
     }
 
     #[test]
@@ -982,7 +1029,7 @@ impl Index {
             .2
             .lock()
             .map_err(|_| io::Error::other("index unavailable"))?;
-        let (reused, rescanned) = state.sources.scan(
+        let scanned = state.sources.scan(
             root,
             queries,
             paths,
@@ -1053,7 +1100,17 @@ impl Index {
                 chosen.push((skipped.len(), doc));
                 Ok(())
             },
-        )?;
+        );
+        let (reused, rescanned) = match scanned {
+            Ok(counts) => counts,
+            Err(e) => {
+                // One file ends the request. The next one needs the symbols of all others.
+                let docs = chosen.into_iter().map(|(_, doc)| doc);
+                let docs = docs.chain(previous.into_values());
+                cache.files = docs.filter(|doc| doc.symbols.is_some()).collect();
+                return Err(e);
+            }
+        };
         let mut late = 0;
         while !chosen.is_empty() {
             // The symbols of more files than these wait until the budget has taken them.

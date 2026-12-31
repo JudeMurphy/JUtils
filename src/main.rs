@@ -2059,6 +2059,30 @@ fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
     }
 }
 
+/// Without that each search of a batch opens all files of the folder once more.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_batch_keeps_the_files_of_a_folder_that_it_searches_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let files = ["a", "b", "c"].map(|name| root.join(name));
+    for file in &files {
+        std::fs::write(file, "one\n").unwrap();
+    }
+    let path = root.to_str().unwrap();
+    let kept = |args: &[&str]| {
+        assert_eq!(batch(args, true, &mut Vec::new()), ExitCode::SUCCESS);
+        let held = held::held();
+        let known = |file: &&std::path::PathBuf| {
+            let held = held.as_ref()?;
+            held.file(file.as_os_str().as_encoded_bytes())
+        };
+        files.iter().filter(|file| known(file).is_some()).count()
+    };
+    let twice = ["rg", "one", path, ":::", "rg", "-c", "one", path];
+    assert_eq!((kept(&twice[..3]), kept(&twice)), (0, 3));
+}
+
 /// Each recursive grep of a batch opened all files of its folders once more.
 #[cfg(target_os = "macos")]
 #[test]

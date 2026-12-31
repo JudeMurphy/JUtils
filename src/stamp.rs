@@ -59,6 +59,11 @@ impl Stamp {
         if call((&raw mut wanted).cast(), all.as_mut_ptr().cast(), size) != 0 {
             return None;
         }
+        Self::sure(all)
+    }
+
+    /// None if an unchanged answer could belong to a changed file.
+    fn sure(all: [u32; 21]) -> Option<Self> {
         let whole = match all[7] {
             // VREG and VDIR
             1 => all[0] == 84 && all[4] == libc::ATTR_FILE_DATALENGTH,
@@ -68,6 +73,28 @@ impl Stamp {
         // An older disk (HFS+) knows whole seconds only. There the caller reads.
         let fine = all[14] != 0;
         (whole && fine && all[1] == COMMON && all[16] != 0).then_some(Self(all))
+    }
+}
+
+#[test]
+fn an_answer_that_leaves_a_doubt_is_no_stamp() {
+    let mut file = [1; 21];
+    (file[0], file[1], file[4]) = (84, COMMON, libc::ATTR_FILE_DATALENGTH);
+    let mut folder = [1; 21];
+    (folder[0], folder[1], folder[7]) = (76, COMMON, 2);
+    for sure in [file, folder] {
+        assert_eq!(Stamp::sure(sure), Some(Stamp(sure)));
+        for (place, number, what) in [
+            (0, 80, "another size"),
+            (1, COMMON & !libc::ATTR_CMN_GEN_COUNT, "without counts"),
+            (7, 5, "a link"),
+            (14, 0, "whole seconds"),
+            (16, 0, "mapped to write"),
+        ] {
+            let mut all = sure;
+            all[place] = number;
+            assert_eq!(Stamp::sure(all), None, "{what}");
+        }
     }
 }
 
