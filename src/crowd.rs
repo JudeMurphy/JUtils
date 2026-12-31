@@ -5,11 +5,12 @@
 //! 30 searches at once take three times as long as the same searches in turns. Next to programs
 //! that take no turns it is the other way round, so a search looks how fast it gets on.
 use std::{
+    collections::VecDeque,
     fs::{File, TryLockError},
     ops::{ControlFlow, Range},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicIsize, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, Scope},
@@ -490,6 +491,14 @@ impl<R> Queue<R> {
     fn full(&self) -> bool {
         self.next - self.head >= WINDOW || self.held >= HELD
     }
+
+    /// Passes over files without an answer, so that nobody has to come for them.
+    fn skip(&mut self) {
+        while let Some(&(i, 0, _)) = self.slots[self.head % WINDOW].as_ref() {
+            self.slots[self.head % WINDOW] = None;
+            self.head = i + 1;
+        }
+    }
 }
 
 impl<T> Files<T> {
@@ -694,6 +703,289 @@ impl<T> Files<T> {
             flow
         })
     }
+}
+
+/// A piece of an answer that is still to come.
+pub(crate) enum Part<F, T> {
+    Files(Vec<T>),
+    Folder(F),
+    /// The thread with this number lists the folder.
+    Busy(usize),
+}
+
+/// While a folder takes long, others list no more than so many files after it.
+const AHEAD: usize = 4096;
+
+/// A search that reads its first files while there are still folders to list.
+struct Stream<F, T, R> {
+    /// The next files, in groups.
+    files: VecDeque<Vec<T>>,
+    /// What comes after them, the next one last.
+    rest: Vec<Part<F, T>>,
+    /// Folders that a thread got.
+    lists: usize,
+    queue: Queue<(T, R)>,
+}
+
+impl<F, T, R> Stream<F, T, R> {
+    /// The next files for one thread.
+    fn claim(&mut self) -> Option<Vec<T>> {
+        if self.queue.full() {
+            return None;
+        }
+        let mut group = self.files.pop_front()?;
+        while group.len() < GROUP.start
+            && let Some(more) = self.files.pop_front()
+        {
+            group.extend(more);
+        }
+        let most = GROUP.end.min(self.queue.head + WINDOW - self.queue.next);
+        if group.len() > most {
+            self.files.push_front(group.split_off(most));
+        }
+        self.queue.next += group.len();
+        Some(group)
+    }
+
+    /// The first folder in the order of the answer, because the files after it wait for it.
+    fn take(&mut self) -> Option<(usize, F)> {
+        let next = |part: &Part<F, T>| matches!(part, Part::Folder(_));
+        let at = self.rest.iter().rposition(next)?;
+        let ahead = self.rest[at + 1..].iter().map(|part| match part {
+            Part::Files(files) => files.len(),
+            _ => 1,
+        });
+        if ahead.sum::<usize>() > AHEAD {
+            return None;
+        }
+        self.lists += 1;
+        match std::mem::replace(&mut self.rest[at], Part::Busy(self.lists)) {
+            Part::Folder(folder) => Some((self.lists, folder)),
+            _ => None,
+        }
+    }
+
+    /// What a folder holds takes its place.
+    fn put(&mut self, id: usize, list: List<F, T>) {
+        let List { mut files, folders } = list;
+        let own = |part: &Part<F, T>| matches!(part, Part::Busy(busy) if *busy == id);
+        let at = self.rest.iter().rposition(own).unwrap();
+        let mut parts = Vec::with_capacity(2 * folders.len() + 1);
+        for (before, folder) in folders.into_iter().rev() {
+            if before < files.len() {
+                parts.push(Part::Files(files.split_off(before)));
+            }
+            parts.push(Part::Folder(folder));
+        }
+        if !files.is_empty() {
+            parts.push(Part::Files(files));
+        }
+        self.rest.splice(at..=at, parts);
+        self.gather();
+    }
+
+    /// Takes over the files that no folder comes before.
+    fn gather(&mut self) {
+        let next = |part: &mut Part<F, T>| matches!(part, Part::Files(_));
+        while let Some(Part::Files(files)) = self.rest.pop_if(next) {
+            let mut files = files.into_iter();
+            while files.len() > 0 {
+                self.files.push_back(files.by_ref().take(GROUP.end).collect());
+            }
+        }
+    }
+
+    /// Nothing is left to list or to read.
+    fn over(&self) -> bool {
+        self.files.is_empty() && self.rest.is_empty()
+    }
+
+    /// The next answer is there, or no more will come.
+    fn ready(&self) -> bool {
+        let Queue { next, head, .. } = self.queue;
+        self.queue.slots[head % WINDOW].is_some() || head == next && self.over()
+    }
+
+    /// Whoever waits for room can go on. For a little of it four threads would wake up each time.
+    fn room(&self) -> bool {
+        let Queue { next, head, held, .. } = self.queue;
+        !self.ready() || next - head <= WINDOW / 2 && held <= HELD / 2
+    }
+}
+
+/// Lists folders and reads their files at the same time on a few threads. The answers come in the
+/// order of one thread that goes into each folder at once, the first ones early. Those without
+/// weight can be left out. `give` gets None when the next answer takes a while. When it has
+/// enough, little was listed for nothing.
+pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
+    rest: Vec<Part<F, T>>,
+    turns: &Turns,
+    list: impl Fn(F) -> List<F, T> + Sync,
+    read: impl Fn(&T, &mut Vec<u8>) -> R + Sync,
+    weight: impl Fn(&R) -> usize + Sync,
+    mut give: impl FnMut(Option<(T, R)>) -> ControlFlow<E>,
+) -> ControlFlow<E> {
+    let list = |folder| {
+        let _turn = turns.take();
+        list(folder)
+    };
+    let mut all = Stream {
+        files: VecDeque::new(),
+        rest,
+        lists: 0,
+        queue: Queue {
+            next: 0,
+            head: 0,
+            held: 0,
+            stopped: false,
+            slots: Vec::new(),
+        },
+    };
+    all.gather();
+    // A small search needs no other thread.
+    let known = |all: &Stream<F, T, R>| all.files.iter().map(Vec::len).sum::<usize>();
+    while all.rest.len() <= 8
+        && known(&all) <= 64
+        && let Some((id, folder)) = all.take()
+    {
+        all.put(id, list(folder));
+    }
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    let threads = match all.rest.is_empty() {
+        true => known(&all).div_ceil(64).min(THREADS).min(cores),
+        false => THREADS.min(cores),
+    };
+    if threads > 1 {
+        all.queue.slots.resize_with(WINDOW, || None);
+    }
+    let all = Mutex::new(all);
+    // Something to do, room for its answer, the next answer.
+    let (more, space, ready) = (Condvar::new(), Condvar::new(), Condvar::new());
+    // Spares the rest of a group.
+    let enough = AtomicBool::new(false);
+    let stop = || {
+        enough.store(true, Ordering::Relaxed);
+        let _ = all.lock().map(|mut all| all.queue.stopped = true);
+        more.notify_all();
+        space.notify_all();
+        ready.notify_one();
+    };
+    let work = || {
+        let _crash = OnCrash(stop);
+        let mut buf = Vec::new();
+        turns.enter();
+        let mut now = all.lock().unwrap();
+        while !now.queue.stopped {
+            if let Some(group) = now.claim() {
+                let end = now.queue.next;
+                let mut start = end - group.len();
+                drop(now);
+                for (i, file) in (start..).zip(group) {
+                    if enough.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let turn = turns.take();
+                    let answer = read(&file, &mut buf);
+                    drop(turn);
+                    let size = weight(&answer);
+                    if size == 0 && i + 1 < end {
+                        continue;
+                    }
+                    let mut now = all.lock().unwrap();
+                    // The answer that comes next always finds room.
+                    while !now.queue.stopped && now.queue.held >= HELD && now.queue.head != start {
+                        let _away = turns.away();
+                        now = space.wait(now).unwrap();
+                    }
+                    if now.queue.stopped {
+                        break;
+                    }
+                    now.queue.held += size;
+                    now.queue.slots[start % WINDOW] = Some((i, size, (file, answer)));
+                    now.queue.skip();
+                    if now.room() {
+                        space.notify_all();
+                    }
+                    if now.ready() {
+                        ready.notify_one();
+                    }
+                    start = i + 1;
+                }
+                now = all.lock().unwrap();
+            } else if !now.queue.full()
+                && let Some((id, folder)) = now.take()
+            {
+                drop(now);
+                let found = list(folder);
+                now = all.lock().unwrap();
+                now.put(id, found);
+                more.notify_all();
+                if now.ready() {
+                    ready.notify_one();
+                }
+            } else if now.over() {
+                break;
+            } else {
+                let _away = turns.away();
+                let what = if now.queue.full() { &space } else { &more };
+                now = what.wait(now).unwrap();
+            }
+        }
+        drop(now);
+        turns.leave();
+    };
+    thread::scope(|scope| {
+        let start = |_: &usize| thread::Builder::new().spawn_scoped(scope, work).is_ok();
+        if threads <= 1 || (0..threads).filter(start).count() == 0 {
+            // The only thread also writes. It must not keep a turn while nobody reads that.
+            turns.pause();
+            let mut now = all.lock().unwrap();
+            let mut buf = Vec::new();
+            loop {
+                if let Some(group) = now.files.pop_front() {
+                    for file in group {
+                        let answer = read(&file, &mut buf);
+                        give(Some((file, answer)))?;
+                    }
+                } else if let Some((id, folder)) = now.take() {
+                    now.put(id, list(folder));
+                    turns.pause();
+                } else {
+                    return ControlFlow::Continue(());
+                }
+            }
+        }
+        let mut give_all = || {
+            loop {
+                let mut now = all.lock().unwrap();
+                if !now.ready() {
+                    drop(now);
+                    give(None)?;
+                    now = all.lock().unwrap();
+                    while !now.ready() {
+                        assert!(!now.queue.stopped, "a reader has crashed");
+                        now = ready.wait(now).unwrap();
+                    }
+                }
+                let head = now.queue.head;
+                let Some((i, size, answer)) = now.queue.slots[head % WINDOW].take() else {
+                    return ControlFlow::Continue(());
+                };
+                now.queue.held -= size;
+                now.queue.head = i + 1;
+                now.queue.skip();
+                if now.room() {
+                    space.notify_all();
+                }
+                drop(now);
+                give(Some(answer))?;
+            }
+        };
+        let _crash = OnCrash(stop);
+        let flow = give_all();
+        stop();
+        flow
+    })
 }
 
 #[cfg(test)]
@@ -937,14 +1229,70 @@ pub(crate) mod tests {
             1..128 => 0,
             _ => HELD,
         };
-        let give = |_, file| {
+        let give = |file| {
             if file == Some(0) {
                 assert!(soon(|| last.load(Ordering::Relaxed) == 127));
                 assert!(soon(|| free(places)));
             }
             ControlFlow::<()>::Continue(())
         };
-        assert!(files.read(&turns, read, weight, give).is_continue());
+        assert!(files.read(&turns, read, weight, |_, file| give(file)).is_continue());
+        // The same while folders are listed: with too large answers, and with too many.
+        for count in [200, 3 * WINDOW] {
+            last.store(0, Ordering::Relaxed);
+            let turns = Turns::at(places);
+            let read = |&file: &usize, _: &mut Vec<u8>| {
+                last.fetch_max(if file < 128 { file } else { 0 }, Ordering::Relaxed);
+                file
+            };
+            let list = |()| List {
+                files: (0..count).collect(),
+                folders: Vec::new(),
+            };
+            let weight = |file: &usize| if count == 200 { weight(file) } else { 1 };
+            let give = |found: Option<(usize, usize)>| give(found.map(|(file, _)| file));
+            let rest = vec![Part::Folder(())];
+            assert!(stream(rest, &turns, list, read, weight, give).is_continue());
+        }
+    }
+
+    /// A search said nothing before it had listed every folder, and listed all of them for the
+    /// first line.
+    #[test]
+    fn the_first_answer_does_not_wait_for_the_last_folder() {
+        let (tell, told) = mpsc::channel();
+        let (told, lists) = (Mutex::new(told), AtomicUsize::new(0));
+        let list = |id: usize| {
+            lists.fetch_add(1, Ordering::Relaxed);
+            if id == 100 {
+                let told = told.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                told.expect("an answer comes first");
+                // The others go on until there is too much after this folder.
+                let count = || lists.load(Ordering::Relaxed);
+                while count() < (thread::sleep(Duration::from_millis(1)), count()).1 {}
+            }
+            List {
+                files: vec![id],
+                folders: match id {
+                    0 => (1..100_000).map(|id| (1, id)).collect(),
+                    _ => Vec::new(),
+                },
+            }
+        };
+        let mut got = Vec::new();
+        let give = |found: Option<(usize, usize)>| {
+            got.extend(found.map(|(file, _)| file));
+            let _ = tell.send(());
+            match got.len() {
+                200 => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        };
+        let read = |&file: &usize, _: &mut Vec<u8>| file;
+        let end = stream(vec![Part::Folder(0)], &nowhere(), list, read, |_| 1, give);
+        assert!(end.is_break() && got == Vec::from_iter(0..200));
+        let lists = lists.into_inner();
+        assert!(lists <= 200 + WINDOW + AHEAD, "{lists}");
     }
 
     #[test]
@@ -1078,6 +1426,40 @@ pub(crate) mod tests {
                 ControlFlow::Continue(()) => assert_eq!(next, want.len()),
                 ControlFlow::Break(last) => assert!(last > end),
             }
+
+            // The same while folders are listed, some of them slowly.
+            want.retain(|file| weight(file) > 0);
+            let (held, mut got) = (AtomicIsize::new(0), Vec::new());
+            let done = stream(
+                vec![Part::Folder(0), Part::Files(vec![usize::MAX])],
+                &turns,
+                |id: usize| {
+                    (0..if id % every == 0 { 20 } else { 0 }).for_each(|_| thread::yield_now());
+                    list(&tree[id])
+                },
+                |&file, _| {
+                    let before = held.fetch_add(weight(&file) as isize, Ordering::Relaxed);
+                    assert!(before <= ((3 + THREADS) * HELD) as isize);
+                    file
+                },
+                weight,
+                |found| {
+                    if let Some((file, answer)) = found
+                        && weight(&file) > 0
+                    {
+                        assert_eq!(file, answer);
+                        held.fetch_sub(weight(&file) as isize, Ordering::Relaxed);
+                        got.push(file);
+                    }
+                    if got.len() > end {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            );
+            want.truncate(if done.is_break() { end + 1 } else { usize::MAX });
+            assert_eq!(got, want);
         }
     }
 
@@ -1108,6 +1490,28 @@ pub(crate) mod tests {
         let walk = move || {
             let _ = Files::new().walk(0, &nowhere(), 5000, list);
         };
+        let both = |bad: [usize; 3]| {
+            move || {
+                let folders = move |id: usize| {
+                    assert_ne!(id, bad[0], "as intended");
+                    let folders = [2 * id + 1, 2 * id + 2].map(|id| (0, id));
+                    List {
+                        files: vec![id],
+                        folders: folders.into_iter().filter(|&(_, id)| id < 1000).collect(),
+                    }
+                };
+                let read = move |&file: &usize, _: &mut Vec<u8>| assert_ne!(file, bad[1]);
+                let give = move |found: Option<(usize, ())>| {
+                    assert!(found.is_none_or(|(file, ())| file != bad[2]), "as intended");
+                    ControlFlow::<()>::Continue(())
+                };
+                let rest = vec![Part::Folder(0)];
+                let _ = stream(rest, &nowhere(), folders, read, |()| 1, give);
+            }
+        };
+        for bad in [[700, 5000, 5000], [5000, 700, 5000], [5000, 5000, 700]] {
+            assert!(crashes(both(bad)));
+        }
         let read = |reader: bool| {
             move || {
                 let mut files = Files::new();

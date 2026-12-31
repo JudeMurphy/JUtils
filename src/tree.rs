@@ -75,8 +75,12 @@ pub(crate) struct Request<'a> {
     pub(crate) after: usize,
     /// `-I` passes over binary files.
     pub(crate) text_only: bool,
+    /// `-s` says nothing about a path that cannot be read.
+    pub(crate) silent: bool,
     /// Options and patterns for one file in macOS grep.
     pub(crate) single: Vec<&'a str>,
+    /// The same for a folder.
+    pub(crate) below: Vec<&'a str>,
     files: Vec<(Rule, bool)>,
     folders: Vec<Rule>,
 }
@@ -97,21 +101,22 @@ impl Rule {
     }
 
     /// Fits the path or its last part.
-    fn fits(&self, path: &[u8]) -> bool {
+    fn fits(&self, path: &[u8], last: &[u8]) -> bool {
         let rule = match self {
-            Self::End(end) => return path.ends_with(end),
+            Self::End(end) => return path.ends_with(end) || last.ends_with(end),
             Self::Other(rule) => rule,
         };
-        let Ok(path) = CString::new(path) else {
-            return false;
-        };
-        let path = path.as_bytes_with_nul();
-        let name = memrchr(b'/', path).map_or(0, |i| i + 1);
-        [path, &path[name..]].iter().any(|name| {
+        [path, last].into_iter().any(|text| {
             // SAFETY: both strings end with NUL and stay alive for the call.
-            unsafe { libc::fnmatch(rule.as_ptr(), name.as_ptr().cast(), 0) == 0 }
+            let fits = |text| unsafe { libc::fnmatch(rule.as_ptr(), text, 0) == 0 };
+            CString::new(text).is_ok_and(|text| fits(text.as_ptr()))
         })
     }
+}
+
+/// What stands behind the last `/`.
+fn last(path: &[u8]) -> &[u8] {
+    &path[memrchr(b'/', path).map_or(0, |i| i + 1)..]
 }
 
 /// Option letters that take a value.
@@ -177,7 +182,7 @@ impl<'a> Request<'a> {
         }
         let (mut files, mut folders) = (Vec::new(), Vec::new());
         let mut colored = false;
-        for word in long {
+        for word in &long {
             let (name, value) = word.split_once('=')?;
             // Without a locale of its own this process matches names byte by byte.
             if !value.is_ascii() || utf8 && value.contains(['?', '[']) {
@@ -216,8 +221,9 @@ impl<'a> Request<'a> {
         if roots.is_empty() {
             roots.push(".");
         }
-        if roots.iter().any(|root| {
-            root.is_empty() || root.starts_with('-') || root.ends_with('/') && !folders.is_empty()
+        // The last part of a/ is empty in the rules for folders, as in macOS grep. That of / is not.
+        if roots.iter().any(|&root| {
+            root.is_empty() || root.starts_with('-') || root == "/" && !folders.is_empty()
         }) || patterns.iter().map(|p| p.len()).sum::<usize>() > 4096
         {
             return None;
@@ -263,6 +269,7 @@ impl<'a> Request<'a> {
         });
         single.extend(patterns.iter().flat_map(|&p| ["-e", p]));
         single.push("--");
+        let below = [&["-r"], &long[..], &single[..]].concat();
         Some(Self {
             matcher,
             bytes,
@@ -274,7 +281,9 @@ impl<'a> Request<'a> {
             before,
             after,
             text_only: given('I'),
+            silent: given('s'),
             single,
+            below,
             files,
             folders,
         })
@@ -342,17 +351,20 @@ impl<'a> Request<'a> {
         }))
     }
 
-    /// The last rule that fits decides, as in macOS grep.
+    /// The last rule that fits decides, as in macOS grep. The last part of an operand such as
+    /// `x/` is `x` when it is no folder.
     pub(crate) fn wants_file(&self, path: &[u8]) -> bool {
+        let end = path.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+        let name = last(&path[..end]);
         self.files
             .iter()
             .rev()
-            .find(|(rule, _)| rule.fits(path))
+            .find(|(rule, _)| rule.fits(path, name))
             .map_or(!self.files.iter().any(|&(_, include)| include), |r| r.1)
     }
 
     pub(crate) fn wants_folder(&self, path: &[u8]) -> bool {
-        !self.folders.iter().any(|rule| rule.fits(path))
+        !self.folders.iter().any(|rule| rule.fits(path, last(path)))
     }
 }
 
@@ -363,16 +375,21 @@ fn plain_endings_fit_like_fnmatch() {
             let slow = Rule::Other(CString::new(text).unwrap());
             let rule = Rule::new(text).unwrap();
             let path = path.as_bytes();
-            assert_eq!(rule.fits(path), slow.fits(path), "{text} {path:?}");
+            let fits = |rule: &Rule| rule.fits(path, last(path));
+            assert_eq!(fits(&rule), fits(&slow), "{text} {path:?}");
         }
     }
     assert!(matches!(Rule::new("*.ts"), Some(Rule::End(_))));
 }
 
 #[test]
-fn a_file_that_goes_to_macos_grep_alone_keeps_its_options() {
+fn a_path_that_goes_to_macos_grep_alone_keeps_its_options() {
     let args = ["-rniI", "--color=never", "-C2", "a|b", "t"];
     let request = Request::new(&args, false).unwrap();
     let want = "-H -C 2 -n -i -I --color=never -G -e a|b --";
     assert_eq!(request.single.join(" "), want);
+    let args = ["-Rsh", "--include=*.c", "--exclude=a*", "a", "--exclude-dir=t"];
+    let request = Request::new(&args, false).unwrap();
+    let want = "-r --include=*.c --exclude=a* --exclude-dir=t -h -s -G -e a --";
+    assert_eq!(request.below.join(" "), want);
 }

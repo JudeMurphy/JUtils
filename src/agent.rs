@@ -8,6 +8,7 @@ pub mod changes;
 #[allow(dead_code)] // Only the standalone command follows the caller's locale.
 mod collate;
 pub mod context;
+#[allow(dead_code)] // Only the standalone command reads while it lists.
 mod crowd;
 mod diff;
 mod excerpts;

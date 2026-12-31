@@ -2080,6 +2080,239 @@ fn recursive_pipe_sees_the_last_file_replaced_by_a_symlink() {
     }
 }
 
+/// `| head -1` waited until the whole tree was listed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_closed_pipe_ends_a_search_before_it_comes_to_the_last_folders() {
+    let c = Case::new();
+    let tree = c.dir.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..1500 {
+        fs::create_dir(tree.join(i.to_string())).unwrap();
+    }
+    let mut folders = fs::read_dir(&tree).unwrap();
+    let first = folders.next().unwrap().unwrap().path();
+    fs::write(first.join("a"), "hit\n").unwrap();
+    // Nobody writes to this pipe, so a search that opens it never ends.
+    let pipe = folders.last().unwrap().unwrap().path().join("pipe");
+    assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    let args = ["grep", "-r", "hit", "tree"];
+    // Closed before the start, or all could be written before that.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = c.command(&c.bin).args(args).stdout(writer).spawn().unwrap();
+    let output = process::capture(child, 5).unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    // An agent gets the output in a file. One beside the tree cannot be part of the search.
+    let place = c.dir.path().join("out");
+    let mut cmd = c.command(&c.bin);
+    let mut child = cmd.args(args).stdout(File::create(&place).unwrap()).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while fs::read(&place).unwrap().is_empty() && start.elapsed().as_secs() < 10 {
+        thread::yield_now();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let want = format!("tree/{}/a:hit\n", first.file_name().unwrap().display());
+    assert_eq!(fs::read_to_string(&place).unwrap(), want);
+}
+
+/// One link, missing name, socket or closed folder sent the search of all others to macOS grep.
+/// Later a program was started for each of them, 300 closed folders cost 50 times as much.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
+    let mut c = Case::new();
+    let root = c.dir.path().to_owned();
+    for folder in ["t/a/b", "t/closed", "t/z", "t/names/in", "t/blind/in", "u"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("x.ts"), "needle\nother\nneedle\n").unwrap();
+    }
+    for file in ["f.ts", "t/z/closed.ts", "t/z/y"] {
+        fs::write(root.join(file), "needle").unwrap();
+    }
+    fs::write(root.join("t/names/x.ts"), "needle").unwrap();
+    let links = [("t/a", "folder"), ("f.ts", "file"), ("none", "broken"), ("a", "t/in")];
+    for (to, link) in links.into_iter().chain([("x.ts", "t/names/link")]) {
+        symlink(to, root.join(link)).unwrap();
+    }
+    // Longer than a path can be.
+    let deep = "mkdir t/deep; cd t/deep
+        for i in 1 2 3 4 5 6; do mkdir $0; cd $0; echo needle > x.ts; done";
+    let name = "d".repeat(200);
+    let mut sh = c.command("/bin/sh");
+    assert!(sh.args(["-c", deep, &name]).status().unwrap().success());
+    // The path of the tree can be too long for a socket.
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("s")).unwrap();
+    fs::rename(root.join("s"), root.join("t/a/socket.ts")).unwrap();
+    let closed = [("t/closed", 0), ("t/z/closed.ts", 0), ("t/names", 0o444), ("t/blind", 0o111)];
+    let closed = closed.map(|(path, mode)| (root.join(path), mode));
+    for (path, mode) in &closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    fs::write(root.join("t/names\nin"), "needle\0").unwrap();
+    let private = root.join("u/.env");
+    let own = [
+        "-rn needle t u",
+        "-rn needle none u f.ts",
+        "-rn needle u none folder file broken t none",
+        "-rn needle folder/ file u",
+        "-rl needle u t broken",
+        "-rh needle u t none",
+        "-rsn needle none t u",
+        "-rn zzz t u",
+        "-rnE zzz|yyy none u",
+        "-rn needle none u --include=*.ts",
+        "-rn needle none u t --exclude=none --exclude=socket* --exclude-dir=closed",
+        "-rn needle folder u --exclude-dir=folder",
+        "-rnE nee+dle|zzz u none -i",
+        "-rl needle t --include=x",
+        "-rn needle t --exclude=x* --exclude-dir=in",
+        "-rn needle ./ --exclude-dir=t",
+        "-rn needle t/ u --exclude-dir=t --exclude-dir=*z",
+        "-rl needle t/a/ u/ --exclude-dir=a --exclude-dir=u/",
+        "-rl needle t/a// ./u/ --exclude-dir=",
+        "-rn needle none/ u --exclude=none",
+        "-rn needle u none/ --include=none --include=x*",
+        "-rnA1 needle none u t",
+        "-rnB1 needle t u none",
+    ];
+    // macOS grep does these in place of the process, so nothing runs on after its end.
+    let other = [
+        "-rno needle none u t",
+        "-rhoE ne+|le t/z u",
+        "-rw needle u",
+        "-ranob needle u folder",
+        "-rnm0 needle t/a u",
+        "-rnm1 needle t/a u",
+        "-rn needle f.ts/ u",
+    ];
+    for line in own.into_iter().chain(other) {
+        let args: Vec<_> = ["grep"].into_iter().chain(line.split(' ')).collect();
+        for locale in ["C", "en_US.UTF-8"] {
+            c.locale = locale;
+            let want = c.invoke(&args, true, false);
+            // Here such a name stays out, in macOS grep it does not.
+            if own.contains(&line) {
+                fs::write(&private, "needle\nzzz\n").unwrap();
+            }
+            let mut cmd = c.command(&c.bin);
+            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: setrlimit may be called between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NPROC, &none) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                })
+            };
+            let got = process::capture(cmd.args(&args).spawn().unwrap(), 10).unwrap();
+            let _ = fs::remove_file(&private);
+            same(&args, got, want);
+        }
+    }
+    // This file is too large to be searched here. macOS grep can take long for one, so it has to
+    // end with this process, and its lines must not fill the memory here.
+    fs::write(root.join("large"), format!("needle {}\n", "x".repeat(1 << 20)).repeat(64)).unwrap();
+    for option in ["-rn", "-rnC1"] {
+        let args = ["grep", option, "needle", "large", "u"];
+        let mut child = c.command(&c.bin).args(args).spawn().unwrap();
+        // The rest does not fit into the pipe.
+        let output = child.stdout.as_mut().unwrap();
+        std::io::Read::read_exact(output, &mut [0]).unwrap();
+        let mut ps = Command::new("ps");
+        let name = ps.args(["-o", "comm=", "-p", &child.id().to_string()]).output().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(String::from_utf8_lossy(&name.stdout).trim(), "grep", "{option}");
+    }
+    for (before, line) in [
+        // macOS grep keeps its lines for a while, so its messages come first.
+        ("", "-rn needle u none f.ts none 2>&1"),
+        ("", "-rn needle u no/ne --include=n* f.ts 2>&1"),
+        ("ulimit -u 0;", "-rn needle f.ts/ 2>&1"),
+        // Four threads cannot do with so few descriptors.
+        ("ulimit -n 4;", "-rnC1 needle u t"),
+        ("ulimit -n 5;", "-rnC1 needle u t"),
+        ("ulimit -n 7;", "-rnC1 needle u t"),
+    ] {
+        let [want, got] = ["/usr/bin/grep", &format!("'{}' grep", c.bin.display())].map(|program| {
+            let code = format!("{before} exec {program} {line}");
+            run(c.command("/bin/sh").args(["-c", &code]))
+        });
+        same(&[before, line], got, want);
+    }
+    for (path, _) in &closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// A search opened a pipe twice and lost its text. And when it was killed, macOS grep waited for
+/// more and kept the output open for ever.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_search_reads_a_pipe_once_and_leaves_nobody_waiting_for_it() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let c = Case::new();
+    let root = c.dir.path().to_owned();
+    for folder in ["a", "b", "p"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("x"), "needle\nother\n").unwrap();
+    }
+    fs::remove_file(root.join("p/x")).unwrap();
+    let pipe = root.join("p/pipe");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    for line in [
+        "-rn needle a p b",
+        "-rn needle p a",
+        "-rl needle a p b",
+        "-rhi NEEDLE a p none b",
+        "-rn needle a p/pipe b",
+        "-rn needle p/pipe a",
+        "-rn zzz a p b",
+        "-rn needle a p b --exclude=pipe",
+    ] {
+        let args: Vec<_> = ["grep"].into_iter().chain(line.split(' ')).collect();
+        let [want, got] = [true, false].map(|native| {
+            let (start, started) = std::sync::mpsc::channel();
+            let to = pipe.clone();
+            let writer = thread::spawn(move || {
+                start.send(()).unwrap();
+                fs::write(to, "needle 1\nother\nneedle 2\n")
+            });
+            started.recv().unwrap();
+            let got = c.invoke(&args, native, false);
+            if line.contains("exclude") {
+                drop(File::open(&pipe).unwrap());
+            }
+            writer.join().unwrap().unwrap_or_else(|e| assert!(line.contains("exclude"), "{line} {e}"));
+            got
+        });
+        same(&args, got, want);
+    }
+    for line in ["-rn needle a p", "-rn needle p"] {
+        let args = ["grep"].into_iter().chain(line.split(' '));
+        let mut child = c.command(&c.bin).args(args).spawn().unwrap();
+        let start = std::time::Instant::now();
+        let writer = loop {
+            let mut to = File::options();
+            match to.write(true).custom_flags(libc::O_NONBLOCK).open(&pipe) {
+                Ok(writer) => break writer,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    assert!(start.elapsed().as_secs() < 10, "{line}: nobody reads the pipe");
+                    thread::yield_now();
+                }
+                Err(e) => panic!("{line}: {e}"),
+            }
+        };
+        child.kill().unwrap();
+        // The output ends although the pipe is still open.
+        let output = process::capture(child, 5).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+        drop(writer);
+    }
+}
+
 #[test]
 fn broken_pipe() {
     let c = Case::new();

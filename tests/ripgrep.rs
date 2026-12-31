@@ -4,6 +4,10 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -398,6 +402,27 @@ fn recursive_searches_answer_like_macos_grep() {
             let path = folders[pick.below(folders.len())].join(format!("m{i}"));
             fs::write(path, pick.of(LINES)).unwrap();
         }
+        // For these macOS grep has a message or an answer of its own.
+        let closed = ["closed", "closed.ts"].map(|name| folders[pick.below(folders.len())].join(name));
+        let _socket = (pick.below(3) == 0).then(|| {
+            fs::create_dir(&closed[0]).unwrap();
+            for file in [&closed[0].join("x.ts"), &closed[1]] {
+                fs::write(file, "foo\nbar\n").unwrap();
+            }
+            fs::create_dir(closed[0].join("lib")).unwrap();
+            symlink("x.ts", closed[0].join("link.ts")).unwrap();
+            for path in &closed {
+                let mode = [0, 0, 0o111, 0o444][pick.below(4)];
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            // The path of the tree can be too long for a socket.
+            let socket = UnixListener::bind(home.join("s")).unwrap();
+            let place = folders[pick.below(folders.len())].join("s1.ts");
+            fs::rename(home.join("s"), place).unwrap();
+            socket
+        });
+        symlink("work", home.join("link")).unwrap();
+        let links = [home.join("link"), home.join("link/"), root.join("none")];
         for size in [65_535, 65_536, 65_537] {
             if pick.below(4) == 0 {
                 let mut text = b"nothing\n".repeat(size / 8 + 1);
@@ -421,10 +446,15 @@ fn recursive_searches_answer_like_macos_grep() {
                 "-E",
                 "-A1",
                 "-C2",
+                "-o",
+                "-w",
+                "-a",
+                "-m1",
                 "-R",
                 "--include=*.ts",
                 "--exclude=m1*",
                 "--exclude-dir=lib",
+                "--exclude-dir=*c/",
                 "-ebar",
             ] {
                 if pick.below(if option == "-n" { 2 } else { 9 }) == 0 {
@@ -438,6 +468,12 @@ fn recursive_searches_answer_like_macos_grep() {
                     Ok(below) if pick.below(3) > 0 => format!("./{}", below.display()),
                     _ => path.display().to_string(),
                 });
+                if pick.below(3) == 0 {
+                    args.last_mut().unwrap().push('/');
+                }
+                if pick.below(6) == 0 {
+                    args.push(links[pick.below(links.len())].display().to_string());
+                }
             }
             let locale = pick.of(&["C", "en_US.UTF-8"]);
             let to_file = pick.below(2) == 0;
@@ -463,6 +499,9 @@ fn recursive_searches_answer_like_macos_grep() {
                 at.display(),
                 dir.keep().display()
             );
+        }
+        for path in &closed {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
         }
     }
 }
