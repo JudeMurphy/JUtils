@@ -415,16 +415,29 @@ mod recursive {
 
     /// `head -20` waited for eight blocks, so the search opened many files too many.
     #[test]
-    fn the_first_block_is_written_when_it_is_full() {
+    fn the_first_blocks_are_written_when_they_are_full() {
         let request = Request::new(&["-rn", "needle", "."], false).unwrap();
         let mut answer = Answer::new(&request);
-        (answer.block, answer.full) = (1 << 10, 1 << 10);
+        answer.block = 1 << 10;
         let mut out = Vec::new();
-        let blocks = [1000, 100, 1000, 1000, 3000, 2000].map(|bytes| {
+        let sizes = [1000, 100, 1000, 3000, WAITING, 5000, WAITING];
+        let blocks = sizes.map(|bytes| {
             answer.print(&vec![b'x'; bytes], &mut out).unwrap();
             out.len() >> 10
         });
-        assert_eq!((blocks, answer.rest.len()), ([0, 1, 1, 3, 3, 7], 932));
+        assert_eq!((blocks, answer.rest.len()), ([0, 1, 2, 4, 132, 132, 265], 884));
+
+        // When `head` has left, the next line ends the search, but none that comes too early.
+        for (written, waiting) in [(0, 3), (1 << 10, 0)] {
+            (answer.written, answer.left) = (written, || true);
+            answer.rest = b"ab".to_vec();
+            answer.print(b"c", &mut out).unwrap();
+            assert_eq!(answer.rest.len(), waiting);
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(!reader_left(writer.as_raw_fd()));
+        drop(reader);
+        assert!(reader_left(writer.as_raw_fd()));
     }
 
     /// One folder in readdir order. BSD grep goes into each folder in it at once. With `apart`
@@ -839,11 +852,13 @@ mod recursive {
         /// Lines around a match have a separator before them, unless nothing of the kind is out.
         context: bool,
         lines: bool,
-        /// Lines that macOS grep would not have written yet, the size of its blocks, and with how
-        /// many bytes the next ones are written.
+        /// Lines that macOS grep would not have written yet, the size of its blocks, and how much
+        /// is written.
         rest: Vec<u8>,
         block: usize,
-        full: usize,
+        written: usize,
+        /// Whether nobody reads the output any more.
+        left: fn() -> bool,
     }
 
     /// So many lines wait at most.
@@ -859,9 +874,18 @@ mod recursive {
         })
     }
 
+    fn reader_left(output: std::os::fd::RawFd) -> bool {
+        let mut output = libc::pollfd {
+            fd: output,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: poll gets one valid entry and does not wait.
+        unsafe { libc::poll(&mut output, 1, 0) > 0 && output.revents & libc::POLLHUP != 0 }
+    }
+
     impl<'a> Answer<'a> {
         fn new(request: &'a Request<'a>) -> Self {
-            let block = block();
             Self {
                 request,
                 status: 1,
@@ -871,23 +895,28 @@ mod recursive {
                 context: request.before + request.after > 0 && !request.list,
                 lines: false,
                 rest: Vec::new(),
-                block,
-                full: block,
+                block: block(),
+                written: 0,
+                left: || reader_left(1),
             }
         }
 
-        /// Takes lines and writes whole blocks, the first one at once and then more together.
-        /// `head` often has enough with one, and the next write tells that it has left.
+        /// Takes lines and writes whole blocks, at first one by one and later many together.
         fn print(&mut self, bytes: &[u8], out: &mut dyn Write) -> std::io::Result<()> {
             let all = self.rest.len() + bytes.len();
-            if all < self.full {
+            let early = self.written < WAITING;
+            // `head` often has enough with one block. Then the next line ends the search, with
+            // the code that macOS grep gets for its next block.
+            let left = early && self.written > 0 && !bytes.is_empty() && (self.left)();
+            if all < if early { self.block } else { WAITING } && !left {
                 self.rest.extend_from_slice(bytes);
                 return Ok(());
             }
-            self.full = (self.full * 2).min(WAITING);
-            let (now, later) = bytes.split_at(bytes.len().saturating_sub(all % self.block));
+            let late = if left { 0 } else { all % self.block };
+            let (now, later) = bytes.split_at(bytes.len().saturating_sub(late));
             out.write_all(&self.rest)?;
             out.write_all(now)?;
+            self.written += all - late;
             self.rest.clear();
             self.rest.extend_from_slice(later);
             Ok(())
@@ -898,6 +927,7 @@ mod recursive {
             let whole = self.rest.len() / self.block * self.block;
             if whole > 0 {
                 out.write_all(&self.rest[..whole])?;
+                self.written += whole;
                 self.rest.drain(..whole);
             }
             out.flush()
