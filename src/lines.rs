@@ -711,7 +711,7 @@ impl Texts {
             return self.all.find(data).map(|hit| hit.start());
         };
         let mut span = aho_corasick::Span::from(0..data.len());
-        let (mut wrong, mut since, mut stretch) = (0, 0, 1024);
+        let (mut cost, mut since, mut stretch) = (0, 0, 1024);
         loop {
             let start = fast.find_in(data, span)?;
             let at = start.start();
@@ -720,15 +720,18 @@ impl Texts {
                     part == &text[..] || self.fold && part.eq_ignore_ascii_case(text)
                 })
             };
-            if self.texts[start.pattern().as_usize()].iter().any(here) {
+            let texts = &self.texts[start.pattern().as_usize()];
+            if texts.iter().any(here) {
                 return Some(at);
             }
             span.start = at + 1;
-            wrong += 1;
-            if wrong == 8 {
-                // In rows of spaces nearly every place looks like a start. The automaton is
-                // faster there, so it takes the next stretch and all texts that start in it.
-                if at - since < 256 {
+            // The bytes that the automaton reads while this looks for a start and compares the texts.
+            cost += 32 + if self.fold { 12 } else { 4 } * texts.len();
+            if cost >= 256 {
+                // In rows of spaces nearly every place looks like a start, and a log can have the
+                // start of a hundred texts in each line. The automaton is faster there, so it takes
+                // the next stretch and all texts that start in it.
+                if at - since < cost {
                     span.start = data.len().min(at + stretch);
                     let end = data.len().min(span.start + self.all.max_pattern_len());
                     if let Some(hit) = self.all.find(&data[at..end]) {
@@ -738,7 +741,7 @@ impl Texts {
                 } else {
                     stretch = 1024;
                 }
-                (wrong, since) = (0, span.start);
+                (cost, since) = (0, span.start);
             }
         }
     }
@@ -1495,25 +1498,31 @@ fn texts_with_rare_bytes_stay_with_the_automaton() {
 }
 
 /// Twelve words behind eight spaces took ten times the time in rows of 70 spaces: every place was
-/// compared with all of them. Now the automaton takes most of such rows.
+/// compared with all of them. A hundred names of tests took six times the time in a log with another
+/// such name in each row. Now the automaton takes most of such rows.
 #[test]
 fn many_texts_that_start_alike_are_left_to_the_automaton_where_nothing_else_is() {
-    let texts: Vec<_> = (0..12).map(|i| format!("        word{i}")).collect();
-    let found = Texts::new(&texts, false).unwrap();
-    assert!(found.fast.is_some());
-    let mut data = format!("{}}}\n", " ".repeat(70)).repeat(20_000).into_bytes();
-    let time = |find: &dyn Fn(&[u8]) -> Option<usize>, data: &[u8]| {
-        let run = || {
-            let start = std::time::Instant::now();
-            assert_eq!(find(data), None);
-            start.elapsed()
+    let words: Vec<_> = (0..12).map(|i| format!("        word{i}")).collect();
+    let names: Vec<_> = (1000..1100).map(|i| format!("test_order{i}")).collect();
+    let spaces = format!("{}}}\n", " ".repeat(70));
+    let row = "2026-12-30 12:00:01 info ok   test_basket_123456\n";
+    for (texts, row) in [(words, &spaces[..]), (names, row)] {
+        let found = Texts::new(&texts, false).unwrap();
+        assert!(found.fast.is_some());
+        let mut data = row.repeat(20_000).into_bytes();
+        let time = |find: &dyn Fn(&[u8]) -> Option<usize>, data: &[u8]| {
+            let run = || {
+                let start = std::time::Instant::now();
+                assert_eq!(find(data), None);
+                start.elapsed()
+            };
+            (0..3).map(|_| run()).min().unwrap()
         };
-        (0..3).map(|_| run()).min().unwrap()
-    };
-    let own = time(&|data| found.find(data), &data);
-    let automaton = time(&|data| found.all.find(data).map(|hit| hit.start()), &data);
-    assert!(own < 3 * automaton, "{own:?} {automaton:?}");
-    let end = data.len();
-    data.extend(b"        word7\n");
-    assert_eq!(found.find(&data), Some(end));
+        let own = time(&|data| found.find(data), &data);
+        let automaton = time(&|data| found.all.find(data).map(|hit| hit.start()), &data);
+        assert!(own < 3 * automaton, "{own:?} {automaton:?}");
+        let end = data.len();
+        data.extend(texts[7].as_bytes());
+        assert_eq!(found.find(&data), Some(end));
+    }
 }
