@@ -37,6 +37,7 @@ mod session_git;
 mod sha256;
 #[allow(dead_code)]
 mod sorted;
+mod stamp;
 mod streams;
 mod symbols;
 #[cfg(target_os = "macos")]

@@ -1,6 +1,6 @@
 //! Private to one Index. Keeps what the last syntax query read.
 use super::*;
-use crate::crowd::{Files, Turns};
+use crate::crowd::{Files, THREADS, Turns};
 use std::{collections::HashMap, ops::ControlFlow};
 
 // Build the trigram filter only when the task asks a second, different question.
@@ -33,6 +33,8 @@ impl Grams {
 }
 
 struct Entry<T> {
+    /// Taken before the bytes were read. While it is the same, they are the ones of the file.
+    stamp: Option<Stamp>,
     grams: Option<Grams>,
     bytes: Vec<u8>,
     result: T,
@@ -43,55 +45,143 @@ struct Entry<T> {
 pub(super) struct Memo<T> {
     root: String,
     terms: Vec<String>,
-    files: HashMap<PathBuf, Entry<T>>,
+    files: HashMap<PathBuf, Box<Entry<T>>>,
 }
 
-type Checked<T> = io::Result<Result<(Entry<T>, bool), &'static str>>;
+type Checked<T> = io::Result<Result<(Box<Entry<T>>, bool), &'static str>>;
+
+/// Answers that are made in advance hold no more new memory than this and one per thread.
+const HELD: usize = 2 << 20;
+
+/// The answer of a file whose bytes are the ones of `row`.
+fn again<T: Default>(
+    path: &Path,
+    mut row: Box<Entry<T>>,
+    changed_terms: Option<&[String]>,
+    visit: &impl Fn(&Path, &[u8]) -> io::Result<(T, usize)>,
+) -> Checked<T> {
+    let Some(keys) = changed_terms else {
+        return Ok(Ok((row, true)));
+    };
+    if row.bytes.len() <= 128 << 10
+        && !keys.is_empty()
+        && row
+            .grams
+            .get_or_insert_with(|| Grams::new(&row.bytes))
+            .absent(keys)
+    {
+        row.result = T::default();
+        row.cost = 0;
+        return Ok(Ok((row, true)));
+    }
+    (row.result, row.cost) = visit(path, &row.bytes)?;
+    Ok(Ok((row, false)))
+}
 
 fn check<T: Default>(
     path: &Path,
-    old: Option<Entry<T>>,
+    old: Option<Box<Entry<T>>>,
     changed_terms: Option<&[String]>,
     buf: &mut Vec<u8>,
     visit: &impl Fn(&Path, &[u8]) -> io::Result<(T, usize)>,
 ) -> Checked<T> {
-    if let Some(reason) = project::read(path, buf)? {
+    let mut stamp = None;
+    if let Some(reason) = project::stamped(path, buf, |file| stamp = Stamp::open(file))? {
         return Ok(Err(reason));
     }
     // Reopen with O_NOFOLLOW_ANY and verify bytes even with unchanged size and time.
     if let Some(mut row) = old
         && row.bytes == *buf
     {
-        let Some(keys) = changed_terms else {
-            return Ok(Ok((row, true)));
-        };
-        if row.bytes.len() <= 128 << 10
-            && !keys.is_empty()
-            && row
-                .grams
-                .get_or_insert_with(|| Grams::new(&row.bytes))
-                .absent(keys)
-        {
-            row.result = T::default();
-            row.cost = 0;
-            return Ok(Ok((row, true)));
-        }
-        (row.result, row.cost) = visit(path, buf)?;
-        return Ok(Ok((row, false)));
+        row.stamp = stamp;
+        return again(path, row, changed_terms, visit);
     }
     if let Some(reason) = project::excluded(buf) {
         return Ok(Err(reason));
     }
     let (result, cost) = visit(path, buf)?;
-    Ok(Ok((
-        Entry {
-            grams: None,
-            bytes: buf.to_vec(),
-            result,
-            cost,
-        },
-        false,
-    )))
+    let row = Entry {
+        stamp,
+        grams: None,
+        bytes: buf.to_vec(),
+        result,
+        cost,
+    };
+    Ok(Ok((Box::new(row), false)))
+}
+
+/// The answer of a file that is as it was, without opening it.
+fn known<T: Default>(
+    path: &Path,
+    old: &mut Option<Box<Entry<T>>>,
+    changed_terms: Option<&[String]>,
+    visit: &impl Fn(&Path, &[u8]) -> io::Result<(T, usize)>,
+) -> Option<Checked<T>> {
+    let stamp = old.as_ref()?.stamp?;
+    (Stamp::of(path) == Some(stamp)).then(|| again(path, old.take().unwrap(), changed_terms, visit))
+}
+
+/// Gives an answer for each number below `count`, in their order. Those that `known` has, with the
+/// new memory they take, need no turn. The others are for files that `read` has to open.
+pub(super) fn each<R: Send>(
+    count: usize,
+    turns: &Turns,
+    known: impl Fn(usize) -> Option<(R, usize)> + Sync,
+    read: impl Fn(usize, &mut Vec<u8>) -> R + Sync,
+    weight: impl Fn(&R) -> usize + Sync,
+    mut give: impl FnMut(usize, R) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut answers = Vec::new();
+    answers.resize_with(count, || None);
+    let size = count.div_ceil(THREADS).max(256);
+    let held = AtomicUsize::new(0);
+    let look = |(part, answers): (usize, &mut [Option<R>])| {
+        for (i, answer) in (part * size..).zip(answers) {
+            // The rest is read, where an answer waits for room.
+            if held.load(Ordering::Relaxed) >= HELD {
+                return;
+            }
+            if let Some((row, new)) = known(i) {
+                held.fetch_add(new, Ordering::Relaxed);
+                *answer = Some(row);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut parts = answers.chunks_mut(size).enumerate();
+        let first = parts.next();
+        for part in parts {
+            // The files of a thread that does not start are read.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || look(part));
+        }
+        first.map(look);
+    });
+    let mut files = Files::new();
+    for (i, answer) in answers.iter().enumerate() {
+        if answer.is_none() {
+            files.push(i);
+        }
+    }
+    let mut next = 0;
+    let mut pass = |place: usize, row: Option<R>| -> io::Result<()> {
+        for (i, answer) in (next..place).zip(&mut answers[next..place]) {
+            if let Some(row) = answer.take() {
+                give(i, row)?;
+            }
+        }
+        next = place;
+        row.map_or(Ok(()), |row| give(place, row))
+    };
+    let end = files.read(
+        turns,
+        |&i, buf| read(i, buf),
+        weight,
+        |i, row| pass(files.all[i], row).map_or_else(ControlFlow::Break, ControlFlow::Continue),
+    );
+    if let ControlFlow::Break(e) = end {
+        return Err(e);
+    }
+    pass(count, None)
 }
 
 impl<T: Default + Send> Memo<T> {
@@ -131,6 +221,7 @@ impl<T: Default + Send> Memo<T> {
                         + entry.cost
                         + p.as_os_str().len()
                         + 160
+                        + size_of_val(&entry.stamp)
                         + usize::from(entry.grams.is_some()) * 512;
                     if let Some(left) = budget.checked_sub(cost) {
                         budget = left;
@@ -141,28 +232,31 @@ impl<T: Default + Send> Memo<T> {
             }
             Ok(())
         };
-        let mut files = Files::new();
-        for path in paths {
-            files.push((path, Mutex::new(old.remove(path))));
-        }
-        let end = files.read(
+        let terms = changed_terms.as_deref();
+        let old: Vec<_> = (paths.iter())
+            .map(|path| Mutex::new(old.remove(path)))
+            .collect();
+        each(
+            paths.len(),
             turns,
-            |(path, old), buf| {
-                let old = old.lock().unwrap().take();
-                check(path, old, changed_terms.as_deref(), buf, &visit)
+            |i| {
+                let row = known(&paths[i], &mut old[i].lock().unwrap(), terms, &visit)?;
+                let new = match &row {
+                    Ok(Ok((entry, false))) => entry.cost,
+                    _ => 0,
+                };
+                Some((row, new))
+            },
+            |i, buf| {
+                let old = old[i].lock().unwrap().take();
+                check(&paths[i], old, terms, buf, &visit)
             },
             |row| match row {
                 Ok(Ok((entry, _))) => entry.bytes.capacity() + entry.cost + 1,
                 _ => 1,
             },
-            |i, row| {
-                let done = row.map_or(Ok(()), |row| accept(files.all[i].0, row));
-                done.map_or_else(ControlFlow::Break, ControlFlow::Continue)
-            },
-        );
-        if let ControlFlow::Break(e) = end {
-            return Err(e);
-        }
+            |i, row| accept(&paths[i], row),
+        )?;
         Ok((reused, rescanned))
     }
 }
@@ -186,8 +280,12 @@ fn only_changed_files_are_searched_again() {
             &[q],
             &paths,
             &Turns::new(),
-            |_, bytes| {
+            |path, bytes| {
                 calls.fetch_add(1, Ordering::Relaxed);
+                // Another program writes when this one has read the file.
+                if bytes.starts_with(b"fn early") {
+                    fs::write(path, "fn later() {}\n").unwrap();
+                }
                 Ok((bytes[3], 1))
             },
             |_, row| {
@@ -206,6 +304,52 @@ fn only_changed_files_are_searched_again() {
     assert_eq!(scan("a"), (64, 1));
     assert_eq!(calls.load(Ordering::Relaxed), 66);
     assert_eq!(scan("b"), (0, 65));
+    fs::write(&paths[7], "fn early() {}\n").unwrap();
+    assert_eq!(scan("b"), (64, 1));
+    assert_eq!(scan("b"), (64, 1));
+    assert_eq!(scan("b"), (65, 0));
+    // Only the new file has to be opened.
+    fs::write(&paths[5], "fn third() {}\n").unwrap();
+    let mut opens = |path: &&PathBuf| {
+        let old = &mut memo.files.remove(*path);
+        known(path, old, None, &|_, _| unreachable!()).is_none()
+    };
+    let open: Vec<_> = paths.iter().filter(|path| opens(path)).collect();
+    assert_eq!(open, [&paths[5]]);
+}
+
+#[test]
+fn answers_in_advance_have_a_limit() {
+    for (size, asks, opens) in [
+        (0, 1000..=1000, 334..=334),
+        // Four threads and two answers of each.
+        (HELD / 2, 1..=12, 992..=999),
+    ] {
+        let (asked, opened) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut next = 0;
+        each(
+            1000,
+            &Turns::new(),
+            |i| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                (i % 3 > 0).then_some((i, size))
+            },
+            |i, _| {
+                opened.fetch_add(1, Ordering::Relaxed);
+                i
+            },
+            |_| 1,
+            |i, row| {
+                assert_eq!((i, row), (next, next));
+                next += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(next, 1000);
+        assert!(asks.contains(&asked.into_inner()));
+        assert!(opens.contains(&opened.into_inner()));
+    }
 }
 
 #[test]

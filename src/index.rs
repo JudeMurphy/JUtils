@@ -1,4 +1,5 @@
 //! Session-local, physical repository reads. The cache is private to one worker.
+use crate::stamp::Stamp;
 use crate::symbols;
 pub(crate) mod project;
 mod warm;

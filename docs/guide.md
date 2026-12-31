@@ -37,7 +37,7 @@ On the M4, the server used **19.84 MiB median peak memory** for a [14 MiB MCP re
 
 `jutils_understand` and `jutils understand` return surrounding code in `snippets` beside the definitions, callers and candidate tests. Use the file path and line numbers to request more. The session's `index.reused`, `index.rescanned` and `index.parsed` counters distinguish verified reuse, text scans and syntax parses.
 
-Start with a function name or keywords. One call returns definitions, snippets of directly called functions, references, callers, imports and candidate tests. The worker reopens source files on each request and reuses parses only after checking the contents. Rust, Python, JavaScript, JSX, TypeScript and TSX are supported.
+Start with a function name or keywords. One call returns definitions, snippets of directly called functions, references, callers, imports and candidate tests. The worker checks every source file on each request, opens those that macOS reports as changed and reuses parses only for the same contents. Rust, Python, JavaScript, JSX, TypeScript and TSX are supported.
 
 ```sh
 ./dist/jutils understand --root src context_row

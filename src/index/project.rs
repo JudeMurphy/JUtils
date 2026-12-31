@@ -6,7 +6,7 @@ mod ignored;
 use super::*;
 use crate::crowd::{Files, SMALL, Turns};
 use serde_json::json;
-use std::{ops::ControlFlow, process::Command};
+use std::{ops::ControlFlow, process::Command, sync::Arc};
 
 const MAX_FILE: u64 = 2 << 20;
 // /usr/bin/git only looks up one of these, which takes longer than the listing.
@@ -92,15 +92,101 @@ struct Listing {
     skipped: Vec<(String, &'static str)>,
 }
 
-fn paths(root: &str, source: bool, turns: &Turns) -> io::Result<Listing> {
-    validate_root(root)?;
+/// The folders and rule files that decide what a listing holds, each with its stamp from before it
+/// was read. A rule file without one did not exist.
+type Facts = Vec<(PathBuf, Option<Stamp>)>;
+
+/// None when a folder or file has no stamp, or when Git made the listing.
+struct Proof(Mutex<Option<Facts>>);
+
+impl Proof {
+    fn new() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+
+    /// Comes before the folder or rule file is read.
+    fn note(&self, path: PathBuf) {
+        let stamp = Stamp::of(&path);
+        let mut all = self.0.lock().unwrap();
+        if stamp.is_none() && !missing(&path) {
+            *all = None;
+        } else if let Some(all) = &mut *all {
+            all.push((path, stamp));
+        }
+    }
+
+    fn end(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+fn missing(path: &Path) -> bool {
+    let gone = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+    path.symlink_metadata().is_err_and(gone)
+}
+
+/// The last listing of a session. It is the present one while no folder and no rule has changed.
+struct Kept {
+    root: String,
+    /// The repository that holds the root.
+    base: String,
+    facts: Facts,
+    listing: Arc<Listing>,
+}
+
+impl Kept {
+    fn present(&self) -> bool {
+        split(&self.root).0 == self.base
+            && (self.facts.iter()).all(|(path, stamp)| match stamp {
+                Some(_) => Stamp::of(path) == *stamp,
+                None => missing(path),
+            })
+    }
+}
+
+/// More folders and files than this are listed each time.
+const KEPT: usize = 32_768;
+
+impl Index {
+    fn listing(&self, root: &str, source: bool, turns: &Turns) -> io::Result<Arc<Listing>> {
+        validate_root(root)?;
+        let locked = || {
+            self.2
+                .lock()
+                .map_err(|_| io::Error::other("index unavailable"))
+        };
+        let place = usize::from(source);
+        let old = locked()?.listings[place].take();
+        if let Some(kept) = old.filter(|kept| kept.root == root && kept.present()) {
+            let listing = kept.listing.clone();
+            locked()?.listings[place] = Some(kept);
+            return Ok(listing);
+        }
+        let (proof, base) = (Proof::new(), split(root).0.to_owned());
+        let listing = Arc::new(paths(root, source, turns, &proof)?);
+        if let Some(facts) = proof.0.into_inner().unwrap()
+            && facts.len() + listing.paths.len() <= KEPT
+        {
+            locked()?.listings[place] = Some(Kept {
+                root: root.to_owned(),
+                base,
+                facts,
+                listing: listing.clone(),
+            });
+        }
+        Ok(listing)
+    }
+}
+
+fn paths(root: &str, source: bool, turns: &Turns, proof: &Proof) -> io::Result<Listing> {
     open(Path::new(root), true)?;
     let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
     let (base, below) = if explicit { (root, ".") } else { split(root) };
-    let (names, cut) = match ignored::files(base, below, &left_out(), turns) {
+    let (names, cut) = match ignored::files(base, below, &left_out(), turns, proof) {
         Some(got) => got,
         // shortcut: Git does not say which folders `left_out` took, count them when asked for.
         None => {
+            proof.end();
             // Others can have the turn while Git works.
             turns.pause();
             let names = listed(base, below)?
@@ -230,6 +316,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stamp_is_never_newer_than_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("a");
+        std::fs::write(&path, "first").unwrap();
+        let (mut stamp, mut data) = (None, Vec::new());
+        let change = |file: &File| {
+            stamp = Stamp::open(file);
+            std::fs::write(&path, "later").unwrap();
+        };
+        assert_eq!(stamped(&path, &mut data, change).unwrap(), None);
+        assert_eq!(data, b"later");
+        assert!(stamp.is_some() && Stamp::of(&path) != stamp);
+    }
+
+    #[test]
     fn private_directories_pruned_in_both_listings() {
         let dir = tempfile::tempdir().unwrap();
         let physical = dir.path().canonicalize().unwrap();
@@ -242,13 +343,13 @@ mod tests {
         std::fs::write(dir.path().join(".gitignore"), "!src/KeYs/\n").unwrap();
         let want = ["src/keys2/a"];
         assert_eq!(
-            ignored::files(base, "src", &left_out(), &Turns::new())
+            ignored::files(base, "src", &left_out(), &Turns::new(), &Proof::new())
                 .unwrap()
                 .0,
             want
         );
         std::fs::write(dir.path().join(".gitignore"), "a\\ b\n!src/KeYs/\n").unwrap();
-        assert!(ignored::files(base, "src", &left_out(), &Turns::new()).is_none());
+        assert!(ignored::files(base, "src", &left_out(), &Turns::new(), &Proof::new()).is_none());
         use std::os::unix::fs::PermissionsExt;
         let private = dir.path().join("src/KeYs");
         let saved = private.metadata().unwrap().permissions();
@@ -256,6 +357,201 @@ mod tests {
         let result = listed(base, "src");
         std::fs::set_permissions(&private, saved).unwrap();
         assert_eq!(result.unwrap(), b"src/keys2/a\0");
+    }
+
+    /// A folder with an own `.git`. In `target` no rule above the root would count.
+    fn project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        let root = dir.path().strip_prefix(std::env::current_dir().unwrap());
+        let root = root.unwrap().to_str().unwrap().to_owned();
+        (dir, root)
+    }
+
+    #[test]
+    fn a_listing_is_kept_until_a_folder_or_a_rule_changes() {
+        use std::fs::{create_dir, create_dir_all, remove_dir, remove_file, write};
+        let (dir, root) = project();
+        let (top, inner) = (dir.path(), dir.path().join("a/b"));
+        let git = inner.join(".git");
+        let (above, rules, own) = (
+            top.join(".gitignore"),
+            top.join("a/.gitignore"),
+            inner.join(".gitignore"),
+        );
+        write(inner.join("one.rs"), "").unwrap();
+        write(top.join("a/three.rs"), "").unwrap();
+        write(&rules, "*.log\n").unwrap();
+        let (index, root) = (Index::default(), format!("{root}/a"));
+        // A repository that appears above a folder changes nothing in the folder itself.
+        write(&above, "one.rs\n").unwrap();
+        write(inner.join("two.rs"), "").unwrap();
+        let low = format!("{root}/b");
+        let low = || {
+            let listing = index.listing(&low, true, &Turns::new()).unwrap();
+            listing.paths.len()
+        };
+        assert_eq!(low(), 1);
+        create_dir(top.join("a/.git")).unwrap();
+        assert_eq!(low(), 2);
+        remove_dir(top.join("a/.git")).unwrap();
+        remove_file(&above).unwrap();
+        remove_file(inner.join("two.rs")).unwrap();
+        let list = || index.listing(&root, true, &Turns::new()).unwrap();
+        let mut last = list();
+        let changes: &[(&str, usize, &dyn Fn() -> io::Result<()>)] = &[
+            ("a new file", 3, &|| write(inner.join("two.rs"), "")),
+            ("a rule", 2, &|| write(&rules, "two.*\n")),
+            ("a rule file", 1, &|| write(&own, "o*\n")),
+            ("no rule file", 2, &|| remove_file(&own)),
+            ("a rule file above", 1, &|| write(&above, "one.rs\n")),
+            ("a rule above", 2, &|| write(&above, "two.rs\n")),
+            ("a repository above", 2, &|| create_dir(top.join("a/.git"))),
+            ("a rule of it", 3, &|| write(&rules, "")),
+            // Git makes this listing, so it is the last one here.
+            ("a repository below", 1, &|| {
+                create_dir_all(git.join("refs"))?;
+                create_dir(git.join("objects"))?;
+                write(git.join("HEAD"), "ref: refs/heads/main\n")
+            }),
+        ];
+        for (what, count, change) in changes {
+            assert!(Arc::ptr_eq(&last, &list()), "before {what}");
+            write(inner.join("one.rs"), *what).unwrap();
+            write(top.join(what), "").unwrap();
+            assert!(Arc::ptr_eq(&last, &list()), "nothing of the listing");
+            change().unwrap();
+            last = list();
+            let sources = |path: &&PathBuf| path.extension().is_some_and(|end| end == "rs");
+            assert_eq!(last.paths.iter().filter(sources).count(), *count, "{what}");
+        }
+    }
+
+    /// One session lives through all changes. A new one says each time what is right.
+    #[test]
+    fn a_warm_session_answers_like_a_new_one() {
+        use std::{
+            fs,
+            os::unix::fs::{FileExt, PermissionsExt, symlink},
+        };
+        // JUTILS_CASES=5000 for the long comparison.
+        let steps: usize = std::env::var("JUTILS_CASES").map_or(120, |v| v.parse().unwrap());
+        let mut seed = std::env::var("JUTILS_SEED").map_or(5u64, |v| v.parse().unwrap());
+        let mut pick = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        const TEXTS: &[&str] = &[
+            "fn alpha() { gamma() }\n",
+            "fn gamma() { alpha() }\n",
+            "fn other() { alpha() }\n",
+            "fn alpha() {}\nfn alpha_two() {}\n",
+            "alpha\0",
+            "",
+        ];
+        const NAMES: &[&str] = &["one.rs", "two.rs", "three.py", "four.log", "five.txt"];
+        const FOLDERS: &[&str] = &["", "a", "a/b", "c", "c/d"];
+        const RULES: &[&str] = &["*.log\n", "one.rs\n", "b/\n", "!one.rs\n", "/two*\nd\n", ""];
+        let (dir, root) = project();
+        let mapped = dir.path().join("mapped.rs");
+        fs::write(&mapped, TEXTS[0]).unwrap();
+        let map = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&mapped)
+            .unwrap();
+        // SAFETY: the file has this size until the end, and the map stays until the process ends.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                TEXTS[0].len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                map.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let ask = |index: &Index, root: &str, query: &str| {
+            let answer = index.with_sources(root, &[query], &[], |sources| {
+                let mut answer = sources.query(query, &[], true)?;
+                for key in ["reused", "rescanned", "parsed"] {
+                    answer["index"].as_object_mut().unwrap().remove(key);
+                }
+                Ok(answer)
+            });
+            let mut many = Vec::new();
+            let status = index.project_many(root, &["alpha", "gamma"], &mut many);
+            (
+                answer.map_err(|e| e.to_string()),
+                status.map_err(|e| e.to_string()),
+                String::from_utf8(many).unwrap(),
+            )
+        };
+        let warm = Index::default();
+        let mut last = String::new();
+        for step in 0..steps {
+            let mut place = || dir.path().join(FOLDERS[pick(FOLDERS.len())]);
+            let (folder, second) = (place(), place());
+            let (path, other) = (
+                folder.join(NAMES[pick(NAMES.len())]),
+                second.join(NAMES[pick(NAMES.len())]),
+            );
+            let text = TEXTS[pick(TEXTS.len())];
+            let kind = pick(17);
+            // Not every change is possible at each moment. Then nothing changes.
+            let _ = match kind {
+                0..=3 => fs::write(&path, text),
+                4 | 5 => fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| {
+                        let time = f.metadata()?.modified()?;
+                        f.write_at(b"fn delta", 0)?;
+                        f.set_modified(time)
+                    }),
+                6 => fs::remove_file(&path),
+                7 => fs::rename(&path, &other),
+                8 => fs::rename(&path, dir.path().join(".git/x"))
+                    .and_then(|()| fs::rename(&other, &path))
+                    .and_then(|()| fs::rename(dir.path().join(".git/x"), &other)),
+                9 if folder != dir.path() => fs::rename(&folder, &second),
+                10 => fs::create_dir_all(&folder),
+                11 => fs::hard_link(&path, &other),
+                12 => fs::write(folder.join(".gitignore"), RULES[pick(RULES.len())]),
+                13 => fs::remove_file(folder.join(".gitignore")),
+                14 if folder != dir.path() && fs::create_dir(folder.join(".git")).is_err() => {
+                    fs::remove_dir(folder.join(".git"))
+                }
+                15 => {
+                    let _ = fs::remove_file(&other);
+                    symlink(&path, &other)
+                }
+                16 => {
+                    // SAFETY: inside of the map.
+                    unsafe { map.cast::<u8>().add(3).write_volatile(b'a' + pick(3) as u8) };
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            let below = ["", "", "", "/a", "/c"][pick(5)];
+            let query = ["alpha", "alpha", "gamma", "alpha gamma"][pick(4)];
+            let ask = |index: &Index| ask(index, &format!("{root}{below}"), query);
+            let want = ask(&Index::default());
+            assert_eq!(ask(&warm), want, "step {step}, change {kind}");
+            assert_eq!(ask(&warm), want, "step {step}, asked again");
+            if step % 16 == 0 && path.is_file() {
+                fs::set_permissions(&path, PermissionsExt::from_mode(0)).unwrap();
+                assert_eq!(ask(&warm), ask(&Index::default()), "step {step}, closed");
+                fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+                assert_eq!(ask(&warm), want, "step {step}, open again");
+            }
+            last = want.2;
+        }
+        assert!(!last.is_empty());
     }
 
     #[test]
@@ -357,7 +653,9 @@ mod tests {
                 .strip_prefix(dir.path())
                 .unwrap();
             let root = root.to_str().filter(|r| !r.is_empty()).unwrap_or(".");
-            let Some((mut got, _)) = ignored::files(base, root, &left_out(), &Turns::new()) else {
+            let Some((mut got, _)) =
+                ignored::files(base, root, &left_out(), &Turns::new(), &Proof::new())
+            else {
                 continue;
             };
             own += 1;
@@ -376,6 +674,15 @@ mod tests {
     }
 }
 pub(super) fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static str>> {
+    stamped(p, data, |_| ())
+}
+
+/// `ready` gets the file before it is read.
+pub(super) fn stamped(
+    p: &Path,
+    data: &mut Vec<u8>,
+    ready: impl FnOnce(&File),
+) -> io::Result<Option<&'static str>> {
     let mut file = match open(p, false) {
         Ok(f) => f,
         Err(e) => {
@@ -385,6 +692,7 @@ pub(super) fn read(p: &Path, data: &mut Vec<u8>) -> io::Result<Option<&'static s
             return Err(e.into());
         }
     };
+    ready(&file);
     data.clear();
     data.reserve(SMALL);
     // SAFETY: read fills the start of the free room and says how much of it.
@@ -456,6 +764,8 @@ pub(super) fn excluded(data: &[u8]) -> Option<&'static str> {
 }
 #[derive(Default)]
 pub(super) struct State {
+    /// One of all files and one of source files.
+    listings: [Option<Kept>; 2],
     machine: Option<(Vec<String>, aho_corasick::AhoCorasick)>,
     sources: warm::Memo<Hits>,
 }
@@ -475,7 +785,7 @@ pub(super) fn many(
     let mut hit = false;
     let mut skipped = std::collections::BTreeMap::new();
     let turns = Turns::new();
-    let listing = paths(root, false, &turns)?;
+    let listing = index.listing(root, false, &turns)?;
     for (_, reason) in &listing.skipped {
         *skipped.entry(*reason).or_insert(0usize) += 1;
     }
@@ -495,7 +805,7 @@ pub(super) fn many(
         state.machine = Some((keys.iter().map(|k| k.to_string()).collect(), machine));
     }
     let machine = &state.machine.as_ref().unwrap().1;
-    let search = |path: &PathBuf, data: &mut Vec<u8>| -> io::Result<Result<Vec<u8>, _>> {
+    let search = |path: &&PathBuf, data: &mut Vec<u8>| -> io::Result<Result<Vec<u8>, _>> {
         let reason = read(path, data)?;
         turns.note(data.len());
         if let Some(reason) = reason.or_else(|| excluded(data)) {
@@ -504,7 +814,7 @@ pub(super) fn many(
         let mut bytes = Vec::new();
         if machine.is_match(&*data) {
             let doc = Document {
-                path: path.to_owned(),
+                path: path.to_path_buf(),
                 data: data.to_vec(),
                 ..Default::default()
             };
@@ -530,7 +840,7 @@ pub(super) fn many(
         }
     };
     let mut files = Files::new();
-    for path in listing.paths {
+    for path in &listing.paths {
         files.push(path);
     }
     let end = files.read(
@@ -542,7 +852,7 @@ pub(super) fn many(
                 .map_or(1, |found| found.as_ref().map_or(1, Vec::capacity))
         },
         |i, found| {
-            let done = found.map_or(Ok(()), |found| show(&files.all[i], found?));
+            let done = found.map_or(Ok(()), |found| show(files.all[i], found?));
             done.map_or_else(ControlFlow::Break, ControlFlow::Continue)
         },
     );
@@ -568,11 +878,11 @@ impl Index {
         run: impl FnOnce(&mut Sources<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let turns = Turns::new();
-        let Listing { paths, skipped } = paths(root, true, &turns)?;
-        let mut skipped: Vec<_> = skipped
-            .into_iter()
+        let listing = self.listing(root, true, &turns)?;
+        let paths = &listing.paths;
+        let mut skipped: Vec<_> = (listing.skipped.iter())
             .filter(|(_, reason)| *reason == "inner repository")
-            .map(|(path, _)| path)
+            .map(|(path, _)| path.clone())
             .collect();
         let mut cache = self
             .1
@@ -613,7 +923,7 @@ impl Index {
         let (reused, rescanned) = state.sources.scan(
             root,
             queries,
-            &paths,
+            paths,
             &turns,
             |_, data| {
                 let mut hits = Hits::default();

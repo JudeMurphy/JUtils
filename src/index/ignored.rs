@@ -78,7 +78,7 @@ fn rules(folder: &Path) -> Option<Vec<Rule>> {
     }
     use std::io::Read;
     let mut text = String::new();
-    super::super::open(&path, false)
+    super::open(&path, false)
         .ok()?
         .take((1 << 20) + 1)
         .read_to_string(&mut text)
@@ -145,6 +145,7 @@ impl Rules {
 
 struct Walk<'a> {
     base: &'a Path,
+    proof: &'a super::Proof,
     names: &'a [&'a str],
     /// Folders that only their name leaves out, not a rule of the project.
     cut: Mutex<Vec<String>>,
@@ -154,6 +155,7 @@ impl Walk<'_> {
     /// `path` is empty for the base and ends with a slash otherwise.
     fn folder(&self, (path, mut rules): (String, Rules)) -> Option<List<(String, Rules), String>> {
         let folder = self.base.join(&path);
+        self.proof.note(folder.clone());
         let mut entries = Vec::new();
         let mut own = false;
         for entry in fs::read_dir(&folder).ok()? {
@@ -176,6 +178,7 @@ impl Walk<'_> {
             entries.push(name);
         }
         if own {
+            self.proof.note(folder.join(".gitignore"));
             rules = rules.below(&folder, path.len())?;
         }
         // With the slash the names sort as the whole paths do.
@@ -215,12 +218,14 @@ pub(super) fn files(
     root: &str,
     names: &[&str],
     turns: &Turns,
+    proof: &super::Proof,
 ) -> Option<(Vec<String>, Vec<String>)> {
     if super::private(root) {
         return None;
     }
     let walk = Walk {
         base: Path::new(base),
+        proof,
         names,
         cut: Mutex::default(),
     };
@@ -228,7 +233,9 @@ pub(super) fn files(
     let mut rules = Rules::default();
     if root != "." {
         for part in root.split('/') {
-            rules = rules.below(&walk.base.join(&path), path.len())?;
+            let folder = walk.base.join(&path);
+            proof.note(folder.join(".gitignore"));
+            rules = rules.below(&folder, path.len())?;
             path.push_str(part);
             // Git also reads the rules of a folder that holds the root.
             if names.contains(&part)

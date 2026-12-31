@@ -39,7 +39,7 @@ Group up to 128 queries in one call to verify the source files once. For older s
 
 Each snippet gives `path`, `role`, `test`, `line` (hit), `start` (first line), `text` and `clipped`. Check `index.skipped`, `index.literal_only`, `index.excluded_dirs`, `index.binary_skipped`, `parse_errors`, `truncated` and `omitted`. If needed, use `jutils_read` for a narrow range around the hit. The `full` flag expands definition bodies within 256 KiB per query. Snippets stay bounded.
 
-After an edit, wait for success and repeat the query on the same connection. The index verifies current bytes before reuse. `index.parsed` counts fresh syntax parses. A different root, new terms or evicted files can require more scans. One-shot CLI processes do not share the cache.
+After an edit, wait for success and repeat the query on the same connection. The index checks every file before reuse and opens those that changed. `index.parsed` counts fresh syntax parses. A different root, new terms or evicted files can require more scans. One-shot CLI processes do not share the cache.
 
 After edits, use `jutils impact --git /usr/bin/git --root src` only with separate Git authorization in a trusted checkout. A Git-enabled worker accepts `["git","impact","src"]`. Review the diff and test suggestions. Name matches can collide and miss dynamic calls. Run required verification even when suggestions are empty. Use JBash for approved dependent steps and JTerm’s `jterm-jobs` for background events and log slices. An in-process JCore library must be trusted and explicitly selected by the host.
 
