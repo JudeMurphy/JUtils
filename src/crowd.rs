@@ -3,9 +3,9 @@
 //! The kernel checks for the whole machine one after another who may open a file. Threads and
 //! programs that ask at the same time wait for each other, and that costs more than the check:
 //! 30 searches at once take three times as long as the same searches in turns. Next to programs
-//! that take no turns it is the other way round, so `Turns::new` has them switched off.
+//! that take no turns it is the other way round, so a search looks how fast it gets on.
 use std::{
-    fs::File,
+    fs::{File, TryLockError},
     ops::{ControlFlow, Range},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -26,6 +26,14 @@ const FIRST: isize = 32;
 /// Files between two looks at the clock.
 const STEP: isize = 64;
 const TURN: Duration = Duration::from_millis(4);
+/// A small file takes 16 to 29 µs in a turn, and 150 to 215 next to eight programs that open files
+/// without turns.
+const SLOW: Duration = Duration::from_micros(100);
+/// Searches that start together are in each other's way for so long.
+const SETTLED: Duration = Duration::from_millis(100);
+/// Files between two tries to take turns again, and the time until all are back in the line.
+const WITHOUT: isize = 4096;
+const BACK: Duration = Duration::from_millis(30);
 /// A stopped program keeps its turn. Nobody waits longer than this for it.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
 /// Every Mac has these files, everybody can read them and nobody else locks them.
@@ -34,9 +42,12 @@ static PLACES: Places = [
     Place::at("/usr/bin/sed"),
     Place::at("/usr/bin/awk"),
     Place::at("/usr/bin/tr"),
+    Place::at("/usr/bin/uniq"),
 ];
+/// A search has this place while it knows that turns do not help. Then nobody waits for one.
+const MARK: usize = 4;
 
-type Places = [Place; 4];
+type Places = [Place; MARK + 1];
 
 pub(crate) struct Place {
     path: &'static str,
@@ -55,78 +66,154 @@ impl Place {
 
 #[derive(Default)]
 pub(crate) struct Turn {
-    files: [Option<Arc<File>>; 4],
-    /// The place, the start of the turn and the time in the kernel until then. None between two
-    /// turns.
-    since: Option<(usize, Instant, Duration)>,
-    /// Others did not let this program in. From now on one thread at a time goes on.
-    crowd: bool,
+    files: [Option<Arc<File>>; MARK + 1],
+    /// The place, the start of the turn, the work until then and the files opened since. None
+    /// between two turns.
+    since: Option<(usize, Instant, Work, u32)>,
+    /// From then on a slow turn counts.
+    settled: Option<Instant>,
+    /// How many places its files are for.
+    count: u32,
+    /// Other searches are there.
+    queued: bool,
+    marked: bool,
+    /// So many more files come one at a time.
+    single: isize,
 }
 
 impl Turn {
-    /// How many files may be opened before the next look. So many places are open to a search
-    /// with files of this `size`: the time to read a larger one is not spent in the queue.
-    fn next(&mut self, places: &'static Places, size: impl FnOnce() -> usize) -> isize {
+    fn file(&mut self, places: &'static Places, i: usize) -> Option<&Arc<File>> {
+        let file = &mut self.files[i];
+        if file.is_none() {
+            *file = File::open(places[i].path).ok().map(Arc::new);
+        }
+        file.as_ref()
+    }
+
+    /// How many files may be opened before the next look. None if one thread at a time goes on.
+    /// So many places are open to a search with files of this `size`: the time to read a larger
+    /// one is not spent in the queue.
+    fn next(&mut self, places: &'static Places, size: impl FnOnce() -> usize) -> Option<isize> {
         const ALL: isize = isize::MAX / 2;
-        if let Some((_, start, before)) = self.since {
-            let time = start.elapsed();
+        let settled = *self.settled.get_or_insert_with(|| Instant::now() + SETTLED);
+        if let Some((_, start, before, files)) = &mut self.since {
+            *files += STEP as u32;
+            let (time, files) = (start.elapsed(), *files);
             if time < TURN {
-                return STEP;
+                return Some(STEP);
             }
+            let now = work();
+            let kernel = now.kernel.saturating_sub(before.kernel);
+            let user = now.user.saturating_sub(before.user);
             self.end();
             // The time went to a slow disk or a hard pattern. Turns do not help there.
-            if kernel().saturating_sub(before) < time / 2 {
-                return ALL;
+            if kernel < time / 2 {
+                return Some(ALL);
+            }
+            // Others open files without turns. Who stands in a line gets less than its share.
+            if time > SLOW * files * self.count && user < kernel && Instant::now() > settled {
+                let mark = self.file(places, MARK);
+                self.marked = mark.is_some_and(|file| file.try_lock().is_ok());
+                self.queued |= !self.marked;
+                return self.without();
             }
             // The next program needs a moment to come.
             thread::sleep(Duration::from_micros(20));
         }
-        let count = match size() {
+        if self.end() {
+            self.settled = Some(Instant::now() + BACK);
+        }
+        self.count = match size() {
             0..80_000 => 1,
             80_000..700_000 => 2,
             _ => 4,
         };
+        if self.crowded(places) {
+            self.queued = true;
+            return self.without();
+        }
+        let count = self.count as usize;
         let first = std::process::id() as usize % count;
-        let mut there = (first..count).chain(0..first).filter(|&i| {
-            let file = &mut self.files[i];
-            if file.is_none() {
-                *file = File::open(places[i].path).ok().map(Arc::new);
-            }
-            file.is_some()
-        });
-        let Some(own) = there.next() else {
-            return ALL;
+        let all = (first..count).chain(0..first);
+        let all: Vec<_> = all.filter(|&i| self.file(places, i).is_some()).collect();
+        let Some(&own) = all.first() else {
+            return Some(ALL);
         };
-        let mut all = vec![own];
-        all.extend(there);
         let file = |i: usize| self.files[i].as_ref().unwrap();
         let free = all.into_iter().find(|&i| file(i).try_lock().is_ok());
-        if free.is_none() && !wait(file(own), &places[own].late) {
-            self.crowd = true;
-            return 0;
+        let queued = free.is_none();
+        if queued && !wait(file(own), &places[own].late) {
+            return None;
         }
-        self.since = Some((free.unwrap_or(own), Instant::now(), kernel()));
-        STEP
+        self.queued = queued;
+        let place = free.unwrap_or(own);
+        if queued && self.crowded(places) {
+            let _ = self.files[place].as_ref().map(|file| file.unlock());
+            return self.without();
+        }
+        self.since = Some((place, Instant::now(), work(), 0));
+        Some(STEP)
     }
 
-    fn end(&mut self) -> bool {
-        let Some((i, ..)) = self.since.take() else {
+    /// Whether the next file comes one at a time, too. Now and then it looks for the mark.
+    fn single(&mut self, places: &'static Places) -> bool {
+        if self.single == 0 {
+            return false;
+        }
+        self.single -= 1;
+        if self.single % STEP == 0 && !self.marked && !self.crowded(places) {
+            self.single = 0;
+            self.settled = Some(Instant::now() + BACK);
+        }
+        true
+    }
+
+    /// Another search has the mark.
+    fn crowded(&mut self, places: &'static Places) -> bool {
+        let Some(mark) = self.file(places, MARK) else {
             return false;
         };
-        let _ = self.files[i].as_ref().map(|file| file.unlock());
-        true
+        match mark.try_lock_shared() {
+            Ok(()) => mark.unlock().is_err(),
+            Err(err) => matches!(err, TryLockError::WouldBlock),
+        }
+    }
+
+    /// Several searches of small files go on with one thread each. More would only wait.
+    fn without(&self) -> Option<isize> {
+        (!self.queued || self.count > 1).then_some(WITHOUT)
+    }
+
+    /// Gives back what this search has. False if it had nothing.
+    fn end(&mut self) -> bool {
+        let place = self.since.take().map(|(i, ..)| i);
+        let mark = std::mem::take(&mut self.marked).then_some(MARK);
+        for i in place.into_iter().chain(mark) {
+            let _ = self.files[i].as_ref().map(|file| file.unlock());
+        }
+        place.or(mark).is_some()
     }
 }
 
-/// The time that this program has spent in the kernel.
-fn kernel() -> Duration {
+/// The time that this program has worked.
+#[derive(Clone, Copy)]
+struct Work {
+    kernel: Duration,
+    user: Duration,
+}
+
+fn work() -> Work {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage fills the value for the calling process.
-    let time = unsafe {
+    let usage = unsafe {
         libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
-        usage.assume_init().ru_stime
+        usage.assume_init()
     };
-    Duration::new(time.tv_sec as u64, time.tv_usec as u32 * 1000)
+    let time = |time: libc::timeval| Duration::new(time.tv_sec as u64, time.tv_usec as u32 * 1000);
+    Work {
+        kernel: time(usage.ru_stime),
+        user: time(usage.ru_utime),
+    }
 }
 
 pub(crate) struct Turns {
@@ -140,12 +227,8 @@ pub(crate) struct Turns {
 }
 
 impl Turns {
-    /// shortcut: no turns. Next to programs that open files without turns, a search in the line
-    /// took four times as long. Take turns again once a search can tell that they are there.
     pub(crate) fn new() -> Self {
-        let turns = Self::at(&PLACES);
-        turns.left.store(isize::MAX / 2, Ordering::Relaxed);
-        turns
+        Self::at(&PLACES)
     }
 
     pub(crate) fn at(places: &'static Places) -> Self {
@@ -169,16 +252,20 @@ impl Turns {
         if given() {
             return None;
         }
-        if !turn.crowd {
-            let size = || {
-                let [count, size] = &self.read;
-                let count = count.swap(0, Ordering::Relaxed);
-                size.swap(0, Ordering::Relaxed) / count.max(1)
-            };
-            let left = turn.next(self.places, size);
-            self.left.store(left - 1, Ordering::Relaxed);
+        if turn.single(self.places) {
+            return Some(turn);
         }
-        turn.crowd.then_some(turn)
+        let size = || {
+            let [count, size] = &self.read;
+            let count = count.swap(0, Ordering::Relaxed);
+            size.swap(0, Ordering::Relaxed) / count.max(1)
+        };
+        if let Some(left) = turn.next(self.places, size) {
+            self.left.store(left - 1, Ordering::Relaxed);
+            return None;
+        }
+        turn.single = WITHOUT - 1;
+        Some(turn)
     }
 
     /// Comes after a file was read.
@@ -616,7 +703,7 @@ pub(crate) mod tests {
     /// Places of its own for each test.
     pub(crate) fn places() -> (tempfile::TempDir, &'static Places) {
         let dir = tempfile::tempdir().unwrap();
-        let places = ["a", "b", "c", "d"].map(|name| {
+        let places = ["a", "b", "c", "d", "mark"].map(|name| {
             let path = dir.path().join(name);
             std::fs::write(&path, "").unwrap();
             Place::at(path.to_str().unwrap().to_owned().leak())
@@ -625,7 +712,7 @@ pub(crate) mod tests {
     }
 
     fn nowhere() -> Turns {
-        static NOWHERE: Places = [const { Place::at("/no/such/file") }; 4];
+        static NOWHERE: Places = [const { Place::at("/no/such/file") }; MARK + 1];
         Turns::at(&NOWHERE)
     }
 
@@ -648,16 +735,114 @@ pub(crate) mod tests {
         true
     }
 
-    /// Next to eight programs that opened files without turns, 1000 small files took 4.1 s with
-    /// turns and 0.9 s without.
+    /// This process has spent some time in the kernel, so that a slow turn can be made up.
+    fn has_worked() {
+        while work().kernel < TURN * 25 {
+            let _ = File::open("/");
+        }
+    }
+
+    /// The present turn has lasted for long, all of it in the kernel, as next to programs that open
+    /// files without turns.
+    fn slow(turns: &Turns) {
+        has_worked();
+        let mut turn = turns.turn.lock().unwrap();
+        let (place, ..) = turn.since.unwrap();
+        let before = Work {
+            kernel: Duration::ZERO,
+            user: work().user,
+        };
+        turn.since = Some((place, Instant::now() - TURN * 4, before, 0));
+        turn.settled = Some(Instant::now());
+        turns.left.store(0, Ordering::Relaxed);
+    }
+
+    fn taken(places: &Places, i: usize) -> bool {
+        File::open(places[i].path).unwrap().try_lock().is_err()
+    }
+
+    /// 1000 small files took 4.1 s with turns next to eight such programs, and 0.9 s without.
     #[test]
-    fn a_search_does_not_stand_in_a_line() {
-        let turns = Turns::new();
-        assert!((0..10_000).all(|_| turns.take().is_none()));
-        turns.pause();
-        assert!((0..10_000).all(|_| turns.take().is_none()));
-        let turn = turns.turn.lock().unwrap();
-        assert!(turn.files.iter().all(Option::is_none), "it asked");
+    fn nobody_waits_next_to_programs_without_turns() {
+        has_worked();
+        let (_dir, places) = places();
+        let (first, second) = (Turns::at(places), Turns::at(places));
+        for _ in 0..FIRST {
+            assert!(first.take().is_none() && second.take().is_none());
+        }
+        assert!(first.take().is_none());
+        thread::scope(|scope| {
+            let waits = scope.spawn(|| second.take().is_some());
+            thread::sleep(PATIENCE / 5);
+            slow(&first);
+            assert!((0..WITHOUT).all(|_| first.take().is_none()));
+            assert!(waits.join().unwrap(), "one thread at a time goes on");
+        });
+        assert_eq!(places[0].late.load(Ordering::Relaxed), 0);
+        let third = Turns::at(places);
+        assert!((0..FIRST).all(|_| third.take().is_none()));
+        assert!((0..STEP * 3).all(|_| third.take().is_some()));
+        assert!(!taken(places, 0) && taken(places, MARK));
+        // The first one tries again after some files, and with its mark gone the others do, too.
+        // They come back one after another, so for a while a slow turn does not count.
+        let old = Instant::now() - SETTLED * 10;
+        for turns in [&first, &third] {
+            turns.turn.lock().unwrap().settled = Some(old);
+        }
+        assert!(first.take().is_none());
+        assert!(taken(places, 0) && !taken(places, MARK));
+        first.pause();
+        assert!((0..=STEP).any(|_| third.take().is_none()));
+        assert!(taken(places, 0), "there are turns again");
+        for turns in [&first, &third] {
+            let settled = turns.turn.lock().unwrap().settled.unwrap();
+            assert!((old + SETTLED..=Instant::now() + BACK).contains(&settled));
+        }
+    }
+
+    #[test]
+    fn only_searches_of_small_files_go_on_one_by_one() {
+        for (size, queued, single) in [(0, true, true), (0, false, false), (100_000, true, false)] {
+            let (_dir, places) = places();
+            let turns = Turns::at(places);
+            let marked = || turns.turn.lock().unwrap().marked;
+            for _ in 0..FIRST {
+                assert!(turns.take().is_none());
+                turns.note(size);
+            }
+            assert!(turns.take().is_none());
+            // Searches that start together are slow at first, and a hard pattern is no crowd.
+            slow(&turns);
+            turns.turn.lock().unwrap().settled = Some(Instant::now() + SETTLED * 100);
+            turns.note(size);
+            assert!(turns.take().is_none() && !marked());
+            while work().user < TURN * 5 {}
+            slow(&turns);
+            turns.turn.lock().unwrap().since.as_mut().unwrap().2 = Work {
+                kernel: work().kernel - TURN * 4,
+                user: Duration::ZERO,
+            };
+            turns.note(size);
+            assert!(turns.take().is_none() && !marked());
+            slow(&turns);
+            turns.turn.lock().unwrap().queued = queued;
+            for _ in 0..STEP * 2 {
+                assert_eq!(turns.take().is_some(), single, "{size} {queued}");
+            }
+            assert!(marked() && taken(places, MARK));
+            // A pause gives the mark back. Another search can have it then.
+            turns.pause();
+            assert!(!marked() && free(places));
+            turns.turn.lock().unwrap().single = 0;
+            turns.note(size);
+            assert!(turns.take().is_none());
+            slow(&turns);
+            turns.turn.lock().unwrap().queued = false;
+            let other = File::open(places[MARK].path).unwrap();
+            other.try_lock().unwrap();
+            assert_eq!(turns.take().is_some(), size == 0);
+            assert!(!marked());
+        }
     }
 
     #[test]
