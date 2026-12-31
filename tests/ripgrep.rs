@@ -257,6 +257,13 @@ fn searches_in_a_batch_answer_like_single_ones() {
         let (folders, _) = tree(&home, &mut pick);
         let stages: Vec<Vec<String>> = (0..2 + pick.below(4))
             .map(|_| {
+                if pick.below(3) == 0 {
+                    let place = &folders[pick.below(folders.len())];
+                    let place = place.strip_prefix(&home).unwrap();
+                    let options = pick.of(&["-rn", "-rl", "-rniE", "-rhF", "-rC1"]);
+                    let words = ["grep", options, "-e", pick.of(PATTERNS)].map(str::to_owned);
+                    return [&words[..], &[format!("./{}", place.display())]].concat();
+                }
                 let mut words = vec!["rg"];
                 let options =
                     "--hidden --no-ignore --files -d2 -tpy -n -i -w -l -c -v -x -F -A1 -H";
@@ -290,7 +297,8 @@ fn searches_in_a_batch_answer_like_single_ones() {
             words += &note.replace("stage 1 ", &format!("stage {} ", i + 1));
             let status = one.status.code().unwrap();
             if status != 0 && !note.contains("unavailable") {
-                words += &format!("jutils: batch stage {} (rg) returned non-zero\n", i + 1);
+                let tool = &stage[0];
+                words += &format!("jutils: batch stage {} ({tool}) returned non-zero\n", i + 1);
             }
             own += usize::from(status < 2);
             code = if code == 0 { status } else { code };
@@ -350,7 +358,7 @@ fn a_batch_shows_what_is_written_beside_it() {
     let searches = [
         "rg -IN count tree",
         "rg -IN --no-ignore ^count tree",
-        "rg -INe count ./tree",
+        "grep -rh count tree",
     ];
     let batch = searches.map(|search| format!("cat clock ::: {search}"));
     let words: Vec<_> = batch.join(" ::: ").split(' ').map(str::to_owned).collect();

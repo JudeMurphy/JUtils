@@ -273,6 +273,12 @@ impl Turns {
         Some(turn)
     }
 
+    /// What this turn was for is known without opening it.
+    #[allow(dead_code)] // Only a batch of the standalone command has such files.
+    pub(crate) fn unused(&self) {
+        self.left.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Comes after a file was read.
     pub(crate) fn note(&self, size: usize) {
         self.read[0].fetch_add(1, Ordering::Relaxed);

@@ -186,9 +186,11 @@ mod recursive {
         utf8: bool,
         list: bool,
         destination: Option<&'a fs::Metadata>,
-        /// Folders reached through a link, such as `/tmp`, and where they are.
+        /// Folders reached through a link, such as `/tmp`, and where they are. In a batch that
+        /// keeps files all of them.
         moved: Vec<(&'a str, PathBuf)>,
         turns: &'a Turns,
+        held: Option<std::sync::Arc<crate::held::Held>>,
     }
 
     /// A hard pattern in one file kept all others out for half a second.
@@ -212,6 +214,7 @@ mod recursive {
             destination: None,
             moved: Vec::new(),
             turns: &turns,
+            held: None,
         };
         std::thread::scope(|scope| {
             let work = scope.spawn(|| search.file(&path, &mut Vec::new(), FILE_LIMIT));
@@ -331,6 +334,7 @@ mod recursive {
                     destination: None,
                     moved: Vec::new(),
                     turns: &Turns::new(),
+                    held: None,
                 };
                 let mut got = Vec::new();
                 for path in paths {
@@ -483,15 +487,15 @@ mod recursive {
 
     impl Search<'_> {
         /// Only the part up to the folder that was asked for may hold links.
-        fn open(&self, path: &Path) -> Option<fs::File> {
+        fn place(&self, path: &Path) -> PathBuf {
             for (root, place) in &self.moved {
                 match path.strip_prefix(root) {
-                    Ok(rest) if rest.as_os_str().is_empty() => return open(place),
-                    Ok(rest) => return open(&place.join(rest)),
+                    Ok(rest) if rest.as_os_str().is_empty() => return place.clone(),
+                    Ok(rest) => return place.join(rest),
                     Err(_) => (),
                 }
             }
-            open(path)
+            path.to_path_buf()
         }
 
         /// A large file without the text of the pattern needs no decoding.
@@ -534,14 +538,29 @@ mod recursive {
             limit: usize,
             long: &mut bool,
         ) -> Option<Vec<u8>> {
-            let mut f = self.open(path)?;
             if buf.len() < SMALL {
                 buf.resize(SMALL, 0);
             }
-            // One read shows a file as it was at one moment. A longer one is checked at the end.
-            let small = f.read(&mut buf[..SMALL]).ok().filter(|&n| n < SMALL);
+            let place = self.place(path);
+            let held = self.held.as_deref();
+            // Only the start of a longer one can be there.
+            let known = held.and_then(|held| held.file(place.as_os_str().as_encoded_bytes()));
+            let known = known.filter(|rows| rows.len() < SMALL);
+            let (mut file, mut stamp) = (None, None);
+            let small = if let Some(rows) = known {
+                self.turns.unused();
+                buf[..rows.len()].copy_from_slice(&rows);
+                Some(rows.len())
+            } else {
+                let f = file.insert(open(&place)?);
+                stamp = held.and_then(|_| crate::stamp::Stamp::open(f));
+                // One read shows a file as it was at one moment. A longer one is checked at the end.
+                f.read(&mut buf[..SMALL]).ok().filter(|&n| n < SMALL)
+            };
             let mut meta = None;
-            if small.is_none() || self.destination.is_some() {
+            if let Some(f) = &file
+                && (small.is_none() || self.destination.is_some())
+            {
                 let now = f.metadata().ok()?;
                 if self
                     .destination
@@ -552,23 +571,29 @@ mod recursive {
                 }
                 meta = Some(now);
             }
+            if let (Some(held), Some(n)) = (held, small) {
+                let place = place.as_os_str().as_encoded_bytes();
+                #[cfg(test)]
+                crate::folders::meanwhile(Some(held), place);
+                held.keep_file(place, stamp, &buf[..n]);
+            }
             let n = small.or(meta.as_ref().map(|meta| meta.len() as usize))?;
             self.turns.note(n.min(FILE_LIMIT));
             let _away = (n > FILE_LIMIT).then(|| self.turns.away());
             if small.is_none() {
-                f.rewind().ok()?;
+                file.as_mut()?.rewind().ok()?;
             }
-            let unchanged = |f: &fs::File| {
-                small.is_some()
-                    || (meta.as_ref()).is_some_and(|meta| crate::diff::unchanged(f, meta))
+            let unchanged = |file: &Option<fs::File>| {
+                let both = file.as_ref().zip(meta.as_ref());
+                small.is_some() || both.is_some_and(|(f, meta)| crate::diff::unchanged(f, meta))
             };
             let request = self.request;
             let mut matcher = &request.matcher;
             let context = request.before + request.after > 0 && !self.list;
             if context && n > limit {
-                let lacks = self.lacks(&mut f, n, buf)?;
+                let lacks = self.lacks(file.as_mut()?, n, buf)?;
                 *long = !lacks;
-                return (lacks && unchanged(&f)).then(Vec::new);
+                return (lacks && unchanged(&file)).then(Vec::new);
             }
             let size = n.min(limit);
             if buf.len() < size {
@@ -585,7 +610,7 @@ mod recursive {
             'blocks: while remaining > 0 {
                 let take = remaining.min(size - carry);
                 if small.is_none() {
-                    f.read_exact(&mut data[carry..carry + take]).ok()?;
+                    (file.as_mut()?.read_exact(&mut data[carry..carry + take])).ok()?;
                 }
                 if remaining == n {
                     binary = memchr(0, &data[..size.min(BINARY)]).is_some();
@@ -701,7 +726,7 @@ mod recursive {
                     data.copy_within(end..len, 0);
                 }
             }
-            (unchanged(&f) && !request.failed()).then_some(out)
+            (unchanged(&file) && !request.failed()).then_some(out)
         }
     }
 
@@ -1100,6 +1125,7 @@ mod recursive {
         // The whole UTF-8 file is validated before the first hit. On the
         // verified null device only the per-file status needs to be retained.
         let discard = utf8 && destination.is_some_and(|(dst, _)| super::is_dev_null(dst));
+        let held = crate::held::held();
         let search = Search {
             request: &request,
             utf8,
@@ -1108,10 +1134,11 @@ mod recursive {
             moved: request
                 .roots
                 .iter()
-                .filter(|root| open(Path::new(root)).is_none())
+                .filter(|root| held.is_some() || open(Path::new(root)).is_none())
                 .filter_map(|&root| Some((root, fs::canonicalize(root).ok()?)))
                 .collect(),
             turns: &turns,
+            held,
         };
         if early {
             let mut answer = Answer::new(&request);
@@ -2030,6 +2057,50 @@ fn recursive_grep_orders_slices_and_matches_bsd_binary_rules() {
         assert!(expected.stderr.is_empty());
         assert_eq!(out, expected.stdout);
     }
+}
+
+/// Each recursive grep of a batch opened all files of its folders once more.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_batch_greps_again_only_what_has_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["a", "b", "changes"] {
+        std::fs::write(root.join(name), "disk 1\n").unwrap();
+    }
+    // rg reads only the start of this one.
+    let long = ["\0\n", &"x\n".repeat(40_000), "disk 1\n"].concat();
+    std::fs::write(root.join("long"), long).unwrap();
+    let path = root.to_str().unwrap();
+    let args = ["-e", "disk", "-e", "memory", path];
+    let rows = |tool: &str| {
+        let mut out = Vec::new();
+        let code = match tool {
+            "rg" => folders::run(&args, true, None, &mut out),
+            _ => recursive::run(&[&["-r"][..], &args].concat(), &mut out, None, false),
+        };
+        assert_eq!(code.unwrap().unwrap(), 0);
+        let text = String::from_utf8(out)
+            .unwrap()
+            .replace(&format!("{path}/"), "");
+        let mut rows: Vec<_> = text.lines().map(str::to_owned).collect();
+        rows.sort();
+        rows.join(", ")
+    };
+    held::share();
+    assert_eq!(rows("rg"), "a:disk 1, b:disk 1, changes:disk 1");
+    let want = "Binary file long matches, a:disk 1, b:disk 1, changes:disk 9";
+    assert_eq!(rows("grep"), want);
+    std::fs::remove_file(root.join("long")).unwrap();
+    held::mark();
+    std::fs::write(root.join("b"), "disk 2\n").unwrap();
+    let want = "a:memory, b:disk 2, changes:disk 9";
+    assert_eq!([rows("grep"), rows("rg")], [want, want]);
+    held::share();
+    assert_eq!(rows("grep"), "a:disk 1, b:disk 2, changes:disk 9");
+    std::fs::write(root.join("changes"), "disk 1\n").unwrap();
+    assert_eq!(rows("grep"), "a:disk 1, b:disk 2, changes:disk 1");
+    assert_eq!(rows("grep"), "a:disk 1, b:disk 2, changes:disk 9");
 }
 
 #[cfg(all(test, target_os = "macos"))]

@@ -19,7 +19,7 @@ Reuse the approved MCP connection for related reads within the same permission s
 | Several project literals | Use `jutils_search_many` with `{"root":"src","terms":["warning","error"]}` or `jutils search-many --root src -- warning error`. Up to 512 terms. |
 | Literal search including hidden and ignored files | When approved, send `["index","many","src","warning","error"]` as one read. Private paths and symlinks remain excluded. |
 | Independent reads, separate outputs or repeated inspection after edits | Use the approved `jutils_read` tool if exposed. A host with persistent pipes can reuse `jutils-agent` instead. |
-| Several short reads in one call | `jutils batch` with `:::` between commands. Every stage runs. Output is concatenated without separators. Put all `rg` searches of a folder into one batch, the later ones do not open its files again. |
+| Several short reads in one call | `jutils batch` with `:::` between commands. Every stage runs. Output is concatenated without separators. Put all `rg` and `grep -r` searches of a folder into one batch, the later ones do not open its files again. |
 | Numbered excerpts or literal search followed by a count | `jutils pipe` with `::` between supported stages. |
 | A single file, path check, transformation or diff | `jutils TOOL ARGS...` or the project's required utility. Use shell builtins for a single `pwd`, `cd` or existence check. |
 | Shell control flow, redirection or individual pipeline statuses | Use JBash if adopted or the specified interpreter. Use JTerm for a requested visible session. |

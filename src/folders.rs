@@ -1418,6 +1418,13 @@ fn roots<'a>(stage: &'a [&'a str]) -> Option<Vec<&'a str>> {
     }
     match command {
         ["rg", args @ ..] => Ask::new(args).map(|ask| ask.paths),
+        ["grep", args @ ..] if command == stage && crate::tree::recursive(args) => {
+            let (short, _, mut paths) = crate::tree::words(args)?;
+            if !short.iter().any(|&(letter, _)| letter == 'e') && !paths.is_empty() {
+                paths.remove(0);
+            }
+            Some(paths)
+        }
         _ => None,
     }
 }
@@ -1947,7 +1954,10 @@ fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
             true,
         ),
         (vec!["rg", "a", ":::", "rg", "-g", "*.rs", "b", "."], true),
+        (vec!["grep", "-rn", "a", &one, ":::", "rg", "b", &one], true),
+        (vec!["rg", "a", ":::", "grep", "-r", "-e", "b"], true),
         (vec!["rg", "a", &one, ":::", "rg", "b", &two], false),
+        (vec!["rg", "a", &one, ":::", "grep", "-n", "b", &one], false),
         (vec!["rg", "a", &one, &inner, ":::", "cat", &file], false),
         (vec!["rg", "a", &file, ":::", "rg", "b", &one], false),
         (
