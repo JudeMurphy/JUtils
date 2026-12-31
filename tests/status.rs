@@ -344,6 +344,113 @@ fn every_kind_of_change_is_shown_like_git() {
     });
 }
 
+/// What is staged stands in front of what only the files have, for all of them or for some paths.
+#[test]
+fn a_status_of_staged_files_or_of_paths_is_the_one_of_git() {
+    let check = |git: &'static str| {
+        let place = usual(git);
+        let repo = place.repo();
+        let words = |line: &'static str| line.split(' ').collect::<Vec<_>>();
+        let same = |line| place.same(&repo, &words(line));
+        let left = |line| {
+            let args = words(line);
+            place.left_to_git(&args);
+            assert_eq!(place.own(&repo, &args), place.real(&repo, &args), "{line}");
+        };
+        for path in [
+            "same",
+            "top.txt",
+            "some/001.txt",
+            "src/new.rs",
+            "src/deep/new file",
+        ] {
+            place.write(path, "staged\n");
+        }
+        place.run(&["add", "-A"]);
+        same("status --short");
+        // Changed, gone or with other rights after that, and some that are not staged.
+        place.change("top.txt", "changed again\n");
+        place.change("src/new.rs", "changed\n");
+        place.change("many/007.txt", "changed\n");
+        fs::remove_file(repo.join("some/001.txt")).unwrap();
+        fs::remove_file(repo.join("src/image.png")).unwrap();
+        let run = repo.join("src/run.sh");
+        fs::set_permissions(run, fs::Permissions::from_mode(0o755)).unwrap();
+        place.write("src/deep/other", "x");
+        place.write("many/more/x", "x");
+        for line in [
+            "status --porcelain",
+            "status --short",
+            "status --short src",
+            "status --short -- src top.txt",
+            "status --porcelain -- src/deep/ same",
+            "status --porcelain -- .",
+            "status --short -- many/",
+            "status --short -- many/007.txt many/008.txt",
+            "status --short -- some/001.txt src/image.png",
+            "-C src status --porcelain -- . ../same",
+            "-C src status --porcelain -- deep/er",
+        ] {
+            same(line);
+        }
+        left("status --short -- src/deep/other");
+        // Git looks for a new file among those that are gone, here only among these paths.
+        place.run(&["rm", "-q", "--cached", "same"]);
+        left("status --short");
+        same("status --short -- top.txt some");
+        place.commit();
+        // Not tracked any more, but still there.
+        place.run(&["rm", "-rq", "--cached", "src/empty", "some"]);
+        same("status --short");
+        same("status --short -- src");
+        left("status --short -- some");
+        // Git complains about a folder that is gone when it is in front of all paths.
+        fs::remove_dir_all(repo.join("src/deep/er")).unwrap();
+        same("status --short -- src/deep/er");
+        left("status --short -- src/deep/er/");
+        // A folder in place of a tracked file, and a file in place of a tracked folder.
+        fs::remove_file(repo.join("top.txt")).unwrap();
+        place.write("top.txt/x", "x");
+        left("status --short -- top.txt");
+        fs::remove_dir_all(repo.join("many")).unwrap();
+        place.write("many", "x");
+        left("status --short -- many");
+    };
+    std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
+}
+
+/// As after `git rm -r --cached .`, or after a first commit without files.
+#[test]
+fn new_names_are_shown_when_no_file_is_tracked() {
+    for git in gits() {
+        let place = Place::new(git);
+        let repo = place.repo();
+        let forms = || {
+            place.same(&repo, SHORT);
+            place.same(&repo, STATUS);
+            place.same(&repo, &["-C", "src", "status", "--porcelain"]);
+            for line in [
+                "status -sb",
+                "status --short -- .",
+                "status --short -- new.txt",
+                "diff --stat HEAD",
+                "diff --check",
+                "grep x",
+            ] {
+                let args: Vec<_> = line.split(' ').collect();
+                assert_eq!(place.own(&repo, &args), place.real(&repo, &args), "{line}");
+            }
+        };
+        place.run(&["commit", "-q", "--allow-empty", "-m", "none"]);
+        place.write("new.txt", "x\n");
+        place.write("src/new.txt", "x\n");
+        forms();
+        place.commit();
+        place.run(&["rm", "-rq", "--cached", "."]);
+        forms();
+    }
+}
+
 /// A shell of an agent sets an editor, which has nothing to do with these answers. Every variable
 /// of Git once sent the call to Git.
 #[test]
@@ -519,7 +626,9 @@ fn every_other_form_is_left_to_git() {
         &["status", "--porcelain=v2"],
         &["status", "--porcelain", "-z"],
         &["status", "--porcelain", "--ignored"],
-        &["status", "--porcelain", "src"],
+        &["status", "--porcelain", "nothere"],
+        &["status", "--porcelain", "--", "*.txt"],
+        &["status", "--porcelain", "--", ":!src"],
         &["diff", "--stat=60"],
         &["diff", "--numstat"],
         &["diff", "--stat", "-p"],
@@ -1305,9 +1414,7 @@ fn an_unusual_index_is_left_to_git() {
     let start = fs::read(&index).unwrap();
     place.write("later", "x");
     for (args, forms) in [
-        (&["add", "top.txt"][..], &ALL[..1]),
-        (&["rm", "-q", "--cached", "src/empty"], &ALL[..1]),
-        (&["add", "-N", "later"], &ALL[..]),
+        (&["add", "-N", "later"][..], &ALL[..]),
         (&["update-index", "--assume-unchanged", "top.txt"], &ALL[..]),
         (&["update-index", "--skip-worktree", "top.txt"], &ALL[..]),
         (&["update-index", "--index-version", "4"], &ALL[1..]),
@@ -1870,7 +1977,7 @@ fn a_damaged_index_is_left_to_git() {
     }
 }
 
-/// A question about the differences between two states of these files.
+/// A question about the state of these files or about the differences between two states.
 fn question(seed: &mut Seed, paths: &[String]) -> Vec<String> {
     const SHOWS: [&[&str]; 10] = [
         &[],
@@ -1894,10 +2001,13 @@ fn question(seed: &mut Seed, paths: &[String]) -> Vec<String> {
         &["HEAD~1..HEAD"],
         &["HEAD", "HEAD~1"],
     ];
-    let mut args = vec!["diff"];
-    args.extend(SHOWS[seed.below(SHOWS.len())]);
-    args.extend((seed.below(2) == 0).then_some("--no-renames"));
-    args.extend(STATES[seed.below(STATES.len())]);
+    let mut args = vec!["status", ["--short", "--porcelain"][seed.below(2)]];
+    if seed.below(3) > 0 {
+        args = vec!["diff"];
+        args.extend(SHOWS[seed.below(SHOWS.len())]);
+        args.extend((seed.below(2) == 0).then_some("--no-renames"));
+        args.extend(STATES[seed.below(STATES.len())]);
+    }
     if seed.below(3) == 0 {
         args.push("--");
         for _ in 0..1 + seed.below(2) {

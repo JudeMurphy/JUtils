@@ -306,6 +306,14 @@ impl<'a> Entries<'a> {
         Some(folder)
     }
 
+    /// Whether this is a tracked file or a folder with one.
+    pub(super) fn knows(&self, path: &str) -> bool {
+        self.home(path).is_some_and(|folder| {
+            let name = &path.as_bytes()[self.folders[folder].names()..];
+            self.file(folder, name).is_some() || self.folder(folder, name).is_some()
+        })
+    }
+
     /// The place of a name in `files`.
     pub(super) fn file(&self, folder: usize, name: &[u8]) -> Option<usize> {
         let start = 62 + self.folders[folder].names();

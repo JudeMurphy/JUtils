@@ -2,13 +2,16 @@
 //! One look at every tracked file and folder compares them with Git's index. Only folders that hold
 //! more names than the index knows are listed. None leaves the whole call to the selected Git
 //! before any output, also when Git would write its index or a private file has to be opened.
+use super::difference::{Compare, List, moved};
 use super::entries::{Entries, Entry, LINK, plain};
 use super::ignored::Ignored;
 use super::patterns::Rules;
 use super::picture::{Attributes, Content, content};
+use super::places::Places;
 use super::state::{Kind, State, linked, list, state};
 use super::*;
 use crate::files::privacy::private;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd};
@@ -237,6 +240,8 @@ impl<'a> Tree<'a> {
     pub(super) fn folders(&self, wanted: impl Fn(usize) -> bool) -> Vec<usize> {
         let folders = &self.entries.folders;
         let mut chosen = vec![false; folders.len()];
+        // Without any tracked file there can still be new names at the top.
+        chosen[0] = self.others;
         for folder in (0..folders.len()).rev() {
             let mut files = self.entries.files(folder).iter();
             chosen[folder] |= files.any(|&row| wanted(row as usize));
@@ -454,7 +459,7 @@ pub(super) fn front<'a, 'b>(args: &'b [&'a str]) -> (PathBuf, bool, &'b [&'a str
 }
 
 /// What the arguments after `git` ask for.
-pub(crate) struct Form {
+pub(crate) struct Form<'a> {
     folder: PathBuf,
     /// Git may write its index.
     locks: bool,
@@ -462,22 +467,26 @@ pub(crate) struct Form {
     relative: bool,
     /// The branch in a line of its own.
     branch: bool,
+    paths: Vec<&'a str>,
 }
 
 /// None for everything else than the forms known here.
-pub(crate) fn form(args: &[&str]) -> Option<Form> {
+pub(crate) fn form<'a>(args: &[&'a str]) -> Option<Form<'a>> {
     let (folder, locks, rest) = front(args);
     let ["status", words @ ..] = rest else {
         return None;
     };
     let (mut short, mut porcelain, mut branch) = (false, false, false);
-    for word in words {
-        match *word {
+    let (mut paths, mut words) = (Vec::new(), words.iter());
+    while let Some(&word) = words.next() {
+        match word {
+            "--" => paths.extend(words.by_ref()),
             "--short" | "-s" => short = true,
             "--porcelain" | "--porcelain=v1" => porcelain = true,
             "--branch" | "-b" => branch = true,
             "-sb" | "-bs" => (short, branch) = (true, true),
-            _ => return None,
+            _ if word.starts_with('-') => return None,
+            _ => paths.push(word),
         }
     }
     (short != porcelain).then_some(Form {
@@ -485,6 +494,7 @@ pub(crate) fn form(args: &[&str]) -> Option<Form> {
         locks,
         relative: short,
         branch,
+        paths,
     })
 }
 
@@ -566,6 +576,7 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
         mut locks,
         relative,
         branch,
+        paths,
     } = form(args)?;
     // Git has this line in other languages. Without a variable it asks the Mac for one.
     let language = |key| std::env::var_os(key).filter(|value| !value.is_empty());
@@ -599,23 +610,35 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     if locks && (0..entries.len()).any(|row| entries.entry(row).written() >= stamp) {
         return None;
     }
-    let folders = entries.folders.len();
+    let places = Places::new(&paths, &call.from()?, top, "")?;
+    // Any other place could be a part of something new that Git shows as a whole.
+    if !places.tracked(entries, top) {
+        return None;
+    }
+    let wanted = |row: usize| places.hold(entries.entry(row).path());
+    let inside = |folder: usize| places.hold(&format!("{}/", entries.folders[folder].path));
     let tree = Tree::new(entries, &index, true, false)?;
+    let mut compare = Compare::new(repo, entries, &places)?;
     let _inside = Inside::new(top)?;
     let head = || {
-        // Nothing is staged when the index holds the tree of the last commit.
         let commit = repo.commit(repo.reference("HEAD", 0)??)?;
         let staged = commit.tree()?;
-        // Git reads that tree too and ends when it cannot.
-        let same = entries.trees()[0] == Some(staged) && repo.objects()?.read(&staged)?.0 == TREE;
-        same.then_some(())
+        compare.run(Some(List::Commit(staged)), Some(List::Index(0)), "")?;
+        // Git reads that tree also when the index holds the same one, and ends when it cannot.
+        (repo.objects()?.read(&staged)?.0 == TREE).then_some(())
     };
-    let mut found = tree.run((0..folders).collect(), head)?;
-    let mut changes: Vec<_> = found
-        .iter_mut()
-        .flat_map(|part| part.changes.drain(..))
-        .collect();
-    changes.sort_unstable_by_key(|change| change.0);
+    let mut found = tree.run(tree.folders(wanted), head)?;
+    let staged = compare.files;
+    if moved(staged.values()) {
+        return None;
+    }
+    // For each path what is staged, and what the working tree has instead.
+    let mut lines = BTreeMap::new();
+    for (path, pair) in &staged {
+        lines.insert(&path[..], [pair.kind()?, ' ']);
+    }
+    let changes = found.iter_mut().flat_map(|part| part.changes.drain(..));
+    let changes: Vec<_> = changes.filter(|change| wanted(change.0)).collect();
     let mut attributes = None;
     let mut content_of = |entry: Entry<'_>| {
         if private(entry.path()) {
@@ -638,13 +661,13 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     };
     for (row, change) in changes {
         let entry = entries.entry(row);
-        let letters = match change {
-            Change::Modified => " M",
-            Change::Deleted => " D",
+        let letter = match change {
+            Change::Modified => 'M',
+            Change::Deleted => 'D',
             Change::Touched | Change::Recent => {
                 let attributes = content_of(entry)?;
                 if blob(&content(entry, attributes)?.1)? != entry.id() {
-                    " M"
+                    'M'
                 } else if locks {
                     return None;
                 } else {
@@ -652,9 +675,14 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
                 }
             }
         };
-        shown(&mut out, letters, entry.path());
+        lines.entry(entry.path()).or_insert([' '; 2])[1] = letter;
     }
-    let open: Vec<_> = (0..folders).filter(|&folder| tree.open(folder)).collect();
+    for (path, letters) in lines {
+        shown(&mut out, &String::from_iter(letters), path);
+    }
+    let open: Vec<_> = (0..entries.folders.len())
+        .filter(|&folder| inside(folder) && tree.open(folder))
+        .collect();
     let list = |at: Range<usize>, found: &mut _| {
         open[at]
             .iter()
@@ -662,7 +690,8 @@ pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option
     };
     let threads = tree.threads.min(1 + open.len() / 16);
     found.extend(shared(open.len(), 4, threads, || Some(()), list)?);
-    let others: Vec<_> = found.into_iter().flat_map(|part| part.others).collect();
+    let others = found.into_iter().flat_map(|part| part.others);
+    let others: Vec<_> = others.filter(|other| inside(other.0)).collect();
     if !others.is_empty() {
         let fold = repo.ignore_case;
         // SAFETY: the path ends with NUL.
