@@ -113,6 +113,8 @@ impl List {
     }
 
     fn folder(path: &CStr, flags: &Flags) -> Option<Self> {
+        // macOS enters the folder. One that may only be read is an error there, even an empty one.
+        look(libc::AT_FDCWD, &join(path.to_bytes(), b"..")?)?;
         let mut list = Self::default();
         // SAFETY: the path is terminated. The stream belongs to this function until
         // closedir, and an entry is used only until the next readdir.
@@ -140,12 +142,10 @@ impl List {
                 }
                 let mut stat = None;
                 if flags.stats() {
-                    let mut st: libc::stat = std::mem::zeroed();
-                    let at = libc::dirfd(stream);
-                    if libc::fstatat(at, raw.cast(), &mut st, libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                    stat = look(libc::dirfd(stream), CStr::from_ptr(raw.cast()));
+                    if stat.is_none() {
                         break false;
                     }
-                    stat = Some(st);
                 }
                 list.add(name, stat);
             };
@@ -191,6 +191,15 @@ impl List {
             order.reverse();
         }
         Some(order)
+    }
+}
+
+fn look(at: libc::c_int, name: &CStr) -> Option<libc::stat> {
+    // SAFETY: the name is terminated, and success fills the structure.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        let code = libc::fstatat(at, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW);
+        (code == 0).then_some(stat)
     }
 }
 
@@ -531,6 +540,25 @@ mod tests {
             .output()
             .unwrap();
         (own, (mac.status.code().unwrap() as u8, mac.stdout))
+    }
+
+    #[test]
+    fn a_folder_that_may_be_read_but_not_entered_is_left_to_macos() {
+        let root = &std::env::temp_dir().join(format!("jutils-ls-closed-{}", std::process::id()));
+        fs::create_dir(root).unwrap();
+        let path = root.to_str().unwrap();
+        for file in [false, true] {
+            if file {
+                fs::write(root.join("file"), "").unwrap();
+            }
+            fs::set_permissions(root, Permissions::from_mode(0o400)).unwrap();
+            for args in [&[path][..], &["-1", path], &["-l", path], &["-lt", path]] {
+                let (own, mac) = both(args);
+                assert_eq!((own, mac.0), (None, 1), "{args:?}");
+            }
+            fs::set_permissions(root, Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
