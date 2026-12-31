@@ -589,6 +589,33 @@ fn a_file_ends_at_its_first_nul_however_large_it_is() {
     }
 }
 
+/// ripgrep reads three bytes to look for a mark. They are a piece of their own only without one.
+#[test]
+fn a_mark_does_not_move_the_piece_with_the_first_nul() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    for mark in ["", "\u{feff}"] {
+        for first in ["", "a", "ab", "abc"] {
+            for nul in 65_532..65_544 {
+                let mut text = format!("{mark}{first}\nkiss\n") + &"x\n".repeat(33_000);
+                text.truncate(nul);
+                text += "\0kiss\n";
+                let name = format!("{}{first}{nul}", mark.len());
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+        }
+    }
+    for option in ["-l", "-c", "-n", "-vl"] {
+        let args = [option, "kiss"].map(str::to_owned);
+        let answer = |program: &str, first: &[&str]| {
+            let got = run(program, first, &args, dir.path(), dir.path(), None);
+            (got.status.code(), String::from_utf8(got.stdout).unwrap())
+        };
+        let want = answer(&rg, &["--no-config", "--sort", "path"]);
+        assert_eq!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]), want);
+    }
+}
+
 /// ripgrep looks at a line alone for some patterns. The line end before stray bytes must not count.
 #[test]
 fn lines_that_start_with_stray_bytes_answer_like_ripgrep() {

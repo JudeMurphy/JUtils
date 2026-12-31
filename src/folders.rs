@@ -1070,9 +1070,9 @@ impl<'a> Search<'a> {
                 return None;
             }
             // Only whole lines of the pieces before the one with the NUL are searched.
-            // The first three bytes are a piece if a line ends there, ripgrep looks for a mark.
+            // The first three bytes are a piece if a line ends there and they are no mark.
             let mut whole = match memrchr(b'\n', &rows[..rows.len().min(3)]) {
-                Some(end) if nul > 2 => end + 1,
+                Some(end) if nul > 2 && !mark => end + 1,
                 _ => 0,
             };
             while whole + PIECE <= nul {
