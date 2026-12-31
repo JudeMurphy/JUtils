@@ -1,4 +1,5 @@
 //! Ordered parallel passes over the complete lines of one large regular file.
+use crate::crowd::OnCrash;
 use memchr::{memchr, memchr_iter, memrchr};
 use std::{
     fs::{File, Metadata},
@@ -189,6 +190,10 @@ fn pass(
     let counts = Mutex::new(Count::default());
     let counted = Condvar::new();
     let region = |buf: &mut Vec<u8>, i: usize| {
+        let _crash = OnCrash(|| {
+            let _ = counts.lock().map(|mut counts| counts.failed = true);
+            counted.notify_all();
+        });
         let at = i as u64 * span;
         let data = rows(file, buf, at, (at + span).min(size), size, check.is_some())
             .filter(|data| check.is_none_or(|valid| valid(data)));
@@ -250,7 +255,13 @@ pub(crate) fn ordered<S, T: Send>(
     });
     let space = Condvar::new();
     let ready = Condvar::new();
+    let stop = || {
+        let _ = queue.lock().map(|mut q| q.stopped = true);
+        space.notify_all();
+        ready.notify_all();
+    };
     let run = || {
+        let _crash = OnCrash(stop);
         let mut state = state();
         let mut q = queue.lock().unwrap();
         loop {
@@ -280,6 +291,7 @@ pub(crate) fn ordered<S, T: Send>(
         }
     };
     std::thread::scope(|scope| {
+        let _crash = OnCrash(stop);
         let mut consume = || {
             for _ in 0..jobs {
                 std::thread::Builder::new().spawn_scoped(scope, run).ok()?;
@@ -303,8 +315,37 @@ pub(crate) fn ordered<S, T: Send>(
             Some(Ok(()))
         };
         let result = consume();
-        queue.lock().unwrap().stopped = true;
-        space.notify_all();
+        stop();
         result
     })
+}
+
+#[test]
+fn a_crash_while_reading_regions_ends_the_others() {
+    use crate::crowd::tests::crashes;
+    let items = |maker: bool| {
+        move || {
+            let crash = move |here: bool, i| assert!(here != maker || i != 70, "as intended");
+            let make = |_: &mut (), i| {
+                crash(true, i);
+                Some(i)
+            };
+            let _ = ordered(200, || (), make, |i| {
+                crash(false, i);
+                Ok(true)
+            });
+        }
+    };
+    let numbered = || {
+        let mut file = tempfile::tempfile().unwrap();
+        let lines = b"line\n".repeat(500_000);
+        file.write_all(&[&lines[..], b"crash\n", &lines].concat()).unwrap();
+        let check = |data: &[u8]| {
+            assert!(memchr::memmem::find(data, b"crash").is_none(), "as intended");
+            true
+        };
+        let meta = file.metadata().unwrap();
+        run(&file, &meta, Some(&check), true, |_, _, _| [0; 2], &mut Vec::new());
+    };
+    assert!(crashes(items(true)) && crashes(items(false)) && crashes(numbered));
 }
