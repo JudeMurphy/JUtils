@@ -272,6 +272,15 @@ fn the_first_blocks_are_written_when_they_are_full() {
     });
     assert_eq!((blocks, answer.rest.len()), ([0, 1, 2, 4, 132, 132, 265], 884));
 
+    // A full block goes out with the next byte.
+    (answer.written, answer.rest) = (0, Vec::new());
+    out.clear();
+    answer.print(&[b'x'; 1 << 10], &mut out).unwrap();
+    answer.show(&mut out).unwrap();
+    assert_eq!(out.len(), 0);
+    answer.print(b"x", &mut out).unwrap();
+    assert_eq!((out.len(), answer.rest.len()), (1 << 10, 1));
+
     // When `head` has left, the next line ends the search, but none that comes too early.
     for (written, waiting) in [(0, 3), (1 << 10, 0)] {
         (answer.written, answer.left) = (written, || true);
@@ -737,6 +746,8 @@ struct Answer<'a> {
     written: usize,
     /// Whether nobody reads the output any more.
     left: fn() -> bool,
+    /// The given paths that are missing and not named yet, the next one last.
+    missing: Vec<(PathBuf, Option<i32>)>,
 }
 
 /// So many lines wait at most.
@@ -753,6 +764,15 @@ fn block() -> usize {
         true => 1,
         false => (meta.blksize() as usize).clamp(1 << 10, WAITING),
     })
+}
+
+/// How much of an answer macOS grep has written: a full block only when the next byte comes.
+/// Without blocks, so with a size of 1, that is all of it.
+fn blocks(length: usize, block: usize) -> usize {
+    match block {
+        1 => length,
+        _ => length.saturating_sub(1) / block * block,
+    }
 }
 
 fn reader_left(output: std::os::fd::RawFd) -> bool {
@@ -779,6 +799,7 @@ impl<'a> Answer<'a> {
             block: block(),
             written: 0,
             left: || reader_left(1),
+            missing: Vec::new(),
         }
     }
 
@@ -789,15 +810,23 @@ impl<'a> Answer<'a> {
         // `head` often has enough with one block. Then the next line ends the search, with
         // the code that macOS grep gets for its next block.
         let left = early && self.written > 0 && !bytes.is_empty() && (self.left)();
-        if all < if early { self.block } else { WAITING } && !left {
+        while left && let Some((path, error)) = self.missing.pop() {
+            // Nobody would hear of it after this.
+            self.refused(&path, error, out)?;
+        }
+        let size = match left {
+            true => all,
+            false if early || all > WAITING => blocks(all, self.block),
+            false => 0,
+        };
+        if size == 0 {
             self.rest.extend_from_slice(bytes);
             return Ok(());
         }
-        let late = if left { 0 } else { all % self.block };
-        let (now, later) = bytes.split_at(bytes.len().saturating_sub(late));
+        let (now, later) = bytes.split_at(size.saturating_sub(self.rest.len()));
         out.write_all(&self.rest)?;
         out.write_all(now)?;
-        self.written += all - late;
+        self.written += size;
         self.rest.clear();
         self.rest.extend_from_slice(later);
         Ok(())
@@ -805,7 +834,7 @@ impl<'a> Answer<'a> {
 
     /// Shows what macOS grep has written by now.
     fn show(&mut self, out: &mut dyn Write) -> std::io::Result<()> {
-        let whole = self.rest.len() / self.block * self.block;
+        let whole = blocks(self.rest.len(), self.block);
         if whole > 0 {
             out.write_all(&self.rest[..whole])?;
             self.written += whole;
@@ -822,6 +851,8 @@ impl<'a> Answer<'a> {
         out: &mut dyn Write,
     ) -> crate::files::Outcome {
         let mut done = Ok(());
+        // From here on it is named at its place.
+        let _ = self.missing.pop_if(|(next, _)| found.is_none() && *next == path);
         match found {
             Some(bytes) if bytes.is_empty() => {}
             Some(bytes) if self.files.is_empty() => {
@@ -1076,7 +1107,7 @@ pub(crate) fn run(
             above.as_ref().is_some_and(outside) && (!dst.is_file() || room(1 << 30))
         });
     let destination = destination.map(|(dst, room, _)| (dst, room));
-    let mut rest = Vec::new();
+    let (mut rest, mut missing) = (Vec::new(), Vec::new());
     for (root, meta) in roots.into_iter().rev() {
         let path = PathBuf::from(root);
         if let Ok(meta) = &meta
@@ -1098,7 +1129,12 @@ pub(crate) fn run(
             }
             // macOS grep follows no link that is given here.
             Ok(meta) if early && meta.is_symlink() => {}
-            Err(_) if early => rest.push(Part::Files(vec![(path, false)])),
+            Err(e) if early => {
+                if request.wants_file(root.as_bytes()) {
+                    missing.push((path.clone(), e.raw_os_error()));
+                }
+                rest.push(Part::Files(vec![(path, false)]));
+            }
             // Nobody opens a pipe before macOS grep does, because its text comes only once.
             _ => return None,
         }
@@ -1137,6 +1173,7 @@ pub(crate) fn run(
         let mut nowhere = std::io::sink();
         let out: &mut dyn Write = if discard { &mut nowhere } else { out };
         let mut answer = Answer::new(&request);
+        answer.missing = missing;
         let flow = stream(
             rest,
             &turns,
@@ -1579,7 +1616,7 @@ pub(crate) fn inside(
                 return ControlFlow::Break(());
             };
             room = left;
-            let full = &found.bytes[shown..found.bytes.len() / block * block];
+            let full = &found.bytes[shown..blocks(found.bytes.len(), block)];
             let new = memrchr(b'\n', full).map_or(0, |at| at + 1);
             found.early = new > 0 && enough.is_some_and(|enough| enough(&full[..new]));
             shown += new;

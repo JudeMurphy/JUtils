@@ -2146,11 +2146,26 @@ fn a_recursive_search_in_front_of_head_has_the_code_of_macos_grep() {
     let long = r#"
         rm -rf z; mkdir z; mkfifo z/pipe
         "$@" -rn needle t t t t z | { head -5; exec <&-; echo needle >z/pipe & echo $! >writer; }
-        echo "${PIPESTATUS[0]}"; kill $(<writer) 2>/dev/null"#;
+        echo "${PIPESTATUS[0]}"; kill $(<writer) 2>/dev/null; true"#;
     // The message stands behind the first block.
     let order = r#""$@" -rn needle t t t t none t 2>&1 | cat"#;
+    // Lines of exactly one block are still there when the message comes.
+    fs::write(root.join("block"), format!("{:63}\n", "needle").repeat(256)).unwrap();
+    let full = r#""$@" -rh needle block none 2>&1 | cat"#;
+    // `head` leaves after the first block, before the search comes to the missing paths.
+    fs::write(root.join("more"), format!("{:63}\n", "needle").repeat(300)).unwrap();
+    let gone = r#"
+        rm -rf z; mkdir z; mkfifo z/pipe
+        "$@" -rn needle more z none t other --exclude=other 2>error | { head -5; exec <&-; echo needle >z/pipe; }
+        echo "${PIPESTATUS[0]} $(<error)""#;
     let none = ": 2 grep: none: No such file or directory\n";
-    let ends = [(short, none), (long, "\n141\n"), (order, "needle\n")];
+    let ends = [
+        (short, none),
+        (long, "\n141\n"),
+        (order, "needle\n"),
+        (full, " \n"),
+        (gone, "\n141 grep: none: No such file or directory\n"),
+    ];
     for (script, end) in ends {
         let ask = |grep: &[&OsStr]| {
             let mut cmd = c.command("/bin/bash");
