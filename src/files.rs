@@ -26,15 +26,19 @@ pub fn regular(path: &str) -> Option<File> {
 // A devfs alias can stat as a regular file but opening it shares the caller's offset.
 #[cfg(target_os = "macos")]
 pub(crate) fn on_devfs(meta: &fs::Metadata) -> Option<bool> {
+    Some(meta.dev() == devfs()?)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn devfs() -> Option<u64> {
     static DEVICE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let dev = match DEVICE.get() {
-        Some(&dev) => dev,
+    match DEVICE.get() {
+        Some(&dev) => Some(dev),
         None => {
             let id = fs::metadata("/dev/fd").ok()?.dev();
-            *DEVICE.get_or_init(|| id)
+            Some(*DEVICE.get_or_init(|| id))
         }
-    };
-    Some(meta.dev() == dev)
+    }
 }
 
 pub fn regular_info(path: &str) -> Option<(File, fs::Metadata)> {

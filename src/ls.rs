@@ -261,7 +261,11 @@ impl List {
 
     fn folder(path: &CStr, flags: &Flags) -> Option<Self> {
         // macOS enters the folder. One that may only be read is an error there, even an empty one.
-        look(libc::AT_FDCWD, &join(path.to_bytes(), b"..")?)?;
+        let above = look(libc::AT_FDCWD, &join(path.to_bytes(), b"..")?)?;
+        // /dev/fd shows the files of the process that asks.
+        if above.st_dev as u64 == files::devfs()? {
+            return None;
+        }
         if flags.stats()
             && let Some(list) = Self::bulk(path, flags)
         {
@@ -918,6 +922,11 @@ mod tests {
         }
         // Devices have two numbers in place of a size.
         assert_eq!(both(&["-l", "/dev/null"]).0, None);
+        // This process has other files open than `ls`. One closed meanwhile spoils a single try.
+        symlink("/dev/fd", root.join("fds")).unwrap();
+        for _ in 0..20 {
+            assert!(run(Path::new(""), &[&at("fds/")], true, &mut Vec::new()).is_none());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }
