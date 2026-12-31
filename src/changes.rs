@@ -1,5 +1,8 @@
 //! Read-only summary for an explicitly trusted checkout.
-use crate::session_git::{Git, IGNORE_DIRTY, exclusions};
+use crate::{
+    files::privacy::component,
+    session_git::{Git, IGNORE_DIRTY, exclusions},
+};
 use std::io::{self, BufRead, BufReader, Read};
 
 pub fn summary(root: &str) -> io::Result<String> {
@@ -38,6 +41,25 @@ pub fn summary(root: &str) -> io::Result<String> {
         ],
         true,
     )?;
+    // Git leaves out private names by their letters. A file that macOS opens under other letters
+    // is still in the list, and has a name that is quoted or not ASCII.
+    if !status.is_ascii() || status.contains(&b'"') {
+        let names = capture(
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                IGNORE_DIRTY,
+            ],
+            true,
+        )?;
+        let mut rows = names.split(|&b| b == 0).filter_map(|row| row.get(3..));
+        if rows.any(|path| path.split(|&b| b == b'/').any(component)) {
+            return Err(io::Error::other("a changed file has a private name"));
+        }
+    }
     let empty = status.starts_with(b"# branch.oid (initial)");
     let mut out = String::from_utf8_lossy(&status).into_owned();
     out.push_str("\nRecent commits\n");

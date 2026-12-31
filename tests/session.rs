@@ -145,16 +145,13 @@ fn private_files_stay_closed_under_every_name_that_opens_them() {
     assert_eq!(denied.unwrap().status.code(), Some(2));
 }
 
-/// Git compares letter by letter, so for it this tracked file is not the private one.
-#[test]
-fn a_diff_shows_no_private_file_under_another_name() {
-    let dir = fixture();
-    let root = dir.path();
-    let git = |args: &[&str]| {
+fn git_in(root: &Path) -> impl Fn(&[&str]) -> Vec<u8> {
+    let root = root.to_owned();
+    move |args| {
         let out = Command::new("/usr/bin/git")
-            .current_dir(root)
+            .current_dir(&root)
             .env_clear()
-            .env("HOME", root)
+            .env("HOME", &root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
             .args(args)
@@ -162,7 +159,15 @@ fn a_diff_shows_no_private_file_under_another_name() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         out.stdout
-    };
+    }
+}
+
+/// Git compares letter by letter, so for it this tracked file is not the private one.
+#[test]
+fn a_diff_shows_no_private_file_under_another_name() {
+    let dir = fixture();
+    let root = dir.path();
+    let git = git_in(root);
     let tracked = root.join("credential\u{17f}.json");
     git(&["init", "-q"]);
     fs::write(&tracked, "public\n").unwrap();
@@ -181,6 +186,80 @@ fn a_diff_shows_no_private_file_under_another_name() {
         assert_refused_without_output(rows.as_array().unwrap());
         fs::remove_file(root.join("credentials.json")).unwrap();
         fs::write(&tracked, "public\n").unwrap();
+    }
+}
+
+/// A rename shows lines of the old file, and the change report has a diff of its own.
+#[test]
+fn a_renamed_or_reported_file_with_a_private_name_stays_closed() {
+    let dir = fixture();
+    let root = dir.path();
+    let git = git_in(root);
+    let report = || {
+        Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(root)
+            .env("HOME", root)
+            .arg("changes")
+            .output()
+            .unwrap()
+    };
+    let tracked = "credential\u{17f}.json";
+    let rows = |last: &str| (0..9).map(|n| format!("MARKER {n}\n")).collect::<String>() + last;
+    git(&["init", "-q"]);
+    fs::write(root.join(tracked), rows("")).unwrap();
+    fs::write(root.join("Stra\u{df}e"), "one\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "start"]);
+    fs::write(root.join("Stra\u{df}e"), "two\n").unwrap();
+    let shown = String::from_utf8(report().stdout).unwrap();
+    assert!(shown.contains("+two"), "{shown}");
+    fs::write(root.join(tracked), rows("more\n")).unwrap();
+    for quoted in ["true", "false"] {
+        git(&["config", "core.quotepath", quoted]);
+        for _ in 0..2 {
+            let out = report();
+            assert!(!out.status.success());
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("MARKER"));
+            git(&["add", tracked]);
+        }
+        git(&["reset", "-q"]);
+    }
+    git(&["mv", tracked, "plain.txt"]);
+    git(&["add", "plain.txt"]);
+    let names = git(&["diff", "--cached", "--name-only"]);
+    assert_eq!(names, b"plain.txt\n", "Git did not see a rename");
+    let mut client = Client::new(root, &["--git", "/usr/bin/git"]);
+    let rows = client.read(json!([["git", "diff", "--cached"]]));
+    assert_refused_without_output(rows.as_array().unwrap());
+}
+
+/// Git takes a path rule from the folder that it starts in, and its diff shows all of the repository.
+#[test]
+fn a_worker_below_the_top_shows_no_private_file_beside_it() {
+    let dir = fixture();
+    let root = dir.path();
+    let git = git_in(root);
+    let hidden = [".env", "Keys/a", "other/.env", "src/.env", "src/keys/b"];
+    let open = ["open", "src/open"];
+    let write = |text: &str| {
+        for path in hidden.iter().chain(&open) {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    };
+    git(&["init", "-q"]);
+    write("one\n");
+    git(&["add", "-Af"]);
+    git(&["commit", "-qm", "start"]);
+    write("MARKER\n");
+    for folder in [root.to_owned(), root.join("src")] {
+        let mut client = Client::new(&folder, &["--git", "/usr/bin/git"]);
+        let rows = client.read(json!([["git", "diff"], ["git", "status"]]));
+        let diff = rows[0]["out"].as_str().unwrap();
+        assert_eq!(diff.matches("+MARKER").count(), open.len(), "{diff}");
+        let status = rows[1].to_string().to_lowercase();
+        assert!(status.contains("open") && !status.contains(".env") && !status.contains("keys"));
     }
 }
 

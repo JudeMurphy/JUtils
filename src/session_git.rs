@@ -19,9 +19,10 @@ fn private_patterns() -> impl Iterator<Item = String> {
         .chain(SUFFIX.iter().map(|s| format!("*{s}")))
 }
 
+/// Everywhere in the repository, also above the folder that Git starts in.
 pub(crate) fn exclusions() -> impl Iterator<Item = String> {
     private_patterns().flat_map(|name| {
-        let path = format!(":(exclude,icase,glob)**/{name}");
+        let path = format!(":(top,exclude,icase,glob)**/{name}");
         [format!("{path}/**"), path]
     })
 }
@@ -221,7 +222,8 @@ impl Git {
         if out.is_ascii() && !out.split(|&b| b == b'\n').any(quoted) {
             return Ok(false);
         }
-        let cmd = self.diff(&[options, &["--name-only", "-z"]].concat())?;
+        // A renamed file shows lines of its old name.
+        let cmd = self.diff(&[options, &["--no-renames", "--name-only", "-z"]].concat())?;
         let (exit, names, _) = Self::capture(cmd, Vec::new())?;
         let mut parts = names.split(|&b| b == 0 || b == b'/');
         Ok(!exit.success() || parts.any(component))
