@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::ops::Range;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -34,6 +35,26 @@ unsafe extern "C" {
     fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
     fn tzset();
 }
+
+/// What sorting needs of a plain file, and below everything that a long list shows.
+const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
+    | libc::ATTR_CMN_NAME
+    | libc::ATTR_CMN_OBJTYPE
+    | libc::ATTR_CMN_MODTIME;
+const LONG: u32 = COMMON
+    | libc::ATTR_CMN_OWNERID
+    | libc::ATTR_CMN_GRPID
+    | libc::ATTR_CMN_ACCESSMASK
+    | libc::ATTR_CMN_FLAGS;
+const SIZES: u32 =
+    libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
+/// `ATTR_CMN_ERROR`: an entry whose values cannot be read says so in front of its name.
+const ERROR: u32 = 0x2000_0000;
+/// `ATTR_CMNEXT_EXT_FLAGS` and its `EF_NO_XATTRS`: certainly no extended attributes.
+const MORE: u32 = 0x200;
+const NO_ATTRIBUTES: u64 = 0x2;
+/// Compressed files and files that are not on this disk have their own rules for sizes.
+const SPECIAL: u32 = libc::UF_COMPRESSED | 0x4000_0000;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Sort {
@@ -86,6 +107,14 @@ impl Flags {
         Some((flags, args.len()))
     }
 
+    /// The sets of values that `List::bulk` gets for a plain file without an access list.
+    fn sets(&self) -> [u32; 5] {
+        match self.long {
+            true => [LONG, 0, 0, SIZES, MORE],
+            false => [COMMON, 0, 0, libc::ATTR_FILE_DATALENGTH, 0],
+        }
+    }
+
     fn stats(&self) -> bool {
         self.long || self.sort != Sort::Name
     }
@@ -97,6 +126,8 @@ struct List {
     text: Vec<u8>,
     names: Vec<Range<usize>>,
     stats: Vec<libc::stat>,
+    /// Known to have neither extended attributes nor an access list.
+    bare: Vec<bool>,
 }
 
 impl List {
@@ -105,6 +136,7 @@ impl List {
     }
 
     fn add(&mut self, name: &[u8], stat: Option<libc::stat>) {
+        self.bare.push(false);
         let start = self.text.len();
         self.text.extend_from_slice(name);
         self.names.push(start..self.text.len());
@@ -112,9 +144,121 @@ impl List {
         self.stats.extend(stat);
     }
 
+    /// One question for many names in place of three for each. Only for APFS, whose values are
+    /// known to be the ones of `lstat`. `None` leaves the folder to the usual calls.
+    fn bulk(path: &CStr, flags: &Flags) -> Option<Self> {
+        let mut list = Self::default();
+        let mode = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: the path is terminated, and nobody else owns the new descriptor.
+        let folder = unsafe {
+            let folder = libc::open(path.as_ptr(), mode);
+            (folder >= 0).then(|| OwnedFd::from_raw_fd(folder))?
+        };
+        let at = folder.as_raw_fd();
+        // SAFETY: success fills the structure, and the name of the file system is terminated.
+        let known = unsafe {
+            let mut disk: libc::statfs = std::mem::zeroed();
+            libc::fstatfs(at, &mut disk) == 0
+                && CStr::from_ptr(disk.f_fstypename.as_ptr()) == c"apfs"
+                && disk.f_flags & libc::MNT_IGNORE_OWNERSHIP as u32 == 0
+        };
+        if !known {
+            return None;
+        }
+        if flags.dots {
+            for name in [c".", c".."] {
+                list.add(name.to_bytes(), Some(look(at, name)?));
+            }
+        }
+        let [common, _, _, file, more] = flags.sets();
+        let access = if flags.long {
+            libc::ATTR_CMN_EXTENDED_SECURITY
+        } else {
+            0
+        };
+        let mut wanted = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: common | access | ERROR,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: file,
+            forkattr: more,
+        };
+        let mut room = [0u64; 4096];
+        loop {
+            // SAFETY: the list and the buffer live through the call, and the size is that of the buffer.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    at,
+                    (&raw mut wanted).cast(),
+                    room.as_mut_ptr().cast(),
+                    size_of_val(&room),
+                    libc::FSOPT_ATTR_CMN_EXTENDED.into(),
+                )
+            };
+            if count <= 0 {
+                return (count == 0).then_some(list);
+            }
+            // SAFETY: the same memory as bytes, all of it written before.
+            let mut rest = unsafe {
+                std::slice::from_raw_parts(room.as_ptr().cast::<u8>(), size_of_val(&room))
+            };
+            for _ in 0..count {
+                let size = u32::from_ne_bytes(rest.get(..4)?.try_into().ok()?);
+                let (row, next) = rest.split_at_checked(size as usize)?;
+                rest = next;
+                list.row(row, at, flags)?;
+            }
+        }
+    }
+
+    /// One answer of `getattrlistbulk`: its size, the sets of values that it has, the values in the
+    /// order of their bits, and the name.
+    fn row(&mut self, row: &[u8], at: libc::c_int, flags: &Flags) -> Option<()> {
+        let word = |i: usize| Some(u32::from_ne_bytes(row.get(i..i + 4)?.try_into().ok()?));
+        let long = |i: usize| Some(i64::from_ne_bytes(row.get(i..i + 8)?.try_into().ok()?));
+        if word(4)? & (libc::ATTR_CMN_NAME | ERROR) != libc::ATTR_CMN_NAME {
+            return None;
+        }
+        let start = 24 + word(24)? as usize;
+        let name = CStr::from_bytes_with_nul(row.get(start..start + word(28)? as usize)?).ok()?;
+        if name.to_bytes().starts_with(b".") && !(flags.dots || flags.hidden) {
+            return Some(());
+        }
+        // A folder, a link or a file with an access list has other sets.
+        let sets = flags.sets();
+        let whole = (0..5).all(|i| word(4 + 4 * i) == Some(sets[i]));
+        // VREG
+        if !whole || word(32)? != 1 || flags.long && word(64)? & SPECIAL != 0 {
+            self.add(name.to_bytes(), Some(look(at, name)?));
+            return Some(());
+        }
+        // SAFETY: zeros are a valid value.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        (stat.st_mtime, stat.st_mtime_nsec) = (long(36)?, long(44)?);
+        if !flags.long {
+            stat.st_size = long(52)?;
+            self.add(name.to_bytes(), Some(stat));
+            return Some(());
+        }
+        (stat.st_uid, stat.st_gid) = (word(52)?, word(56)?);
+        stat.st_mode = libc::S_IFREG | (word(60)? & 0o7777) as libc::mode_t;
+        stat.st_nlink = word(68)?.try_into().ok()?;
+        (stat.st_blocks, stat.st_size) = (long(72)? / 512, long(80)?);
+        self.add(name.to_bytes(), Some(stat));
+        *self.bare.last_mut()? = long(88)? as u64 & NO_ATTRIBUTES != 0;
+        Some(())
+    }
+
     fn folder(path: &CStr, flags: &Flags) -> Option<Self> {
         // macOS enters the folder. One that may only be read is an error there, even an empty one.
         look(libc::AT_FDCWD, &join(path.to_bytes(), b"..")?)?;
+        if flags.stats()
+            && let Some(list) = Self::bulk(path, flags)
+        {
+            return Some(list);
+        }
         let mut list = Self::default();
         // SAFETY: the path is terminated. The stream belongs to this function until
         // closedir, and an entry is used only until the next readdir.
@@ -354,7 +498,7 @@ impl Writer<'_> {
             let name = list.name(i);
             let path = join(folder, name)?;
             self.out.extend_from_slice(&mode(stat)?);
-            self.out.push(mark(&path));
+            self.out.push(if list.bare[i] { b' ' } else { mark(&path) });
             write!(self.out, " {:links$} ", stat.st_nlink).ok()?;
             for (group, id, width) in [(false, stat.st_uid, user), (true, stat.st_gid, group)] {
                 let owner = self.owners.name(group, id);
@@ -540,6 +684,66 @@ mod tests {
             .output()
             .unwrap();
         (own, (mac.status.code().unwrap() as u8, mac.stdout))
+    }
+
+    #[test]
+    fn one_question_for_a_folder_has_the_values_of_lstat() {
+        let own = std::env::temp_dir().join(format!("jutils-ls-all-{}", std::process::id()));
+        // Other tests change the temporary folder, and `..` is in the list.
+        let root = &own.join("all");
+        fs::create_dir_all(root).unwrap();
+        let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        // Long names, so that the system needs several answers.
+        for i in 0..600 {
+            fs::write(at(&format!("{i:0200}")), vec![b'x'; i * 9]).unwrap();
+        }
+        fs::write(at("plain"), "text\n".repeat(20_000)).unwrap();
+        fs::hard_link(at("plain"), at("second name")).unwrap();
+        File::create(at("holes")).unwrap().set_len(1 << 24).unwrap();
+        fs::write(at("two parts"), "data").unwrap();
+        fs::write(at("two parts/..namedfork/rsrc"), vec![b'r'; 70_000]).unwrap();
+        fs::write(at("\u{e9} set"), "").unwrap();
+        fs::set_permissions(at("\u{e9} set"), Permissions::from_mode(0o6711)).unwrap();
+        fs::create_dir(at("folder")).unwrap();
+        symlink("nowhere", at("link")).unwrap();
+        for command in [
+            &["/usr/bin/mkfifo", &at("pipe")][..],
+            &["/usr/bin/xattr", "-w", "k", "v", &at("holes")],
+            &["/bin/chmod", "+a", "staff allow read", &at("second name")],
+            &[
+                "/usr/bin/ditto",
+                "--hfsCompression",
+                &at("plain"),
+                &at("packed"),
+            ],
+        ] {
+            let done = Command::new(command[0]).args(&command[1..]).status();
+            assert!(done.unwrap().success(), "{command:?}");
+        }
+        let path = CString::new(root.as_os_str().as_bytes()).unwrap();
+        for option in ["-la", "-at"] {
+            let flags = Flags::read(&[option]).unwrap().0;
+            let list = List::folder(&path, &flags).unwrap();
+            assert_eq!(list.names.len(), 600 + 11);
+            let values = |s: &libc::stat| {
+                let rest = (s.st_mode, s.st_nlink, s.st_uid, s.st_gid, s.st_blocks);
+                let sorting = (s.st_size, s.st_mtime, s.st_mtime_nsec);
+                (sorting, flags.long.then_some(rest))
+            };
+            for i in 0..list.names.len() {
+                let file = join(path.to_bytes(), list.name(i)).unwrap();
+                let usual = look(libc::AT_FDCWD, &file).unwrap();
+                assert_eq!(values(&list.stats[i]), values(&usual), "{file:?}");
+                assert!(!list.bare[i] || mark(&file) == b' ', "{file:?}");
+            }
+            // Only the one question knows this, and only on APFS.
+            let bare = list.bare.iter().filter(|&&bare| bare).count();
+            assert_eq!(bare >= 600, flags.long);
+        }
+        let long = ["-la", &at("")];
+        let (answer, mac) = both(&long);
+        assert_eq!(answer, (!crate::EMBEDDED).then_some(mac));
+        fs::remove_dir_all(own).unwrap();
     }
 
     #[test]
