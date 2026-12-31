@@ -345,6 +345,7 @@ impl<'a> Judge<'a> {
             return Some(select(&|rows| matcher.find(rows)));
         }
         let exact = self.exact()?;
+        let unclear = Cell::new(false);
         let find = |rows: &[u8]| {
             let mut look = Look::from(0);
             while let Some(piece) = look.next(rows) {
@@ -357,15 +358,23 @@ impl<'a> Judge<'a> {
                     continue;
                 };
                 let end = memchr(b'\n', &piece[start..]).map_or(piece.len(), |i| start + i);
+                // Behind stray bytes at the start of a line the engine sees the line end before
+                // them. ripgrep looks at such a line alone for some patterns and not for others.
+                let stray = start > 0 && piece.get(start).is_some_and(|b| b & 0xc0 == 0x80);
                 // A match that goes on in the next line does not count.
-                if hit.end <= end || exact.is_match(&piece[start..end]) {
+                if hit.end <= end && !stray || exact.is_match(&piece[start..end]) {
                     return Some(look.at + start);
+                }
+                if hit.end <= end {
+                    unclear.set(true);
+                    return None;
                 }
                 look = Look::from(look.at + end + 1);
             }
             None
         };
-        Some(select(&find))
+        let chosen = select(&find);
+        (!unclear.get()).then_some(chosen)
     }
 }
 
@@ -464,6 +473,21 @@ fn a_line_matches_as_if_it_were_alone() {
             let found = judge.lines(&rows, false, usize::MAX);
             assert_eq!(found, Some(want), "{pattern} {rows:?}");
         }
+    }
+}
+
+#[test]
+fn a_word_behind_stray_bytes_at_the_start_of_a_line_is_left_to_ripgrep() {
+    for (pattern, rows, want) in [
+        ("error", &b"x\n\xa9error\n"[..], None),
+        ("error", b"x\n\xa9 error\n", Some(vec![(2, 9)])),
+        ("error", b"\xa9error\nerror\n", Some(vec![(7, 12)])),
+        ("error", b"x\n\xc3\xa9error\n", Some(vec![])),
+    ] {
+        let ask = Ask::new(&["--no-config", "-w", pattern, "file"]).unwrap();
+        let judge = Judge::new(&ask).unwrap();
+        assert_eq!(judge.lines(rows, false, usize::MAX), want, "{rows:?}");
+        assert_eq!(judge.count(rows, true).is_none(), want.is_none());
     }
 }
 

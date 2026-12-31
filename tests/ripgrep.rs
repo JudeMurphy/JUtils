@@ -476,6 +476,35 @@ fn large_files_answer_like_ripgrep() {
     }
 }
 
+/// ripgrep looks at a line alone for some patterns. The line end before stray bytes must not count.
+#[test]
+fn lines_that_start_with_stray_bytes_answer_like_ripgrep() {
+    let Some(rg) = ripgrep() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        &b"x\n\xa9error\n"[..],
+        b"\xa9error\nx\n\xa9\xa9error x\nerror\n",
+        b"x\n\xa9\n\xa9 \xe9error\n",
+    ] {
+        fs::write(dir.path().join("in"), text).unwrap();
+        for pattern in ["error", "err.r", "\\w+", "\\Berror", "\\B.", "\\b."] {
+            for options in ["-n", "-nw", "-cv", "-cvw", "-lw"] {
+                let answer = |program: &str, first: &[&str]| {
+                    let mut cmd = Command::new(program);
+                    cmd.args(first).args([options, pattern, "in"]);
+                    let got = cmd.current_dir(&dir).stdin(Stdio::null()).output().unwrap();
+                    (got.status.code(), got.stdout)
+                };
+                assert_eq!(
+                    answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]),
+                    answer(&rg, &["--no-config"]),
+                    "{options} {pattern} {text:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Rare ways in which macOS grep reads letters and broken text.
 #[test]
 fn recursive_searches_fold_and_color_like_macos_grep() {
