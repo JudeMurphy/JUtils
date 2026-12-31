@@ -1178,7 +1178,7 @@ pub(crate) fn run_in(
     let current = match shell {
         _ if folders.is_empty() => PathBuf::new(),
         Some(shell) => std::fs::canonicalize(shell.cwd).ok()?,
-        None => std::env::current_dir().ok()?,
+        None => crate::paths::current_dir().ok()?,
     };
     let target = match shell {
         Some(shell) => shell.target,

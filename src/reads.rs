@@ -47,6 +47,7 @@ mod tree;
 use filters::Buffer;
 pub use filters::run as filter;
 pub use folders::last_piece;
+pub use paths::current_dir;
 use std::{fs, io, path::Path};
 
 /// Let the shell defer explicit native commands before opening a private input.

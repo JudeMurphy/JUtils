@@ -504,6 +504,31 @@ fn ripgrep_answers_files_and_folders_without_ripgrep() {
     );
 }
 
+/// The kernel's path of the present folder counts only while it leads back there. It also has one
+/// for a folder that is gone.
+#[test]
+fn pwd_names_the_folder_that_getcwd_finds() {
+    for setup in [
+        "mkdir real; ln -s real link; cd link",
+        "mkdir Case; cd cASE",
+        "mkdir 'caf\u{e9}'; cd 'cafe\u{301}'",
+        "mkdir -p a/b; cd a/b; mv ../../a ../../c",
+        "mkdir -p a/b; cd a/b; chmod 100 . ..",
+        "mkdir a; cd a; rmdir ../a",
+        "mkdir a; cd a; rmdir ../a; mkdir ../a",
+    ] {
+        let c = Case::new();
+        let code = format!(
+            "{setup}; \"$0\" pwd -P; echo $?; echo =; /bin/pwd -P; echo $?
+            chmod 700 . .. 2>/dev/null"
+        );
+        let output = run(c.command("/bin/sh").args(["-c", &code]).arg(&c.bin));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (ours, original) = text.split_once("=\n").unwrap();
+        assert_eq!(ours, original, "{setup}");
+    }
+}
+
 #[test]
 fn traversal_paths() {
     let c = Case::new();
