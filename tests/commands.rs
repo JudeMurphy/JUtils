@@ -1656,6 +1656,19 @@ fn a_closed_pipe_is_an_error_where_the_signal_is_off() {
     let run = |program: &str, first: &[&str], args: &[&str], how: &'static str| {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
+        // A program that another test starts right now can have a copy of the reader.
+        let mut end = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&writer),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let start = std::time::Instant::now();
+        while end.revents & libc::POLLHUP == 0 {
+            assert!(start.elapsed().as_secs() < 10, "somebody reads");
+            // SAFETY: `end` is one valid entry.
+            assert!(unsafe { libc::poll(&mut end, 1, 1000) } > 0);
+            std::thread::yield_now();
+        }
         let mut cmd = Command::new(program);
         cmd.args(first).args(args).current_dir(dir.path());
         cmd.env_clear().env("LC_ALL", "C").stdout(writer);
