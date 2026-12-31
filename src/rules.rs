@@ -23,7 +23,20 @@ enum Token {
     Before,
     /// `/**` at the end.
     Behind,
-    Class(bool, Vec<(u8, u8)>),
+    /// ASCII characters as bits. With `true` it stands for all others.
+    Class(bool, u128),
+}
+
+impl Token {
+    /// Whether this stands for one byte, and for this one.
+    fn takes(&self, b: u8) -> bool {
+        match *self {
+            Self::Byte(want) => b == want,
+            Self::Class(not, set) => (b.is_ascii() && set >> b & 1 == 1) != not,
+            Self::Any => b != b'/',
+            Self::Star | Self::Before | Self::Behind => false,
+        }
+    }
 }
 
 /// The alternatives of all braces, written out.
@@ -96,7 +109,7 @@ fn tokens(text: &[u8]) -> Option<Vec<Token>> {
             b'[' => {
                 let not = matches!(text.get(i), Some(b'!' | b'^'));
                 i += usize::from(not);
-                let mut set = Vec::new();
+                let mut set = 0;
                 let start = i;
                 loop {
                     let low = *text.get(i)?;
@@ -112,7 +125,7 @@ fn tokens(text: &[u8]) -> Option<Vec<Token>> {
                     if low > high || !low.is_ascii() || !high.is_ascii() || low == b'\\' {
                         return None;
                     }
-                    set.push((low, high));
+                    set |= u128::MAX >> (127 - (high - low)) << low;
                 }
                 Token::Class(not, set)
             }
@@ -122,25 +135,88 @@ fn tokens(text: &[u8]) -> Option<Vec<Token>> {
             }
             _ => Token::Byte(b),
         };
-        out.push(token);
+        // Several stars in a row are one.
+        if token != Token::Star || out.last() != Some(&token) {
+            out.push(token);
+        }
     }
     // One bit for each token, one for the end and one for a `**/` in front.
     (out.len() < 127).then_some(out)
 }
 
-fn within(set: &[(u8, u8)], b: u8) -> bool {
-    set.iter().any(|&(low, high)| low <= b && b <= high)
-}
-
 /// Has each token its byte?
 fn same(tokens: &[Token], text: &[u8]) -> bool {
-    let fits = |(token, &b): (&Token, &u8)| match token {
-        Token::Byte(want) => b == *want,
-        Token::Class(not, set) => within(set, b) != *not,
-        Token::Any => b != b'/',
-        _ => false,
-    };
-    tokens.len() == text.len() && tokens.iter().zip(text).all(fits)
+    tokens.len() == text.len() && tokens.iter().zip(text).all(|(token, &b)| token.takes(b))
+}
+
+/// A glob with several stars or a `**` form. All ways through it are followed at once: bit i says
+/// that the text so far fits the first i tokens. So a byte costs the same with any glob.
+#[derive(Debug)]
+struct Ways {
+    /// The tokens that stand for this byte.
+    takes: Box<[u128; 256]>,
+    star: u128,
+    before: u128,
+    behind: u128,
+    end: u128,
+}
+
+impl Ways {
+    fn new(glob: &[Token]) -> Self {
+        let mut ways = Self {
+            takes: Box::new([0; 256]),
+            star: 0,
+            before: 0,
+            behind: 0,
+            end: 1 << glob.len(),
+        };
+        for (i, token) in glob.iter().enumerate() {
+            let place = match token {
+                Token::Star => &mut ways.star,
+                Token::Before => &mut ways.before,
+                Token::Behind => &mut ways.behind,
+                Token::Byte(b) => &mut ways.takes[usize::from(*b)],
+                Token::Any | Token::Class(..) => {
+                    for b in (0..=255).filter(|&b| token.takes(b)) {
+                        ways.takes[usize::from(b)] |= 1 << i;
+                    }
+                    continue;
+                }
+            };
+            *place |= 1 << i;
+        }
+        ways
+    }
+
+    fn fit(&self, text: &[u8]) -> bool {
+        let mut start = true;
+        let mut now = self.skip(1, start);
+        for &b in text {
+            start = b == b'/';
+            if start && now & self.behind != 0 {
+                return true;
+            }
+            let stay = if start { self.before } else { self.before | self.star };
+            now = now & stay | (now & self.takes[usize::from(b)]) << 1;
+            if now == 0 {
+                return false;
+            }
+            now = self.skip(now, start);
+        }
+        now & self.end != 0
+    }
+
+    /// A star can be empty, `**/` ends only where a name starts.
+    fn skip(&self, mut now: u128, start: bool) -> u128 {
+        let empty = if start { self.before | self.star } else { self.star };
+        loop {
+            let more = now | (now & empty) << 1;
+            if more == now {
+                return now;
+            }
+            now = more;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -148,7 +224,7 @@ enum Glob {
     Plain(Vec<Token>),
     /// What is in front of the only star and what is behind it.
     Star(Vec<Token>, Vec<Token>),
-    Other(Vec<Token>),
+    Other(Ways),
 }
 
 impl Glob {
@@ -162,7 +238,7 @@ impl Glob {
                 all.pop();
                 Self::Star(all, tail)
             }
-            _ => Self::Other(all),
+            _ => Self::Other(Ways::new(&all)),
         }
     }
 
@@ -178,68 +254,19 @@ impl Glob {
                         && !text[head.len()..end].contains(&b'/')
                 })
             }
-            Self::Other(all) => follow(all, text),
+            Self::Other(ways) => ways.fit(text),
         }
     }
 
-    /// Steps for one path at most.
+    /// Steps for one path, about a nanosecond each.
     fn work(&self) -> usize {
-        let steps = |tokens: &[Token]| {
-            let step = |token: &Token| match token {
-                Token::Class(_, set) => set.len(),
-                _ => 1,
-            };
-            tokens.iter().map(step).sum::<usize>()
-        };
         1 + match self {
-            Self::Plain(all) => steps(all),
-            Self::Star(head, tail) => steps(head) + steps(tail),
-            // Every byte of a path can meet all of them.
-            Self::Other(all) => 64 * steps(all),
+            Self::Plain(all) => all.len(),
+            Self::Star(head, tail) => head.len() + tail.len(),
+            // Four for each byte of a path of 64.
+            Self::Other(_) => 256,
         }
     }
-}
-
-/// Follows every way through the glob at once, so many stars cost no more time than one.
-fn follow(glob: &[Token], text: &[u8]) -> bool {
-    // Bit i: the text so far fits the first i tokens.
-    let mut now = 1u128;
-    let mut start = true;
-    for at in 0..=text.len() {
-        let byte = text.get(at).copied();
-        let mut next = 0;
-        while now != 0 {
-            let i = now.trailing_zeros() as usize;
-            now &= now - 1;
-            let Some(token) = glob.get(i) else {
-                if byte.is_none() {
-                    return true;
-                }
-                continue;
-            };
-            // A star can be empty, `**/` ends only where a name starts.
-            if *token == Token::Star || *token == Token::Before && start {
-                now |= 1 << (i + 1);
-            }
-            let Some(b) = byte else { continue };
-            let (stays, goes) = match token {
-                Token::Star => (b != b'/', false),
-                Token::Before => (true, false),
-                Token::Behind if b == b'/' => return true,
-                Token::Behind => (false, false),
-                Token::Any => (false, b != b'/'),
-                Token::Byte(want) => (false, b == *want),
-                Token::Class(not, set) => (false, within(set, b) != *not),
-            };
-            next |= u128::from(stays) << i | u128::from(goes) << (i + 1);
-        }
-        now = next;
-        if now == 0 {
-            return false;
-        }
-        start = byte == Some(b'/');
-    }
-    false
 }
 
 #[derive(Debug)]
@@ -262,6 +289,8 @@ pub(crate) struct Rules {
     names: HashMap<Vec<u8>, Last>,
     ends: HashMap<Vec<u8>, Last>,
     others: Vec<usize>,
+    /// Steps for one path at most. ripgrep joins all rules of a file to one search.
+    work: usize,
 }
 
 impl Rules {
@@ -318,27 +347,27 @@ impl Rules {
             }
         }
         // `[!x]` can be a slash too, then the folders above count.
-        let slash =
-            |token: &Token| matches!(token, Token::Class(not, set) if within(set, b'/') != *not);
+        let slash = |token: &Token| matches!(token, Token::Class(..)) && token.takes(b'/');
         if name && globs.iter().flatten().any(slash) {
             name = false;
             for glob in &mut globs {
                 glob.insert(0, Token::Before);
             }
         }
+        let globs: Vec<_> = globs.into_iter().map(Glob::new).collect();
+        if index == 0 {
+            self.work = 64;
+        }
+        if self.others.last() == Some(&index) {
+            self.work += globs.iter().map(Glob::work).sum::<usize>();
+        }
         self.rules.push(Rule {
-            globs: globs.into_iter().map(Glob::new).collect(),
+            globs,
             name,
             folder,
             skip,
         });
         Some(())
-    }
-
-    /// What each path costs here. ripgrep joins all rules of a file to one search.
-    fn work(&self) -> usize {
-        let globs = self.others.iter().flat_map(|&i| &self.rules[i].globs);
-        64 * usize::from(!self.rules.is_empty()) + globs.map(Glob::work).sum::<usize>()
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -353,8 +382,11 @@ impl Rules {
         let mut rules = Self::default();
         for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
             rules.add(line)?;
+            if rules.work > MOST {
+                return None;
+            }
         }
-        (rules.work() <= MOST).then_some(rules)
+        Some(rules)
     }
 
     /// `path` is relative to the place of the rules. True leaves it out, false takes it.
@@ -459,7 +491,7 @@ impl Level {
         }
         let any = repository || above.as_ref().is_some_and(|above| above.any);
         let mut work = above.as_ref().map_or(0, |above| above.work);
-        work += files.iter().map(Rules::work).sum::<usize>();
+        work += files.iter().map(|rules| rules.work).sum::<usize>();
         (work <= MOST).then(|| {
             Arc::new(Self {
                 above,
@@ -615,16 +647,37 @@ fn globs_fit_whole_paths_at_their_edges() {
         ("a/**", "a/b/c", true),
         ("[!a]", "/", true),
         ("[!a]", "", false),
-        ("[a-c]x", "bx", true),
+        ("[a-c]x", "cx", true),
+        ("[a-c]x", "dx", false),
+        ("[!\0-~]", "\u{7f}", true),
+        ("a***b", "a.b", true),
         (&long, &long, true),
         (&long, &long[1..], false),
     ] {
         let tokens = tokens(glob.as_bytes()).unwrap();
-        assert_eq!(follow(&tokens, path.as_bytes()), want, "{glob} {path}");
+        assert_eq!(Ways::new(&tokens).fit(path.as_bytes()), want, "{glob} {path}");
         let glob = Glob::new(tokens);
         assert_eq!(glob.fits(path.as_bytes()), want, "{glob:?} {path}");
     }
-    // Both ways to look at a glob with one star or none give the same answer.
+    /// What a glob means, one way after the other.
+    fn slow(glob: &[Token], text: &[u8], start: bool) -> bool {
+        let Some((token, rest)) = glob.split_first() else {
+            return text.is_empty();
+        };
+        let next = text.split_first();
+        match token {
+            Token::Star => {
+                slow(rest, text, start)
+                    || next.is_some_and(|(&b, text)| b != b'/' && slow(glob, text, false))
+            }
+            Token::Before => {
+                start && slow(rest, text, start)
+                    || next.is_some_and(|(&b, text)| slow(glob, text, b == b'/'))
+            }
+            Token::Behind => text.first() == Some(&b'/'),
+            one => next.is_some_and(|(&b, text)| one.takes(b) && slow(rest, text, b == b'/')),
+        }
+    }
     let mut seed = 7u64;
     let mut random = |n: usize| {
         seed ^= seed << 13;
@@ -632,22 +685,21 @@ fn globs_fit_whole_paths_at_their_edges() {
         seed ^= seed << 17;
         seed as usize % n
     };
-    let (mut yes, mut no) = (0, 0);
+    let mut seen = [[0; 2]; 2];
     for _ in 0..20_000 {
-        let parts = ["a", "b", "/", "?", "*", "[ab]", "[!a]"];
-        let glob: String = (0..random(6)).map(|_| parts[random(7)]).collect();
+        let parts = ["a", "b", "/", "?", "*", "[ab]", "[!a]", "**/", "/**", "[+-.b-z]"];
+        let glob: String = (0..random(7)).map(|_| parts[random(10)]).collect();
         let text: Vec<u8> = (0..random(7)).map(|_| b"ab/"[random(3)]).collect();
         let Some(tokens) = tokens(glob.as_bytes()) else {
             continue;
         };
-        let want = follow(&tokens, &text);
+        let want = slow(&tokens, &text, true);
+        assert_eq!(Ways::new(&tokens).fit(&text), want, "{glob} {text:?}");
         let own = Glob::new(tokens);
         assert_eq!(own.fits(&text), want, "{glob} {text:?}");
-        if !matches!(own, Glob::Other(_)) {
-            (yes, no) = (yes + usize::from(want), no + usize::from(!want));
-        }
+        seen[usize::from(matches!(own, Glob::Other(_)))][usize::from(want)] += 1;
     }
-    assert!(yes > 1000 && no > 1000, "{yes} {no}");
+    assert!(seen.as_flattened().iter().all(|&n| n > 500), "{seen:?}");
     // Longer globs are left to ripgrep.
     assert_eq!(tokens(&[b'a'; 127]), None);
     assert_eq!(tokens(&[b'?'; 100_000]), None);
@@ -665,9 +717,7 @@ fn an_ignore_file_that_would_slow_down_every_path_is_left_to_ripgrep() {
         // Letters behind a star count, for all of them can fit to the last one.
         (format!("*{}bc\n", "a".repeat(119)).repeat(250), true),
         (format!("*{}bc\n", "a".repeat(119)).repeat(270), false),
-        // Each part of a class is a step of its own.
-        (format!("[{}]x\n", "a-c".repeat(100)).repeat(300), true),
-        (format!("[{}]x\n", "a-c".repeat(100)).repeat(320), false),
+        (format!("[{}]x\n", "a-c".repeat(100)).repeat(320), true),
         ("*.a\nb\n".repeat(5000), true),
         ("#".repeat(LARGEST as usize), false),
     ] {
