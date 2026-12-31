@@ -165,7 +165,7 @@ The [Git adapter](../src/session_git.rs) launches Git with optional locks, termi
 | `git diff` or `git diff --cached` | No pager, external diff, textconv or color. |
 | `git impact DIR [QUERY [full]]` | Combine fresh changes against `HEAD` and non-ignored untracked paths with syntax and test candidates. Pass an empty query to request full impact alone. |
 | `git sizes NAME...` | One `git cat-file --batch-check` for up to 62 names. |
-| `git objects NAME...` | One `git cat-file --batch` including Git's headers, sizes and object bytes. |
+| `git objects NAME...` | One `git cat-file --batch` including Git's headers, sizes and object bytes. A private file is refused by its path, not by its object id: `HEAD:` lists the ids of a folder. |
 
 Run `jutils impact --root src --git /usr/bin/git` for a trusted checkout with a commit. `changes` records paths and change kinds. Ranges refer to the working copy. A deletion anchors to adjacent lines, `[0,0]` marks a removed file and empty ranges select a whole file. Renames appear as deletion and addition. Inspect `git_stderr` for warnings. Git and file reads can race with edits. Inspect the actual diff before acting. A missing `HEAD`, unresolved merge, malformed patch or excessive output requires separate Git inspection.
 

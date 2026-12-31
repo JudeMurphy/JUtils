@@ -253,8 +253,21 @@ fn a_worker_below_the_top_shows_no_private_file_beside_it() {
     git(&["add", "-Af"]);
     git(&["commit", "-qm", "start"]);
     write("MARKER\n");
-    for folder in [root.to_owned(), root.join("src")] {
-        let mut client = Client::new(&folder, &["--git", "/usr/bin/git"]);
+    // This variable takes the meaning out of the rules, so Git may not see it.
+    let literal = |cmd: &mut Command| {
+        cmd.env("GIT_LITERAL_PATHSPECS", "1");
+    };
+    let mut report = Command::new(env!("CARGO_BIN_EXE_jutils"));
+    literal(&mut report);
+    let report = report.current_dir(root).env("HOME", root).arg("changes");
+    let shown = String::from_utf8(report.output().unwrap().stdout).unwrap();
+    assert_eq!(shown.matches("+MARKER").count(), open.len(), "{shown}");
+    for (folder, odd) in [(root.to_owned(), false), (root.join("src"), true)] {
+        let mut cmd = agent();
+        if odd {
+            literal(&mut cmd);
+        }
+        let mut client = Client::launch(cmd, &folder, &["--git", "/usr/bin/git"]);
         let rows = client.read(json!([["git", "diff"], ["git", "status"]]));
         let diff = rows[0]["out"].as_str().unwrap();
         assert_eq!(diff.matches("+MARKER").count(), open.len(), "{diff}");
