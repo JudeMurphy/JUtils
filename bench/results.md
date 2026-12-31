@@ -156,6 +156,22 @@ There were 25 pairs with 1 agent, 11 to 21 with 10 and 7 with 30, in one random 
 
 The slower case lost 9 of 11 pairs. We ran it again on a calmer Mac, 42 pairs with 4 programs and 21 with 2. It was about 8% slower and opened 65 to 68% of all files instead of 70 or 71%. We did not find the cause. Part of it can be the comparison: the older build was the installed file, and on this Mac a copy starts 5 to 10% slower. With nothing beside it ten agents took 377 ms instead of 456 in 11 of 11 pairs, and a third of the processor time.
 
+Since `9a36df9` a search goes on without turns after three slow ones in a row, or one that took four times as long. This is `9363474` → `10d22f1` on December 31, 2026, with plain ripgrep searches running beside it all the time. `rg` searches 4,497 source files and `grep -r` a folder below them with 1,471.
+
+| Search, ripgrep loops beside it | Agents | Milliseconds | Rounds won |
+|---|---:|---:|---:|
+| `rg -n`, 4 | 10 | 6,662 → **4,010**, ripgrep 2,947 | 7 of 7 |
+| `rg -n`, 4 | 30 | 9,893 → **8,058**, ripgrep 6,715 | 5 of 5 |
+| `rg -n`, none | 10 | 2,319 → 1,710, tie, ripgrep 2,148 | 6 of 11 |
+| `rg -n`, none | 30 | 1,583 → 1,578, tie, ripgrep 5,962 | 5 of 7 |
+| `grep -rn --include='*.ts'`, 4 | 30 | 3,408 → **2,612** | 14 of 15 |
+| `grep -rln`, 4 | 30 | 3,632 → **3,289** | 14 of 15 |
+| `grep -rnC2`, 4 | 30 | 3,660 → **3,077** | 13 of 15 |
+| `grep -rn --include='*.ts'`, 1 | 30 | 1,289 → 1,691, slower | 2 of 21 |
+| `grep -rn --include='*.ts'`, none | 30 | 351 → 351, tie | 14 of 25 |
+
+ripgrep itself is still ahead beside its own kind. The slower row lost 2 to 13% in three later runs, with 4 of 11, 6 of 15 and 9 of 21 rounds won. With one or no ripgrep loop beside them, `grep -rln` and `grep -rnC2` had no clear winner.
+
 `grep -rni` no longer leaves files with letters other than ASCII to macOS grep. In one source folder it went from 495 to 16.0 ms alone, from 917 to 244 ms with 10 agents and from 1,928 to 784 ms with 30. ripgrep took 30.3, 434 and 1,303 ms. These 31, 15 and 9 rounds compare the builds just before and after that change. Five other forms of `grep -r` showed no difference.
 
 ### Several words in a large log
@@ -194,6 +210,40 @@ JUtils answers `git status` and `git diff --stat` in [an ordinary checkout](../d
 JUtils `84f1687` was ahead in every round, 21 with 1 agent and 11 with 10 and 30. `diff --stat` was slower than Git on a file of 60,000 lines that had nearly all changed, 181 ms against 143 ms.
 
 JUtils reads the history itself, too. In the JUtils checkout `git log --oneline -5` took 2.1 ms with 1 agent, 4.6 ms with 10 and 25.3 ms with 30. Homebrew Git took 6.7, 11.3 and 34.0 ms. `git log --oneline -100` took 5.3, 17.4 and 150 ms against 11.1, 25.8 and 157 ms, a tie with 30. These are medians of 31, 21 and 15 rounds.
+
+### More Git questions without Git
+
+`status -sb`, `diff` in its usual forms and `git grep` over the working tree are answered here, too. Median milliseconds in a private checkout with 6,600 tracked files, 75 of them changed, next to Homebrew Git 2.56.1.
+
+| Command | 1 agent | 10 agents | 30 agents |
+|---|---:|---:|---:|
+| `git grep -n WORD` | **69.6**, Git 591 | **384**, Git 3,063 | **690**, Git 6,350 |
+| `git grep -n WORD -- src` | **51.3**, Git 420 | **253**, Git 2,123 | **494**, Git 4,734 |
+| `git status -sb` | **17.6**, Git 50.1 | **101**, Git 226 | **302**, Git 710 |
+| `git diff` | **19.6**, Git 49.4 | **112**, Git 181 | **360**, Git 536 |
+| `git diff --check` | **16.8**, Git 42.4 | **98.7**, Git 168 | **286**, Git 500 |
+| `git diff HEAD --stat` | **16.6**, Git 43.4 | **106**, Git 176 | **292**, Git 479 |
+| `git diff --name-only` | **14.4**, Git 25.3 | **87.6**, Git 134 | **269**, Git 416 |
+| `git diff -- FILE` | **4.3**, Git 9.7 | **7.9**, Git 20.9 | **12.5**, Git 31.3 |
+
+JUtils `10d22f1` was ahead in every round, 21 with 1 agent, 9 with 10 and 5 with 30. `git grep` takes small unchanged files from the pack instead of opening them. [When it may do that](../docs/guide.md#git-routing) is in the guide.
+
+Some calls got slower. `status -sb` with more than 4,000 commits between the branch and its upstream looks first and then asks Git, with 63 to 80% more instructions than before. `diff --stat` takes 2 to 5% more than in the last build, because it looks at each changed file once more after reading it. Against that build it was a tie in time.
+
+### Questions in an open session
+
+An open MCP session or worker now keeps what it has read and asks macOS whether a file has changed. Median milliseconds until the last session had its answer, `9363474` → `10d22f1`, in a private project with 4,468 files and 56 MB of source text.
+
+| Question | 1 session | 10 sessions | 30 sessions |
+|---|---:|---:|---:|
+| `jutils_understand`, another symbol | 112 → **41.6** | 791 → **370** | 5,608 → **1,985** |
+| The same symbol after an edit | 101 → **34.8** | 764 → **309** | 6,864 → **2,264** |
+| `jutils_search_many`, one word | 122 → **47.4** | 961 → **391** | 5,558 → **3,270** |
+| The same word again | 109 → **42.3** | 1,182 → **407** | 7,707 → **2,958** |
+| First question of a new session | 89.2 → 84.7, tie | 2,337 → 2,015 | not measured |
+| Eight reads with `jutils_read` | 0.39 → 0.40, tie | 2.13 → 2.20, tie | 8.18 → 8.17, tie |
+
+There were 15 rounds with 1 session, 7 with 10 and only 2 with 30 on December 31, 2026, and the new build won all but one of them in the first four rows. The first question had 5 and 3 rounds. A session keeps up to 32 MiB of text, so in this project it reads about 1,500 files again for each question. In a project that fits it reads only what has changed. Memory went from 67 to 61 MB per session.
 
 ### Long lists of files
 

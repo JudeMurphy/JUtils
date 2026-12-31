@@ -48,6 +48,8 @@ Send these arguments to `jutils_read` for the first five numbered lines containi
 | [Two words in a 32 MiB log](bench/results.md#several-words-in-a-large-log) | 9.3 ms | **4.6×** vs the build before |
 | [30 agents, each searching 4,000 files](bench/results.md#searching-whole-folders), on a quiet Mac | 1,011 ms | **3.3×** vs prior JUtils |
 | [`git status`, 1,100 to 6,600 files](bench/results.md#git-status-and-diff) | 5.3 to 8.6 ms | **2.3× to 3.1×** vs Git |
+| [30 agents, each with `git grep` in 6,600 files](bench/results.md#more-git-questions-without-git) | 690 ms | **9.2×** vs Git |
+| [Another symbol in an open session](bench/results.md#questions-in-an-open-session), 4,468 files | 41.6 ms | **2.7×** vs prior JUtils |
 
 For [five early hits without line numbers](bench/README.md#first-five-hits-without-line-numbers), one client went from **5.88 to 2.84 ms**. With 30 clients, the whole group went from **17.57 to 10.16 ms** and median peak memory per process fell from **33.02 to 3.34 MiB**. This test used a warm 8 MiB log, 512-byte lines clipped to 200 bytes and JUtils `5dbd3e6` as the baseline.
 
