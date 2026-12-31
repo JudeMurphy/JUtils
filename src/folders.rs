@@ -39,8 +39,8 @@ const LARGE: usize = 1 << 20;
 pub(crate) const PRINTED: usize = 8 << 10;
 /// Files that a thread takes at a time. Threads in one folder wait for each other.
 const GROUP: usize = 128;
-/// More named files than this are read by several threads.
-const MANY: usize = 16;
+/// More named files than this are read by several threads. With fewer they only wait for each other.
+const MANY: usize = 128;
 /// A shell gives up after so many bytes. It shows nothing before the end of a search, and
 /// ripgrep shows the first lines of such a long one at once.
 const SHELL_LIMIT: usize = 1 << 30;

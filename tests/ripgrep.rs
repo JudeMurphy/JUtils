@@ -502,7 +502,7 @@ fn a_missing_path_gets_the_words_and_the_code_of_ripgrep() {
 fn many_named_files_answer_like_ripgrep() {
     let Some(rg) = ripgrep() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let mut names: Vec<_> = (0..90).map(|i| format!("{i}.py")).collect();
+    let mut names: Vec<_> = (0..150).map(|i| format!("{i}.py")).collect();
     for (i, name) in names.iter().enumerate() {
         fs::write(dir.path().join(name), format!("one {i}\ntwo\n").repeat(i % 7)).unwrap();
     }
