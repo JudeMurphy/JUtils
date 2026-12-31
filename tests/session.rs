@@ -785,7 +785,9 @@ fn fresh_git_deltas_and_batch_objects() {
         ["git", "sizes", "HEAD:test file"],
         ["git", "diff"],
         ["git", "checkout", "."],
-        ["git", "objects", "HEAD\nbad"]
+        ["git", "objects", "HEAD\nbad"],
+        ["git", "objects", "HEAD:src/KeYs/a"],
+        ["git", "sizes", ":0:.env"]
     ]));
     assert_eq!(rows[0]["out"], change["added"]);
     let hash = String::from_utf8(git(&["rev-parse", "HEAD:test file"])).unwrap();
@@ -793,8 +795,10 @@ fn fresh_git_deltas_and_batch_objects() {
     assert_eq!(rows[1]["out"], format!("{header}first\nnext\n\n").repeat(2));
     assert_eq!(rows[2]["out"], header);
     assert_eq!(rows[3]["out"].as_str().unwrap().as_bytes(), git(&["diff"]));
-    assert_eq!(rows[4]["status"], 2);
-    assert_eq!(rows[5]["status"], 2);
+    assert_refused_without_output(&rows.as_array().unwrap()[4..]);
+    // Such a branch is not a path.
+    let next = c.read(json!([["git", "sizes", "topic/keys:a"]]));
+    assert_eq!(next[0]["out"], "topic/keys:a missing\n");
     fs::remove_file(dir.path().join("new\nname")).unwrap();
     git(&["add", "test file"]);
     let new = c.read(changes);

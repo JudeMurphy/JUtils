@@ -1,5 +1,5 @@
 //! Trusted raw sessions only. Git remains responsible for refs, index, filters and permissions.
-use crate::{Buffer, bytes, failure, git_config};
+use crate::{Buffer, bytes, failure, files::privacy::component, git_config};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -224,7 +224,7 @@ impl Git {
         let cmd = self.diff(&[options, &["--name-only", "-z"]].concat())?;
         let (exit, names, _) = Self::capture(cmd, Vec::new())?;
         let mut parts = names.split(|&b| b == 0 || b == b'/');
-        Ok(!exit.success() || parts.any(crate::files::privacy::component))
+        Ok(!exit.success() || parts.any(component))
     }
 
     pub fn read(&self, args: &[&str]) -> io::Result<Value> {
@@ -251,6 +251,10 @@ impl Git {
                 for name in names {
                     if name.is_empty() || name.contains(['\r', '\n']) || name.starts_with('-') {
                         return Ok(failure("invalid Git object expression"));
+                    }
+                    let path = name.split_once(':').map_or("", |(_, path)| path);
+                    if path.split([':', '/']).any(|s| component(s.as_bytes())) {
+                        return Ok(failure("private path"));
                     }
                     writeln!(&mut input, "{name}")?;
                 }
