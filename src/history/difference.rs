@@ -364,22 +364,6 @@ impl Work<'_> {
         Some(self.local(row, change, *said, pair.old)?.is_some())
     }
 
-    /// For an exit code Git reads a file that differs, and complains when it cannot.
-    fn opens(&self, at: usize) -> Option<()> {
-        let (path, pair, _) = &self.files[at];
-        let New::Local(row, _) = pair.new else {
-            return Some(());
-        };
-        let entry = self.entries.entry(row);
-        if private(path) {
-            return None;
-        }
-        if linked(entry.name())??.kind != Kind::Link {
-            open(Path::new(entry.path()))??;
-        }
-        Some(())
-    }
-
     /// The inner None is a file that does not differ after all.
     fn both(&self, at: usize) -> Option<Option<Both<'_>>> {
         let (path, pair, said) = &self.files[at];
@@ -496,7 +480,8 @@ impl Work<'_> {
                 let first = shared(count, 1, self.threads.min(count), || Some(()), run)?;
                 let first = first.into_iter().flatten().min();
                 if let Some(at) = first {
-                    self.opens(at)?;
+                    // For its exit code Git reads both sides, and complains when it cannot.
+                    self.both(at)?;
                 }
                 Some((first.is_some(), Vec::new()))
             }
@@ -507,7 +492,7 @@ impl Work<'_> {
                         continue;
                     }
                     if self.code {
-                        self.opens(at)?;
+                        self.both(at)?;
                     }
                     if show == Show::Kinds {
                         out.extend([pair.kind()?, '\t']);

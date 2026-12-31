@@ -999,13 +999,19 @@ fn a_difference_between_two_states_is_the_one_of_git() {
         same("diff --stat -- many/01* many/02* many/03* many/04* many/05*");
         place.change("many/008.txt", "a\n".repeat(2_200_000));
         left("diff --stat -- many/008.txt");
-        // A commit that has lost its files.
-        let tree = show(&place.real(&repo, &["rev-parse", "side^{tree}"]));
-        let object = repo
-            .join(".git/objects")
-            .join(&tree[..2])
-            .join(tree[2..].trim_end());
-        fs::remove_file(object).unwrap();
+        let lose = |name: &str| {
+            let id = show(&place.real(&repo, &["rev-parse", name]));
+            let folder = repo.join(".git/objects").join(&id[..2]);
+            fs::remove_file(folder.join(id[2..].trim_end())).unwrap();
+        };
+        // A commit that has lost the text of a file. Git reads it for the exit code.
+        lose("start:top.txt");
+        same("diff --name-only start HEAD -- top.txt");
+        left("diff --quiet start HEAD -- top.txt");
+        left("diff --exit-code --name-only start HEAD -- top.txt");
+        left("diff --quiet --cached start -- top.txt");
+        // One that has lost its files.
+        lose("side^{tree}");
         left("diff side side");
     };
     std::thread::scope(|scope| gits().for_each(|git| drop(scope.spawn(move || check(git)))));
