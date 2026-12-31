@@ -2135,18 +2135,22 @@ fn a_recursive_search_in_front_of_head_has_the_code_of_macos_grep() {
         fs::write(folder.join(i.to_string()), text).unwrap();
     }
     let short = r#"
-        for paths in t 't none' 'none t' 't none t'; do
+        for words in '-hC1 needle t' 'needle t' 'needle t none' 'needle none t' 'needle t none t'; do
             for i in 1 2 3 4 5 6 7 8 9 10; do
-                "$@" -rn needle $paths 2>error | head -5 >/dev/null
-                echo "$paths: ${PIPESTATUS[0]} $(<error)"
+                "$@" -rn $words 2>error | head -5 >/dev/null
+                echo "$words: ${PIPESTATUS[0]} $(<error)"
             done
         done"#;
-    // More than 16 KiB, and `head` has certainly left before the end.
+    // More than 16 KiB, and `head` has certainly left before the end. A search that knows it
+    // before does not come to the pipe.
     let long = r#"
         rm -rf z; mkdir z; mkfifo z/pipe
-        "$@" -rn needle t t t t z | { head -5; exec <&-; echo needle >z/pipe; }
-        echo "${PIPESTATUS[0]}""#;
-    let ends = [(short, ": 2 grep: none: No such file or directory\n"), (long, "\n141\n")];
+        "$@" -rn needle t t t t z | { head -5; exec <&-; echo needle >z/pipe & echo $! >writer; }
+        echo "${PIPESTATUS[0]}"; kill $(<writer) 2>/dev/null"#;
+    // The message stands behind the first block.
+    let order = r#""$@" -rn needle t t t t none t 2>&1 | cat"#;
+    let none = ": 2 grep: none: No such file or directory\n";
+    let ends = [(short, none), (long, "\n141\n"), (order, "needle\n")];
     for (script, end) in ends {
         let ask = |grep: &[&OsStr]| {
             let mut cmd = c.command("/bin/bash");

@@ -1158,15 +1158,16 @@ mod recursive {
         }
     }
 
-    /// Lines and messages go to the same place, as with 2>&1, but not to a screen.
-    fn merged() -> bool {
-        use std::os::fd::AsFd;
-        let errors = std::io::stderr().as_fd().try_clone_to_owned();
-        let errors = errors.and_then(|fd| fs::File::from(fd).metadata());
-        let place = |meta: fs::Metadata| (meta.dev(), meta.ino(), meta.file_type().is_char_device());
-        match (super::stdout_metadata().map(place), errors.map(place)) {
-            (Ok(out), Ok(errors)) => out == errors && !out.2,
-            _ => false,
+    /// The way for a whole list of paths writes in the same blocks.
+    struct Blocks<'a, 'r>(Answer<'r>, &'a mut dyn Write);
+
+    impl Write for Blocks<'_, '_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.print(bytes, self.1).map(|()| bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.show(self.1)
         }
     }
 
@@ -1203,7 +1204,7 @@ mod recursive {
                 above.as_ref().is_some_and(outside) && (!dst.is_file() || room(1 << 30))
             });
         let destination = destination.map(|(dst, room, _)| (dst, room));
-        let (mut rest, mut missing) = (Vec::new(), Vec::new());
+        let mut rest = Vec::new();
         for (root, meta) in roots.into_iter().rev() {
             let path = PathBuf::from(root);
             if let Ok(meta) = &meta
@@ -1225,9 +1226,6 @@ mod recursive {
                 }
                 // macOS grep follows no link that is given here.
                 Ok(meta) if early && meta.is_symlink() => {}
-                Err(e) if early && merged() && request.wants_file(root.as_bytes()) => {
-                    missing.push((path, e));
-                }
                 Err(_) if early => rest.push(Part::Files(vec![(path, false)])),
                 // Nobody opens a pipe before macOS grep does, because its text comes only once.
                 _ => return None,
@@ -1266,13 +1264,6 @@ mod recursive {
             let mut nowhere = std::io::sink();
             let out: &mut dyn Write = if discard { &mut nowhere } else { out };
             let mut answer = Answer::new(&request);
-            // macOS grep keeps its lines for a while, so its messages come first.
-            for (path, e) in missing.iter().rev() {
-                let done = answer.refused(path, e.raw_os_error(), out);
-                if let Err(e) = answer.outcome(done)? {
-                    return Some(Err(e));
-                }
-            }
             let flow = stream(
                 rest,
                 &turns,
@@ -1444,13 +1435,19 @@ mod recursive {
                 Some(Ok(status))
             };
         let mut code = 1;
+        let mut answer = Answer::new(&request);
+        if destination.is_some() {
+            // Nobody sees when a file gets its lines.
+            answer.block = 1;
+        }
+        let mut out = Blocks(answer, out);
         let flow = files.read(
             &turns,
             |(path, _), buf| search.file(path, buf, FILE_LIMIT),
             |found| found.as_ref().map_or(1, Vec::capacity),
             |i, found| {
                 let step = match found {
-                    Some(found) => emit(i, found, out),
+                    Some(found) => emit(i, found, &mut out),
                     // Show what is there before waiting for the next file.
                     None => Some(out.flush().map(|()| code)),
                 };
@@ -1463,10 +1460,12 @@ mod recursive {
                 }
             },
         );
-        match flow {
+        let end = match flow {
             ControlFlow::Continue(()) => Some(Ok(code)),
             ControlFlow::Break(end) => end,
-        }
+        };
+        let rest = out.1.write_all(&out.0.rest);
+        end.map(|end| end.and_then(|code| rest.map(|()| code)))
     }
 }
 
