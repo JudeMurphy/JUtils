@@ -484,9 +484,9 @@ fn ripgrep_answers_files_and_folders_without_ripgrep() {
     expect(c.j(&["batch", "rg", "--files"]), 0, b"in\n");
     expect(c.j(&["batch", "rg", "-F", "a", "."]), 0, b"./in:a\n");
     expect(c.j(&["batch", "rg", "a", "in", "."]), 0, b"in:a\n./in:a\n");
+    expect(c.j(&["batch", "rg", "-no", "a", "in"]), 0, b"1:a\n");
     for args in [
-        &["-no", "a", "in"][..],
-        &["--pre", "cat", "a", "in"],
+        &["--pre", "cat", "a", "in"][..],
         &["--pre=cat", "a", "."],
         &["-z", "a", "."],
     ] {

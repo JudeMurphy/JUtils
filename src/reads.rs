@@ -1021,16 +1021,14 @@ fn rg_answers_for_the_folder_and_the_output_of_the_shell() {
     assert_eq!(text("one", "-l fn huge"), some(0, "huge\n"));
     fs::write(dir.join("one/huge"), huge + "\n").unwrap();
     assert!(ask("one", "fn", None, false).is_none());
-    for args in [
-        "fn d",
-        "fn .env",
-        "-l fn huge",
-        "fn none",
-        "fn b none",
-        "--json fn",
-    ] {
+    for args in ["fn d", "fn .env", "-l fn huge", "--json fn"] {
         assert!(ask("one", args, None, true).is_none(), "{args}");
     }
+    // The shell writes what ripgrep says about a path that is not there.
+    let found = ask("one", "fn b/c.txt none", None, true).unwrap();
+    assert_eq!((found.code, &*found.bytes), (2, &b"b/c.txt:fn c\n"[..]));
+    let said = "rg: none: No such file or directory (os error 2)\n";
+    assert_eq!(found.errors, said);
 }
 
 /// ripgrep stops when nobody reads any more, but not before it has seen about so many files.

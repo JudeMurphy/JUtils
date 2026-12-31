@@ -1110,7 +1110,10 @@ pub(crate) mod tests {
                 let next = scope.spawn(|| {
                     let [place, mark] = [0, MARK].map(|i| File::open(places[i].path).unwrap());
                     start.wait();
-                    soon(|| place.try_lock().is_ok()) && mark.try_lock().is_err()
+                    let marked = soon(|| place.try_lock().is_ok()) && mark.try_lock().is_err();
+                    // A program that starts at this moment has a copy of the file.
+                    place.unlock().unwrap();
+                    marked
                 });
                 start.wait();
                 slow(&turns);
