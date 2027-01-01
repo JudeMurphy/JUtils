@@ -12,7 +12,7 @@ Ask for everything you already know you need in one call. That saves more time t
 | See why an earlier run failed | `jutils failures LOG` | Reading the whole log |
 | Find the commit that added or removed a text | `jutils git log --oneline -S TEXT -- PATH` | Plain `git log -S` |
 | Make several exact edits at once | `jutils edit`, see the skill `jutils` | A script of your own |
-| Run a shell script with loops or pipes | `jbash -c '...'`, `/bin/bash` for `select` | `zsh`, `bash` |
+| Run a shell script with loops or pipes | `jbash -c '...'` | `zsh`, `bash` |
 | Run independent commands at the same time | `jterm-jobs run --jobs 4 CMD ARG ::: CMD ARG` | `a & b & wait`, which hides a failure |
 
 The skills `jutils`, `jbash` and `jterm` have the details.
