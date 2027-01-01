@@ -1,5 +1,6 @@
 //! The answers of a recursive macOS grep, file by file in its order.
 use crate::crowd::{Files, List, Part, SMALL, Turns, stream};
+use crate::lines::Lines;
 use crate::named::{Output, choose};
 use crate::tree::{Matcher, Request};
 use memchr::{memchr, memchr_iter, memrchr};
@@ -8,12 +9,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 const FILE_LIMIT: usize = 2 << 20;
+/// With `-o` the first matches of a file come out at once when it is longer than this and macOS
+/// has to find them.
+const EARLY: usize = 128 << 10;
 /// A file up to this size is read as a whole when its lines ask for that.
 const WHOLE: usize = 64 << 20;
 // Results held back while a later path can still send the search to BSD grep.
@@ -38,24 +42,32 @@ struct Search<'a> {
     /// A shell has a current folder of its own, and it may read only so much more.
     shell: Option<(PathBuf, AtomicIsize)>,
     held: Option<std::sync::Arc<crate::held::Held>>,
+    /// Somebody can wait for the first lines. A shell knows whether that is so.
+    early: bool,
 }
 
-/// A hard pattern in one file kept all others out for half a second.
+/// A hard pattern in one file kept all others out for half a second. With `-o` the files of a small
+/// folder did, and ten searches there took 300 ms and not 100.
 #[test]
 fn others_open_files_while_a_large_one_is_searched() {
+    others_open_files(150_000, &["-rnE", r"\w+ [0-9]+x", "large"], 0);
+    others_open_files(5_000, &["-rhoE", "[a-z]+", "large"], 25_000);
+}
+
+#[cfg(test)]
+fn others_open_files(rows: usize, args: &[&str], found: usize) {
     use crate::crowd::tests::{free, places};
     let (dir, places) = places();
     let path = fs::canonicalize(dir.path()).unwrap().join("large");
     let row = "\u{e9}\u{e9} some words 12345 and more words\n";
-    fs::write(&path, row.repeat(150_000)).unwrap();
-    let args = ["-rnE", r"\w+ [0-9]+x", "large"];
+    fs::write(&path, row.repeat(rows)).unwrap();
     let turns = Turns::at(places);
     turns.enter();
     while free(places) {
         assert!(turns.take().is_none());
     }
     let search = Search {
-        request: &Request::new(&args, true).unwrap(),
+        request: &Request::new(args, true).unwrap(),
         utf8: true,
         list: false,
         destination: None,
@@ -63,6 +75,7 @@ fn others_open_files_while_a_large_one_is_searched() {
         turns: &turns,
         shell: None,
         held: None,
+        early: false,
     };
     std::thread::scope(|scope| {
         let work = scope.spawn(|| search.file(&path, &mut Vec::new(), FILE_LIMIT));
@@ -70,8 +83,8 @@ fn others_open_files_while_a_large_one_is_searched() {
         while !work.is_finished() {
             seen |= free(places);
         }
-        assert_eq!(work.join().unwrap(), Some(Vec::new()));
-        assert!(seen);
+        let lines = memchr_iter(b'\n', &work.join().unwrap().unwrap()).count();
+        assert_eq!((lines, seen), (found, true));
     });
 }
 
@@ -179,11 +192,13 @@ fn every_kind_of_file_is_answered_here_like_macos_grep() {
                 request: &request,
                 utf8,
                 list: request.list,
-                destination: None,
+                // Into a file the parts of long lines need not come out early.
+                destination: request.matcher.parted().map(|_| (0, 0)),
                 moved: Vec::new(),
                 turns: &Turns::new(),
                 shell: None,
                 held: None,
+                early: true,
             };
             let mut got = Vec::new();
             for path in paths {
@@ -231,11 +246,83 @@ fn every_kind_of_file_is_answered_here_like_macos_grep() {
             "-rnE [m-n]e+d",
             "-rnx -e needle -e nadel",
             "-rnC1 needle",
+            "-rno needle",
+            "-rlo needle",
+            "-rhoi .\\{0,3\\}NEEDLE.\\{2\\}",
+            "-rnoE [m-n]e+d.{0,9}",
         ] {
             scope.spawn(move || check(form, false));
             scope.spawn(move || check(form, true));
         }
     });
+}
+
+/// The first matches of a large file came out when all of it was read. With text around a word
+/// macOS grep takes minutes for it, and other patterns take longer here.
+#[test]
+fn a_large_file_with_parts_of_lines_comes_out_as_it_is_read() {
+    for (pattern, most, first) in [
+        ("[0-9]+", 128 << 10, "1\n"),
+        (".{0,2}value.{0,2}", FILE_LIMIT, "<value 1\n"),
+    ] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let rows = "some value 12345\n".repeat(most / 17 + 1);
+        file.write_all(rows.as_bytes()).unwrap();
+        let path = file.path().canonicalize().unwrap();
+        let args = ["-rhoE", pattern, path.to_str().unwrap()];
+        let request = Request::new(&args, true).unwrap();
+        let search = Search {
+            request: &request,
+            utf8: true,
+            list: false,
+            destination: None,
+            moved: Vec::new(),
+            turns: &Turns::new(),
+            shell: None,
+            held: None,
+            early: true,
+        };
+        let found = search.file(&path, &mut Vec::new(), FILE_LIMIT);
+        assert!(found.is_none(), "{pattern}");
+        let (mut answer, mut out) = (Answer::new(&request), Vec::new());
+        let code = answer.add((path.clone(), true), found, &mut out);
+        out.append(&mut answer.rest);
+        // A shell never comes this far.
+        let calls = usize::from(crate::EMBEDDED && most == FILE_LIMIT);
+        assert_eq!((code.unwrap().unwrap(), answer.calls), (0, calls), "{pattern}");
+        let grep = std::process::Command::new("/usr/bin/grep").args(args).output();
+        assert!(out == grep.unwrap().stdout, "{pattern}");
+        if calls == 0 {
+            // A file in front of it still waits for macOS grep.
+            let mut small = tempfile::NamedTempFile::new().unwrap();
+            small.write_all(b"<value 1>\n").unwrap();
+            let (mut answer, mut out) = (Answer::new(&request), Vec::new());
+            (answer.calls, answer.asked) = (24, Instant::now());
+            answer.files.push(small.path().to_owned());
+            answer.add((path.clone(), true), None, &mut out).unwrap().unwrap();
+            out.append(&mut answer.rest);
+            assert!(out.starts_with(first.as_bytes()) && out.len() > most / 17);
+        }
+    }
+}
+
+/// A shell looked for the matches in 16 MiB of a few large files, and a program did the same once
+/// more.
+#[test]
+fn a_shell_leaves_large_files_with_parts_of_lines_to_a_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let more: &(dyn Fn(&[u8]) -> bool + Sync) = &|_| false;
+    // With `head` behind it the first lines have to come soon.
+    for (size, enough, known) in [
+        (120 << 10, Some(more), true),
+        (140 << 10, Some(more), false),
+        (500 << 10, None, true),
+        (600 << 10, None, false),
+    ] {
+        fs::write(dir.path().join("a"), "some value 12345\n".repeat(size / 17)).unwrap();
+        let found = inside(dir.path(), &["-rhoE", "[0-9]+", "."], true, None, 1, enough);
+        assert_eq!(found.is_some(), known, "{size}");
+    }
 }
 
 /// A search that printed something started one program for each file it could not judge.
@@ -492,7 +579,7 @@ impl Search<'_> {
         let n = small.or(meta.as_ref().map(|meta| meta.len() as usize))?;
         self.turns.note(n.min(FILE_LIMIT));
         self.spend(n)?;
-        let _away = (n > FILE_LIMIT).then(|| self.turns.away());
+        let mut away = (n > FILE_LIMIT).then(|| self.turns.away());
         if small.is_none() {
             file.as_mut()?.rewind().ok()?;
         }
@@ -502,6 +589,21 @@ impl Search<'_> {
         };
         let request = self.request;
         let mut matcher = &request.matcher;
+        let parted = matcher.parted();
+        // The first parts of lines in a larger file have to come out before its end is read, unless
+        // they go to a file.
+        let most = match (matcher.quick(), self.early) {
+            (true, _) => FILE_LIMIT,
+            (_, true) => EARLY,
+            _ => 4 * EARLY,
+        };
+        if n > most && parted.is_some() && !self.list && self.destination.is_none() {
+            let start = buf.len().min(BINARY);
+            let start = file.as_ref()?.read_at(&mut buf[..start], 0).ok()?;
+            if memchr(0, &buf[..start]).is_none() {
+                return None;
+            }
+        }
         let context = request.before + request.after > 0 && !self.list;
         if context && n > limit {
             let lacks = self.lacks(file.as_mut()?, n, buf)?;
@@ -611,24 +713,40 @@ impl Search<'_> {
                 }
                 let start = memrchr(b'\n', &rest[..hit]).map_or(0, |i| i + 1);
                 let end = memchr(b'\n', &rest[hit..]).map_or(rest.len(), |i| hit + i);
-                let needed = path.len() + end - start + 24;
-                if out.len() + needed > limit {
-                    *long = true;
-                    return None;
-                }
-                if out.capacity() > limit / 2 && out.len() + needed > out.capacity() {
-                    out.reserve_exact(limit - out.len());
-                }
-                if request.names {
-                    out.extend_from_slice(path);
-                    out.push(b':');
-                }
                 if request.numbered {
                     number += 1 + memchr_iter(b'\n', &rest[..start]).count();
-                    write!(out, "{number}:").ok()?;
                 }
-                out.extend_from_slice(&rest[start..end]);
-                out.push(b'\n');
+                let mut print = |text: &[u8]| {
+                    let needed = path.len() + text.len() + 24;
+                    if out.len() + needed > limit {
+                        *long = true;
+                        return None;
+                    }
+                    if out.capacity() > limit / 2 && out.len() + needed > out.capacity() {
+                        out.reserve_exact(limit - out.len());
+                    }
+                    if request.names {
+                        out.extend_from_slice(path);
+                        out.push(b':');
+                    }
+                    if request.numbered {
+                        write!(out, "{number}:").ok()?;
+                    }
+                    out.extend_from_slice(text);
+                    out.push(b'\n');
+                    Some(())
+                };
+                if away.is_none() && parted.is_some_and(|lines| !lines.quick()) {
+                    // macOS takes longer for the matches than it took to open the file.
+                    away = Some(self.turns.away());
+                    if parted.is_some_and(Lines::hard) {
+                        self.turns.over();
+                    }
+                }
+                match parted {
+                    None => print(&rest[start..end])?,
+                    Some(lines) => lines.parts(&rest[start..end]).try_for_each(print)?,
+                }
                 rest = rest.get(end + 1..).unwrap_or_default();
             }
             if remaining > 0 {
@@ -756,7 +874,7 @@ const WAITING: usize = 128 << 10;
 /// macOS grep writes blocks as large as its output asks for, 16 KiB for a pipe, and the rest
 /// at its end. So a short answer has its usual code also when `head` has left. A screen gets
 /// each line at once.
-fn block() -> usize {
+pub(crate) fn block() -> usize {
     use std::os::fd::AsFd;
     let out = std::io::stdout().as_fd().try_clone_to_owned();
     let meta = out.and_then(|fd| fs::File::from(fd).metadata());
@@ -768,7 +886,7 @@ fn block() -> usize {
 
 /// How much of an answer macOS grep has written: a full block only when the next byte comes.
 /// Without blocks, so with a size of 1, that is all of it.
-fn blocks(length: usize, block: usize) -> usize {
+pub(crate) fn blocks(length: usize, block: usize) -> usize {
     match block {
         1 => length,
         _ => length.saturating_sub(1) / block * block,
@@ -873,12 +991,23 @@ impl<'a> Answer<'a> {
                 let opens = || fs::File::open(&path).is_ok();
                 let bytes = path.as_os_str().as_encoded_bytes();
                 if plain && opens() {
-                    // For a large file macOS grep would run on after the end of this process.
-                    let large = |meta: fs::Metadata| meta.len() > WHOLE as u64;
-                    if self.status == 1 && fs::symlink_metadata(&path).is_ok_and(large) {
-                        return None;
+                    let size = fs::symlink_metadata(&path).map_or(0, |meta| meta.len());
+                    let parts = size > EARLY as u64 && self.request.matcher.parted().is_some();
+                    if parts {
+                        done = self.ask(true, out);
                     }
-                    self.files.push(path);
+                    match (parts && done.is_ok()).then(|| self.parts(&path, out)).flatten() {
+                        Some(end) => {
+                            done = end.map(|code| match code {
+                                0 => self.status &= 2,
+                                1 => {}
+                                _ => self.status = 2,
+                            });
+                        }
+                        // For a large file macOS grep would run on after the end of this process.
+                        None if self.status == 1 && size > WHOLE as u64 => return None,
+                        None => self.files.push(path),
+                    }
                 } else if !file && is(fs::FileType::is_symlink)
                     || unseen && !self.request.wants_file(bytes)
                 {
@@ -917,6 +1046,13 @@ impl<'a> Answer<'a> {
         let done = self.call(grep.args(&self.request.single).args(&files), &files, None, out);
         self.asked = Instant::now();
         done
+    }
+
+    /// The matches in a large file, which come out one after the other.
+    fn parts(&mut self, path: &Path, out: &mut dyn Write) -> crate::files::Outcome {
+        let request = self.request;
+        let args = [&request.single[..], &[path.to_str()?]].concat();
+        crate::named::run(Path::new(""), &args, request.utf8, &mut Blocks(self, out))
     }
 
     /// A path that nobody can open, or whose text comes slowly.
@@ -1062,7 +1198,7 @@ impl<'a> Answer<'a> {
 }
 
 /// The way for a whole list of paths writes in the same blocks.
-struct Blocks<'a, 'r>(Answer<'r>, &'a mut dyn Write);
+struct Blocks<'a, 'r>(&'a mut Answer<'r>, &'a mut dyn Write);
 
 impl Write for Blocks<'_, '_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1168,6 +1304,7 @@ pub(crate) fn run(
         turns: &turns,
         shell: None,
         held,
+        early: true,
     };
     if early {
         let mut nowhere = std::io::sink();
@@ -1350,7 +1487,7 @@ pub(crate) fn run(
         // Nobody sees when a file gets its lines.
         answer.block = 1;
     }
-    let mut out = Blocks(answer, out);
+    let mut out = Blocks(&mut answer, out);
     let flow = files.read(
         &turns,
         |(path, _), buf| search.file(path, buf, FILE_LIMIT),
@@ -1424,6 +1561,7 @@ fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
         ("-rn four none closed", false),
         ("-rn four t/c/f4 none closed --include=f*", false),
         ("-rl two t none", true),
+        ("-rnoE .{0,2}(e|r)$ t", true),
     ] {
         let args: Vec<_> = line.split(' ').collect();
         let mut grep = std::process::Command::new("/usr/bin/grep");
@@ -1458,7 +1596,7 @@ fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
         "-rn secret .ssh",
         "-rn one /dev",
         "-rn one many",
-        "-rno one t",
+        "-rnob one t",
         "-rhC1 one t",
         "-rn one t/c/f4/none",
     ] {
@@ -1552,6 +1690,7 @@ pub(crate) fn inside(
         turns: &turns,
         shell: Some((cwd, AtomicIsize::new(SHELL as isize))),
         held: None,
+        early: enough.is_some(),
     };
     let mut found = Inside {
         code: 1,

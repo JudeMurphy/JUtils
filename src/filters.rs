@@ -10,6 +10,12 @@ impl Buffer {
     pub(crate) fn limited(bytes: usize) -> Self {
         Self(Vec::new(), bytes.min(LIMIT))
     }
+
+    /// Whoever gets this leaves longer answers to a program.
+    #[allow(dead_code)] // Only a shell asks.
+    pub(crate) fn short(&self) -> bool {
+        self.1 < LIMIT
+    }
 }
 
 impl Default for Buffer {

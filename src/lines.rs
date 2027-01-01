@@ -1,14 +1,14 @@
 //! Does a line match a grep pattern? Only yes or no, so one table answers exactly.
 //! Every form this parser does not know, errors included, belongs to macOS grep.
 
-use aho_corasick::{AhoCorasick, packed};
+use aho_corasick::{AhoCorasick, Input, MatchKind, packed};
 use memchr::{memchr, memmem::Finder, memrchr};
 use std::{
     collections::BTreeMap,
     ffi::CString,
     sync::{
         LazyLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
 };
 
@@ -20,6 +20,11 @@ const START: u16 = 1;
 /// Larger patterns cost more to prepare than they save.
 const NODES: usize = 4000;
 const STATES: usize = 1000;
+/// More texts cost more to list than they save.
+const FEW: usize = 64;
+/// A shell cannot be stopped while macOS looks for the matches in long lines. Behind so many bytes
+/// it leaves that to a program.
+const ASKED: usize = 16 << 20;
 
 #[derive(Clone)]
 enum Ast {
@@ -49,6 +54,8 @@ pub(crate) enum Bounds {
     Open,
     Word,
     Line,
+    /// Anywhere, and `-o` prints every match.
+    Parts,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Syntax {
@@ -76,10 +83,18 @@ pub(crate) struct Lines {
     pub(crate) required: Vec<Vec<u8>>,
     /// The locale or ripgrep can answer otherwise where a character has several bytes.
     pub(crate) only_ascii: bool,
+    /// The lines are read in a UTF-8 locale.
+    utf8: bool,
     /// Decides those lines like macOS grep, and lines that are no valid text. Few searches need it.
     system: Option<System>,
     /// That was needed and not possible.
     failed: AtomicBool,
+    /// This is for `-o`, so `parts` knows the matches.
+    pub(crate) parted: bool,
+    /// Finds them without `system`.
+    around: Option<Box<Around>>,
+    /// The bytes of lines with matches that only `system` could find.
+    asked: AtomicUsize,
 }
 
 type System = LazyLock<Option<Expressions>, Box<dyn FnOnce() -> Option<Expressions> + Send>>;
@@ -107,6 +122,7 @@ impl Expressions {
         fold: bool,
         whole: bool,
         places: bool,
+        utf8: bool,
     ) -> Option<Self> {
         // The flags of macOS grep.
         let mut flags = libc::REG_NEWLINE
@@ -118,7 +134,7 @@ impl Expressions {
             };
         flags |= if fold { libc::REG_ICASE } else { 0 };
         flags |= if whole || places { 0 } else { libc::REG_NOSUB };
-        Self::compile(patterns, flags, c"en_US.UTF-8", whole)
+        Self::compile(patterns, flags, utf8, whole)
     }
 
     /// The same calls as in Git.
@@ -132,16 +148,16 @@ impl Expressions {
         let flags = libc::REG_NEWLINE
             | if extended { libc::REG_EXTENDED } else { ENHANCED }
             | if fold { libc::REG_ICASE } else { 0 };
-        let locale = if utf8 { c"en_US.UTF-8" } else { c"C" };
-        Self::compile(&patterns.ok()?, flags, locale, false)
+        Self::compile(&patterns.ok()?, flags, utf8, false)
     }
 
     fn compile(
         patterns: &[CString],
         flags: libc::c_int,
-        locale: &std::ffi::CStr,
+        utf8: bool,
         whole: bool,
     ) -> Option<Self> {
+        let locale = if utf8 { c"en_US.UTF-8" } else { c"C" };
         // SAFETY: the name is a string that ends with NUL.
         let locale = unsafe {
             libc::newlocale(
@@ -198,6 +214,23 @@ impl Expressions {
             code == 0 && (!self.whole || (place.rm_so, place.rm_eo) == whole)
         };
         self.in_locale(|| self.all.iter().any(matches))
+    }
+
+    /// The first match from `from` on, asked for as macOS grep does behind the match before.
+    fn place(&self, line: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut place = libc::regmatch_t {
+            rm_so: from as libc::regoff_t,
+            rm_eo: line.len() as libc::regoff_t,
+        };
+        let flags = libc::REG_STARTEND | if from > 0 { libc::REG_NOTBOL } else { 0 };
+        let one = self.all.first()?;
+        // SAFETY: with REG_STARTEND only these bytes of the line are read.
+        let code = self.in_locale(|| unsafe {
+            libc::regexec(one, line.as_ptr().cast(), 1, &mut place, flags)
+        });
+        // Nothing here can match no text, but a search that stays in its place would never end.
+        (code == 0 && place.rm_eo > place.rm_so)
+            .then_some((place.rm_so as usize, place.rm_eo as usize))
     }
 }
 
@@ -523,6 +556,34 @@ impl Parser<'_> {
     }
 }
 
+/// The pattern, and whether its answers are sure only for ASCII.
+fn parse(text: &str, syntax: Syntax, fold: bool, utf8: bool) -> Option<(Ast, bool)> {
+    if text.is_empty() || text.contains(['\n', '\0']) || utf8 && !text.is_ascii() {
+        return None;
+    }
+    let ripgrep = syntax == Syntax::Ripgrep;
+    let mut p = Parser {
+        text: text.as_bytes(),
+        at: 0,
+        extended: matches!(syntax, Syntax::Extended | Syntax::Ripgrep),
+        ripgrep,
+        utf8,
+        only_ascii: false,
+        fold,
+        depth: 0,
+    };
+    let ast = if syntax == Syntax::Fixed {
+        p.at = text.len();
+        Ast::Cat(text.bytes().map(|b| Ast::Set(p.set(|c| c == b))).collect())
+    } else {
+        p.alternatives()?
+    };
+    if p.at != text.len() || !ripgrep && empty(&ast).is_err() {
+        return None;
+    }
+    Some((ast, p.only_ascii || syntax == Syntax::Fixed && fold))
+}
+
 /// Can this match nothing at all, and does a mark such as `^` decide that? An error where
 /// several ways lead there: macOS follows the first alone, so `(^|\b)foo` is only `^foo`.
 fn empty(ast: &Ast) -> Result<Option<bool>, ()> {
@@ -595,6 +656,159 @@ fn texts(ast: &Ast, fold: bool) -> Option<Vec<Vec<u8>>> {
             found.into_iter().max_by_key(short)
         }
     }
+}
+
+/// How many characters, at least and at most.
+type Count = (usize, Option<usize>);
+
+/// Only `.` takes NUL and all other ASCII characters.
+fn dot(ast: &Ast) -> bool {
+    let first = match ast {
+        Ast::Any(ways) => ways.first(),
+        one => Some(one),
+    };
+    matches!(first, Some(Ast::Set([u64::MAX, u64::MAX, ..])))
+}
+
+/// A pattern such as `.{0,60}word.*` without the dots at its ends, and what they stand for.
+fn trimmed(ast: &Ast) -> (Ast, Count, Count) {
+    let dots = |part: &Ast| match part {
+        Ast::Repeat(one, min, max) if dot(one) => Some((*min, *max)),
+        one => dot(one).then_some((1, Some(1))),
+    };
+    let none = (0, Some(0));
+    if let Ast::Any(ways) = ast
+        && let [Ast::Cat(parts)] = &ways[..]
+    {
+        let (before, behind) = (parts.first().and_then(dots), parts.last().and_then(dots));
+        let middle = usize::from(before.is_some())..parts.len() - usize::from(behind.is_some());
+        if let Some(middle @ [_, ..]) = parts.get(middle) {
+            let (before, behind) = (before.unwrap_or(none), behind.unwrap_or(none));
+            return (Ast::Cat(middle.to_vec()), before, behind);
+        }
+    }
+    (ast.clone(), none, none)
+}
+
+/// All texts that this can match if they are few, with `fold` in small letters alone.
+fn every(ast: &Ast, fold: bool) -> Option<Vec<Vec<u8>>> {
+    let all: Vec<Vec<u8>> = match ast {
+        Ast::Set(set) => (0..=255u8)
+            .filter(|&b| has(set, b) && !(fold && b.is_ascii_uppercase()))
+            .map(|b| vec![b])
+            .collect(),
+        Ast::Any(ways) => {
+            let ways: Option<Vec<_>> = ways.iter().map(|way| every(way, fold)).collect();
+            ways?.concat()
+        }
+        Ast::Cat(parts) => {
+            let mut all = vec![Vec::new()];
+            for part in parts {
+                let next = every(part, fold)?;
+                if all.len() * next.len() > FEW {
+                    return None;
+                }
+                let longer = all.iter().flat_map(|text| {
+                    let ends = next.iter();
+                    ends.map(move |end| [&text[..], &end[..]].concat())
+                });
+                all = longer.collect();
+            }
+            all
+        }
+        Ast::Assert(_) | Ast::Repeat(..) => return None,
+    };
+    (all.len() <= FEW).then_some(all)
+}
+
+/// Texts with any characters around them, as in `.{0,60}(one|two).{0,60}`. Where the matches
+/// begin and end follows from the places of the texts.
+struct Around {
+    /// Finds the first text, and of those that begin there the longest.
+    texts: AhoCorasick,
+    /// One of them begins with another one, or is there twice.
+    alike: bool,
+    before: Count,
+    behind: Count,
+}
+
+impl Around {
+    fn new(mut texts: Vec<Vec<u8>>, fold: bool, before: Count, behind: Count) -> Option<Self> {
+        texts.sort_unstable();
+        Some(Self {
+            alike: texts.windows(2).any(|two| two[1].starts_with(&two[0])),
+            texts: AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .ascii_case_insensitive(fold)
+                .build(&texts)
+                .ok()?,
+            before,
+            behind,
+        })
+    }
+
+    /// A line with one of the texts can still be too short.
+    fn needs_more(&self) -> bool {
+        self.before.0 + self.behind.0 > 0
+    }
+
+    /// The first match from `from` on: the one that begins first, and of those the longest. An
+    /// error where only macOS knows it. With `wide` a character can have several bytes.
+    fn next(&self, line: &[u8], from: usize, wide: bool) -> Result<Option<(usize, usize)>, ()> {
+        let ((least, most), (after, far)) = (self.before, self.behind);
+        let ends = ahead(line, from, least, wide).zip(back(line, line.len(), after, wide));
+        let Some((first, last)) = ends else {
+            return Ok(None);
+        };
+        // The first text that begins at `at` or later, but not behind `until`.
+        let text = |at: usize, until: usize| {
+            let end = last.min(until + self.texts.max_pattern_len());
+            let input = (at <= end).then(|| Input::new(line).range(at..end))?;
+            self.texts.find(input).filter(|hit| hit.start() <= until)
+        };
+        let Some(hit) = text(first, last) else {
+            return Ok(None);
+        };
+        let start = most.and_then(|most| back(line, hit.start(), most, wide));
+        let start = start.map_or(from, |start| start.max(from));
+        // Every other text that a match from there can hold.
+        let until = most.and_then(|most| ahead(line, start, most, wide));
+        let until = until.unwrap_or(last);
+        let (mut at, mut end) = (hit.start(), hit.end());
+        while let Some(more) = text(at + 1, until) {
+            (at, end) = (more.start(), end.max(more.end()));
+        }
+        // Where two texts of one later match end alike, macOS can take that match for a longer one.
+        if self.alike && let Some(most) = most {
+            let late = ahead(line, hit.end(), after + most, wide).unwrap_or(last);
+            if text(until + 1, late).is_some() {
+                return Err(());
+            }
+        }
+        let stop = far.and_then(|far| ahead(line, end, far, wide));
+        Ok(Some((start, stop.unwrap_or(line.len()))))
+    }
+}
+
+/// Does a character begin here, or the line end?
+fn begins(line: &[u8], at: usize) -> bool {
+    line.get(at).is_none_or(|b| b & 0xc0 != 0x80)
+}
+
+/// The place `count` characters behind `at`. None if the line has fewer.
+fn ahead(line: &[u8], at: usize, count: usize, wide: bool) -> Option<usize> {
+    if !wide {
+        return Some(at + count).filter(|&end| end <= line.len());
+    }
+    (at..=line.len()).filter(|&at| begins(line, at)).nth(count)
+}
+
+/// The place `count` characters in front of `at`.
+fn back(line: &[u8], at: usize, count: usize, wide: bool) -> Option<usize> {
+    if !wide {
+        return at.checked_sub(count);
+    }
+    (0..=at).rev().filter(|&at| begins(line, at)).nth(count)
 }
 
 /// Add `ast` in front of the node `next` and return its first node.
@@ -833,49 +1047,30 @@ impl Lines {
         bounds: Bounds,
         utf8: bool,
     ) -> Option<Self> {
-        let ripgrep = syntax == Syntax::Ripgrep;
-        let mut only_ascii = false;
+        let mut only_ascii = bounds == Bounds::Word;
         let mut parts = Vec::new();
         for text in patterns {
-            if text.is_empty() || text.contains(['\n', '\0']) || utf8 && !text.is_ascii() {
-                return None;
-            }
-            let mut p = Parser {
-                text: text.as_bytes(),
-                at: 0,
-                extended: matches!(syntax, Syntax::Extended | Syntax::Ripgrep),
-                ripgrep,
-                utf8,
-                only_ascii: false,
-                fold,
-                depth: 0,
-            };
-            let ast = if syntax == Syntax::Fixed {
-                p.at = text.len();
-                Ast::Cat(text.bytes().map(|b| Ast::Set(p.set(|c| c == b))).collect())
-            } else {
-                p.alternatives()?
-            };
-            if p.at != text.len() || !ripgrep && empty(&ast).is_err() {
-                return None;
-            }
-            only_ascii |= p.only_ascii || syntax == Syntax::Fixed && fold;
+            let (ast, ascii) = parse(text, syntax, fold, utf8)?;
+            only_ascii |= ascii;
             parts.push(ast);
         }
         let mut ast = Ast::Any(parts);
         let sides = match bounds {
-            Bounds::Open => None,
+            Bounds::Open | Bounds::Parts => None,
             Bounds::Word => Some((Assert::OpenStart, Assert::OpenEnd)),
             Bounds::Line => Some((Assert::Begin, Assert::Last)),
         };
         if let Some((begin, end)) = sides {
             ast = Ast::Cat(vec![Ast::Assert(begin), ast, Ast::Assert(end)]);
         }
-        only_ascii |= bounds == Bounds::Word;
+        Self::build(&ast, fold, syntax == Syntax::Ripgrep, only_ascii)
+    }
+
+    fn build(ast: &Ast, fold: bool, ripgrep: bool, only_ascii: bool) -> Option<Self> {
         let mut nodes = vec![Node::Match];
-        let first = compile(&ast, 0, &mut nodes)?;
+        let first = compile(ast, 0, &mut nodes)?;
         let mut required = Vec::new();
-        let texts = texts(&ast, fold)
+        let texts = texts(ast, fold)
             .filter(|all| all.len() <= 64 && all.iter().all(|text| text.len() > 2))
             .and_then(|all| {
                 let ac = Texts::new(&all, fold)?;
@@ -904,14 +1099,94 @@ impl Lines {
         let mut lines = Self::new(patterns, syntax, fold, bounds, true)?;
         let patterns: Result<Vec<_>, _> = patterns.iter().map(|&p| CString::new(p)).collect();
         let (patterns, whole) = (patterns.ok()?, bounds == Bounds::Line);
+        lines.utf8 = true;
         lines.system = Some(LazyLock::new(Box::new(move || {
-            Expressions::new(&patterns, syntax, fold, whole, color)
+            Expressions::new(&patterns, syntax, fold, whole, color, true)
         })));
         Some(lines)
     }
 
+    /// The same for `-o` and one pattern, in the C locale too. `parts` gives the matches in a line.
+    pub(crate) fn with_parts(
+        pattern: &str,
+        syntax: Syntax,
+        fold: bool,
+        utf8: bool,
+    ) -> Option<Self> {
+        let (ast, only_ascii) = parse(pattern, syntax, fold, utf8)?;
+        // Behind a match without any text macOS grep goes on in a way of its own.
+        if empty(&ast) != Ok(None) {
+            return None;
+        }
+        let (middle, before, behind) = trimmed(&ast);
+        let texts = every(&middle, fold);
+        // A table for `.{0,60}word.{0,60}` would need a state for each of the characters in front of
+        // the word. Without them the word alone decides, and `find` looks at the least count.
+        let ast = match texts.is_some() || before.0 + behind.0 == 0 {
+            true => middle,
+            false => ast,
+        };
+        let around = match texts {
+            Some(texts) => Some(Box::new(Around::new(texts, fold, before, behind)?)),
+            None => None,
+        };
+        let pattern = [CString::new(pattern).ok()?];
+        Some(Self {
+            utf8,
+            parted: true,
+            around,
+            system: Some(LazyLock::new(Box::new(move || {
+                Expressions::new(&pattern, syntax, fold, false, true, utf8)
+            }))),
+            ..Self::build(&ast, fold, false, only_ascii)?
+        })
+    }
+
     fn system(&self) -> Option<&Expressions> {
         self.system.as_ref().and_then(|system| system.as_ref())
+    }
+
+    /// Whether the matches follow from the places of the texts, however long a line is.
+    pub(crate) fn quick(&self) -> bool {
+        self.around.is_some()
+    }
+
+    /// The matches in a line, one behind the other, as macOS grep finds them.
+    pub(crate) fn parts<'a>(&'a self, line: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let ascii = !self.utf8 || line.is_ascii();
+        let known = ascii || !self.only_ascii && std::str::from_utf8(line).is_ok();
+        let around = self.around.as_deref().filter(|_| known);
+        let (mut from, mut asked) = (0, false);
+        std::iter::from_fn(move || {
+            let quick = around.and_then(|around| around.next(line, from, !ascii).ok());
+            let (start, end) = match quick {
+                Some(place) => place?,
+                None => {
+                    if !std::mem::replace(&mut asked, true) {
+                        self.asked.fetch_add(line.len(), Relaxed);
+                    }
+                    let few = !crate::EMBEDDED || self.asked.load(Relaxed) <= ASKED;
+                    let Some(system) = self.system().filter(|_| few) else {
+                        self.failed.store(true, Relaxed);
+                        return None;
+                    };
+                    system.place(line, from)?
+                }
+            };
+            from = end;
+            Some(&line[start..end])
+        })
+    }
+
+    /// So much went to macOS that it takes longer than to open the files.
+    pub(crate) fn hard(&self) -> bool {
+        self.asked.load(Relaxed) > 256 << 10
+    }
+
+    /// The lines come from a file. Another program reads them again as fast and has the first
+    /// matches sooner, so a shell leaves them to it behind `most` bytes.
+    pub(crate) fn leave_after(&self, most: usize) {
+        self.asked.store(ASKED - most, Relaxed);
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -1049,8 +1324,12 @@ impl Lines {
             texts: None,
             required: Vec::new(),
             only_ascii: false,
+            utf8: false,
             system: None,
             failed: AtomicBool::new(false),
+            parted: false,
+            around: None,
+            asked: AtomicUsize::new(0),
         })
     }
 
@@ -1093,6 +1372,23 @@ impl Lines {
 
     /// A place inside or at the end of the first matching line. `data` starts with a line.
     pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
+        let mut at = 0;
+        loop {
+            let hit = at + self.candidate(data.get(at..)?)?;
+            // The table knows only the middle of `.{2,9}word.{2,9}`.
+            if !self.around.as_deref().is_some_and(Around::needs_more) {
+                return Some(hit);
+            }
+            let start = memrchr(b'\n', &data[at..hit]).map_or(at, |i| at + i + 1);
+            let end = memchr(b'\n', &data[hit..]).map_or(data.len(), |i| hit + i);
+            if self.parts(&data[start..end]).next().is_some() {
+                return Some(hit);
+            }
+            at = end + 1;
+        }
+    }
+
+    fn candidate(&self, data: &[u8]) -> Option<usize> {
         let Some(texts) = &self.texts else {
             return self.rows(data);
         };
@@ -1110,7 +1406,7 @@ impl Lines {
 
     /// The table decides, except for lines that only macOS can judge in a UTF-8 locale.
     fn rows(&self, data: &[u8]) -> Option<usize> {
-        if self.system.is_none() {
+        if !self.utf8 {
             return self.scan(data);
         }
         let mut look = Look::from(0);
@@ -1431,6 +1727,133 @@ fn lines_match_like_macos_grep() {
     assert!(known > cases / 5, "{known}");
     // Lines that only the locale can decide.
     assert!(asked > cases / 20, "{asked}");
+}
+
+/// `-o` prints every match of a line. The ones between any characters come without regexec.
+#[test]
+fn parts_are_the_matches_that_macos_grep_prints() {
+    use std::io::Write;
+    // JUTILS_CASES=20000 for the long comparison.
+    let cases: usize = std::env::var("JUTILS_CASES").map_or(150, |v| v.parse().unwrap());
+    let mut seed = std::env::var("JUTILS_SEED").map_or(9u64, |v| v.parse().unwrap());
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    const DOTS: &[&str] = &[
+        "", "", ".", ".*", ".+", "..", ".?", ".{0,2}", ".{1,3}", ".{2}", ".{0,9}", ".{3,}", ".{0,40}",
+        ".{0,255}", ".{60}",
+    ];
+    const WORDS: &[&str] = &[
+        "a", "b", "ab", "ba", "aab", "aba", "abab", "foo", "fo", "ofo", "k", "Sa", "foo", "ab",
+    ];
+    const OTHER: &[&str] = &[
+        "\\.", "[ab]", "[^a]", "[a-b]o", "a.", "a+", "ab?", "\\bab", "ab\\b", "^a", "b$", "\\wo",
+        "[[:alpha:]]b", "oo*", "a.*b", "(ab)+", "\\<a", "[k]", "(a|^b)o", "a{2}",
+    ];
+    const TEXT: &[&str] = &[
+        "a", "a", "a", "b", "b", "b", "f", "o", "o", "ab", "foo", "k", "K", "s", "A", "B", "F", " ", ".",
+        "_", "x", "\r", "\u{e9}", "\u{20ac}", "\u{1f600}", "\u{212a}", "\u{17f}", "\u{ffff}", "\u{301}",
+    ];
+    let (mut known, mut quick) = (0, 0);
+    for case in 0..cases {
+        let mut words: Vec<_> = (0..1 + pick(4)).map(|_| WORDS[pick(WORDS.len())]).collect();
+        if pick(3) == 0 {
+            words[0] = OTHER[pick(OTHER.len())];
+        }
+        let middle = match pick(4) {
+            0 => words.concat(),
+            1 => words[0].to_owned(),
+            _ => format!("({})", words.join("|")),
+        };
+        let [before, behind] = [0; 2].map(|_| DOTS[pick(DOTS.len())]);
+        let mut pattern = format!("{before}{middle}{behind}");
+        let (flag, syntax) = [
+            ("-E", Syntax::Extended),
+            ("-G", Syntax::Basic),
+            ("-F", Syntax::Fixed),
+        ][pick(6).min(3) % 3];
+        if syntax == Syntax::Basic {
+            let special = |c: char| if "(){}|+?".contains(c) { format!("\\{c}") } else { c.into() };
+            pattern = pattern.chars().map(special).collect();
+        } else if syntax == Syntax::Fixed {
+            pattern = words[0].to_owned();
+        }
+        let (fold, utf8) = (pick(3) == 0, pick(2) == 0);
+        let Some(lines) = Lines::with_parts(&pattern, syntax, fold, utf8) else {
+            continue;
+        };
+        known += 1;
+        quick += usize::from(lines.around.is_some());
+        let letters = if pick(2) == 0 { TEXT.len() } else { TEXT.len() - 7 };
+        let row = |pick: &mut dyn FnMut(usize) -> usize| {
+            let long = [4, 12, 12, 12, 40, 40, 40, 700][pick(8)];
+            let row: Vec<_> = (0..pick(long)).map(|_| TEXT[pick(letters)]).collect();
+            row.concat()
+        };
+        let rows: Vec<_> = (0..30).map(|_| row(&mut pick)).collect();
+        let mut text = rows.join("\n").into_bytes();
+        if utf8 && pick(3) == 0 {
+            // Bytes that are no character, and the start of one.
+            for b in &mut text {
+                *b = match b {
+                    b'_' => 0xff,
+                    b'x' => 0xc3,
+                    _ => *b,
+                };
+            }
+        }
+        if pick(8) == 0 {
+            // With a NUL in the first 32 KB macOS grep would read all of it byte by byte.
+            text.splice(..0, [&[b'~'; 32768][..], b"\nab\0ab\n"].concat());
+        }
+        let mut got = Vec::new();
+        let (mut at, mut number) = (0, 1);
+        while let Some(hit) = lines.find(&text[at..]) {
+            let start = memrchr(b'\n', &text[..at + hit]).map_or(0, |i| i + 1);
+            let end = memchr(b'\n', &text[at + hit..]).map_or(text.len(), |i| at + hit + i);
+            number += text[at..start].iter().filter(|&&b| b == b'\n').count();
+            let before = got.len();
+            for part in lines.parts(&text[start..end]) {
+                got.extend(format!("{number}:").bytes());
+                got.extend(part);
+                got.push(b'\n');
+            }
+            assert!(got.len() > before, "case {case} {pattern:?} chose a line without a match");
+            number += 1;
+            at = (end + 1).min(text.len());
+        }
+        assert!(!lines.failed());
+        let mut cmd = std::process::Command::new("/usr/bin/grep");
+        cmd.env("LC_ALL", if utf8 { "en_US.UTF-8" } else { "C" });
+        cmd.args([flag, "-aon"]).args(fold.then_some("-i"));
+        let mut child = cmd
+            .args(["-e", &pattern])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let want = std::thread::scope(|scope| {
+            // Its answer can be longer than a pipe holds.
+            scope.spawn(move || input.write_all(&text));
+            child.wait_with_output().unwrap()
+        });
+        let rows = |out: &[u8]| -> Vec<_> {
+            let rows = out.split(|&b| b == b'\n');
+            rows.map(|row| row.escape_ascii().to_string()).collect()
+        };
+        let (got, said) = (rows(&got), rows(&want.stdout));
+        let other = got.iter().zip(&said).find(|(got, want)| got != want);
+        assert!(
+            want.stderr.is_empty() && got == said,
+            "case {case} {flag} {pattern:?} fold {fold} utf8 {utf8} {other:?}"
+        );
+    }
+    assert!(known > cases * 2 / 3 && quick > cases / 4, "{known} {quick}");
 }
 
 /// The packed search takes blocks of 16 bytes, so 16 places to start are all there are.

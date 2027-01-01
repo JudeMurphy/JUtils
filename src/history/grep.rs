@@ -8,7 +8,7 @@ use super::status::{Call, Caller, Inside, open, shared, untouched, whole};
 use super::*;
 use crate::crowd::{Files, SMALL, THREADS, Turns};
 use crate::files::privacy::private;
-use crate::lines::{Bounds, Expressions, Lines, Syntax};
+use crate::lines::{Bounds, Expressions, Syntax};
 use crate::named::{Output, choose};
 use crate::records::verified_utf8_locale;
 use crate::tree::{Matcher, Request};
@@ -47,6 +47,8 @@ pub(crate) struct Ask<'a> {
     names: bool,
     /// `-I` passes over binary files.
     text_only: bool,
+    /// `-o` prints every match without the rest of its line.
+    only: bool,
     show: Show,
     before: usize,
     after: usize,
@@ -66,6 +68,7 @@ impl<'a> Ask<'a> {
             numbered: false,
             names: true,
             text_only: false,
+            only: false,
             show: Show::Lines,
             before: 0,
             after: 0,
@@ -89,6 +92,7 @@ impl<'a> Ask<'a> {
                     "fixed-strings" => ask.syntax = Syntax::Fixed,
                     "name-only" | "files-with-matches" => ask.shows(Show::Names)?,
                     "count" => ask.shows(Show::Counts)?,
+                    "only-matching" => ask.only = true,
                     "no-color" | "color=never" => {}
                     _ => return None,
                 }
@@ -105,6 +109,7 @@ impl<'a> Ask<'a> {
                     'n' => ask.numbered = true,
                     'i' => ask.fold = true,
                     'I' => ask.text_only = true,
+                    'o' => ask.only = true,
                     'h' => ask.names = false,
                     'H' => ask.names = true,
                     'E' => ask.syntax = Syntax::Extended,
@@ -164,6 +169,9 @@ impl<'a> Ask<'a> {
         if !ask.parted && words.iter().any(|word| word.starts_with('-')) {
             return None;
         }
+        if ask.only && ask.before + ask.after > 0 {
+            return None;
+        }
         ask.paths = words.to_vec();
         let length: usize = ask.patterns.iter().map(|p| p.len()).sum();
         let usual = |p: &&str| !p.is_empty() && !p.contains(['\n', '\0']);
@@ -212,6 +220,11 @@ enum Find<'a> {
 impl<'a> Find<'a> {
     fn new(ask: &Ask<'a>, utf8: bool) -> Option<Self> {
         let patterns = &ask.patterns;
+        let bounds = if ask.only {
+            Bounds::Parts
+        } else {
+            Bounds::Open
+        };
         let special = |p: &&str| p.contains(|c| "$()*+.?[\\^{|".contains(c));
         let specials = patterns.iter().filter(|p| special(p)).count();
         if ask.syntax == Syntax::Fixed || specials == 0 {
@@ -223,12 +236,10 @@ impl<'a> Find<'a> {
                 return None;
             }
             let matcher = match patterns[..] {
-                [one] if !ask.fold => Matcher::Text(memmem::Finder::new(one), false),
-                _ => {
-                    let bounds = Bounds::Open;
-                    let lines = Lines::new(patterns, Syntax::Fixed, ask.fold, bounds, false);
-                    Matcher::Lines(lines?)
+                [one] if !ask.fold && !ask.only => {
+                    Matcher::Text(memmem::Finder::new(one), false)
                 }
+                _ => Request::matcher(patterns, Syntax::Fixed, ask.fold, bounds, None)?,
             };
             let letters = |p: &&str| p.contains(['k', 'K', 's', 'S']);
             let alike = ask.fold && utf8 && patterns.iter().any(letters);
@@ -253,7 +264,7 @@ impl<'a> Find<'a> {
             return None;
         }
         let utf8 = utf8.then_some(true);
-        let matcher = Request::matcher(patterns, ask.syntax, ask.fold, Bounds::Open, utf8)?;
+        let matcher = Request::matcher(patterns, ask.syntax, ask.fold, bounds, utf8)?;
         // Git finds one more empty line behind the end of a file.
         if matcher.find(b"\n").is_some() {
             return None;
@@ -269,11 +280,15 @@ impl<'a> Find<'a> {
         ask: &Ask,
         utf8: bool,
     ) -> Option<Vec<(usize, usize)>> {
+        // Where the matches in such lines are only Git knows. With a limit nobody asks for that.
+        let sure = |chosen: Vec<_>| {
+            (!ask.only || limit == 1 || chosen.is_empty()).then_some(chosen)
+        };
         let (matcher, exact) = match self {
             Self::Text(matcher, alike) => {
                 let there = |(sign, _): &(&str, _)| memmem::find(rows, sign.as_bytes()).is_some();
                 if *alike && !rows.is_ascii() && ALIKE.iter().any(there) {
-                    return Some(each(rows, limit, |line| {
+                    return sure(each(rows, limit, |line| {
                         matcher.find(&letters(line)).is_some()
                     }));
                 }
@@ -292,12 +307,11 @@ impl<'a> Find<'a> {
                 let exact = exact.as_ref()?;
                 // An error in one line hides only that line.
                 let hit = |line: &[u8]| !matcher.absent(line) && exact.matches(line);
-                return Some(each(rows, limit, hit));
+                return sure(each(rows, limit, hit));
             }
         }
         let chosen = choose(&|rows| matcher.find(rows), rows, false, limit);
-        let failed = matches!(matcher, Matcher::Lines(lines) if lines.failed());
-        (!failed).then_some(chosen)
+        (!matcher.failed()).then_some(chosen)
     }
 }
 
@@ -416,8 +430,7 @@ impl<'a> Asked<'a> {
         files: Vec<(u32, String)>,
     ) -> Option<Self> {
         // The name in front of a line tells the files apart, and Git can lose a line between them.
-        let told = ask.names || ask.show != Show::Lines && ask.show != Show::Counts;
-        if !told || ask.context() || files.len() > 64 || files.iter().any(|f| f.1.contains(':')) {
+        if ask.context() || files.len() > 64 || files.iter().any(|f| f.1.contains(':')) {
             return None;
         }
         let mut git = std::process::Command::new(git);
@@ -431,6 +444,7 @@ impl<'a> Asked<'a> {
             (ask.numbered, "-n"),
             (ask.fold, "-i"),
             (ask.text_only, "-I"),
+            (ask.only, "-o"),
             (ask.show == Show::Names, "-l"),
             (ask.show == Show::Counts, "-c"),
             (ask.show == Show::Nothing, "-q"),
@@ -468,17 +482,21 @@ impl<'a> Asked<'a> {
         let mut parts = Parts::new();
         let mut files = self.files.iter().peekable();
         for line in out.split_inclusive(|&b| b == b'\n') {
+            // What the answer has of a line about this file.
             let of = |name: &str| match self.ask.show {
-                Show::Names => line == format!("{name}\n").as_bytes(),
+                Show::Names => (line == format!("{name}\n").as_bytes()).then_some(line),
+                _ if line == format!("Binary file {name} matches\n").as_bytes() => Some(line),
                 _ => {
-                    line.strip_prefix(name.as_bytes())
-                        .is_some_and(|rest| rest.starts_with(b":"))
-                        || line == format!("Binary file {name} matches\n").as_bytes()
+                    let rest = line.strip_prefix(name.as_bytes())?.strip_prefix(b":")?;
+                    Some(if self.ask.names { line } else { rest })
                 }
             };
-            while !of(&files.peek()?.1) {
-                files.next();
-            }
+            let line = loop {
+                match of(&files.peek()?.1) {
+                    Some(line) => break line,
+                    None => files.next(),
+                };
+            };
             let row = files.peek()?.0;
             match parts.last_mut() {
                 Some(last) if last.0 == row => last.1.extend_from_slice(line),
@@ -627,7 +645,20 @@ impl Search<'_> {
                     before: ask.before,
                     after: ask.after,
                 };
-                out.file(ask.names.then_some(name.as_bytes()), rows, &chosen);
+                let name = ask.names.then_some(name.as_bytes());
+                let (Find::Text(matcher, _) | Find::Lines(matcher, _)) = &self.find;
+                match matcher.parted() {
+                    Some(lines) => {
+                        // macOS takes longer for the matches than it took to open the file.
+                        let long = !lines.quick() && rows.len() <= 2 << 20;
+                        let _away = long.then(|| self.turns.away());
+                        if long && lines.hard() {
+                            self.turns.over();
+                        }
+                        out.parts(name, rows, &chosen, lines, 0)?;
+                    }
+                    None => out.file(name, rows, &chosen),
+                }
                 text = out.text;
             }
         }

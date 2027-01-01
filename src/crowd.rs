@@ -352,6 +352,16 @@ impl Turns {
         }
     }
 
+    /// The time goes to a hard pattern, so turns do not help any more.
+    pub(crate) fn over(&self) {
+        // While the files come one at a time this thread has the lock itself.
+        if let Ok(mut turn) = self.turn.try_lock() {
+            turn.end();
+            self.set(&turn);
+            self.left.store(isize::MAX / 2, Ordering::Relaxed);
+        }
+    }
+
     /// This thread opens nothing until the answer is dropped.
     pub(crate) fn away(&self) -> Away<'_> {
         self.leave();
@@ -1465,7 +1475,12 @@ pub(crate) mod tests {
         let last = (0..30).fold(None, |_, _| {
             let turns = Turns::at(places);
             assert!((0..FIRST).all(|_| turns.take().is_none()));
-            let one = (0..100).all(|_| turns.take().is_some());
+            let one = (0..100).all(|_| {
+                let turn = turns.take();
+                // A hard pattern in such a file must not wait for this thread itself.
+                turns.over();
+                turn.is_some()
+            });
             assert!(one, "one thread at a time goes on");
             Some(turns)
         });

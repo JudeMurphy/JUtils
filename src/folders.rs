@@ -1934,7 +1934,7 @@ fn named_searches_answer_like_grep_and_ripgrep() {
         }
         let mut options = Vec::new();
         for option in [
-            "-n", "-i", "-v", "-x", "-c", "-l", "-H", "-A1", "-B2", "-C3", "-A0", "-F",
+            "-n", "-i", "-v", "-x", "-c", "-l", "-H", "-A1", "-B2", "-C3", "-A0", "-F", "-o",
         ] {
             if pick(if option == "-n" { 2 } else { 7 }) == 0 {
                 options.push(option.to_owned());

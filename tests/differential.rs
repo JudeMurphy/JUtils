@@ -2237,11 +2237,11 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
         "-rn needle u none/ --include=none --include=x*",
         "-rnA1 needle none u t",
         "-rnB1 needle t u none",
+        "-rno needle none u t",
+        "-rhoE ne+|le t/z u",
     ];
     // macOS grep does these in place of the process, so nothing runs on after its end.
     let other = [
-        "-rno needle none u t",
-        "-rhoE ne+|le t/z u",
         "-rw needle u",
         "-ranob needle u folder",
         "-rnm0 needle t/a u",

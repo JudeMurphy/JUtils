@@ -51,7 +51,7 @@ pub(crate) fn by_blocks(path: &str) -> Option<File> {
 }
 
 // The shell waits for its own reads and keeps what they return, so its files have a limit.
-fn sized(path: &str, most: u64) -> Option<(File, fs::Metadata)> {
+pub(crate) fn sized(path: &str, most: u64) -> Option<(File, fs::Metadata)> {
     if (crate::SESSION || crate::EMBEDDED) && privacy::private(path) {
         return None;
     }

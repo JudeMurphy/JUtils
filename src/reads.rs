@@ -157,6 +157,13 @@ pub fn recursive(args: &[&str]) -> bool {
     tree::recursive(args)
 }
 
+/// Whether the standalone command finds the parts of lines that these arguments of grep ask for
+/// sooner than macOS grep, also in a large file.
+#[cfg(target_os = "macos")]
+pub fn grep_parts(args: &[&str]) -> bool {
+    named::quick(args)
+}
+
 /// What macOS grep would print for the arguments after its name when they ask for folders, for a
 /// shell in the folder `cwd`. It never reads the file `output`. `enough` gets each piece of the
 /// answer in order and says when nobody reads any more. If that reader gets the messages too, the
@@ -492,7 +499,7 @@ fn grep(
         return result.ok();
     }
     out.0.truncate(before);
-    named::run(cwd, args, !c, out)?.ok()
+    named::within(cwd, args, !c, out.short(), out)?.ok()
 }
 
 /// Stream cat FILE | wc -l through the CLI counter without staging the file.
@@ -787,7 +794,8 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
         grep foo, grep -v foo, grep -i FOO, grep -c o, grep -vc o, grep -n a, grep -E foo|b$, \
         grep -vE ^foo|x, grep -nE [a-f]o+, grep -iE FOO|X, grep -A1 bar, grep -n -B1 -A2 b, \
         grep -q foo, grep -l foo, grep -Hn foo, grep -Hc foo, grep -F a:b, grep -Fx foo, \
-        grep -h foo, grep foo -, grep -v -e foo -e x, grep .";
+        grep -h foo, grep foo -, grep -v -e foo -e x, grep ., grep -no o, \
+        grep -oE .{0,2}(b|a).?, grep -ohi F.*O";
     // The same with lines that begin with a number.
     let sorts = "sort -n, sort -rn, sort -n -r, sort -nr, uniq -c, sort -u";
     let mut answered = [0; 2];
@@ -819,7 +827,7 @@ fn filters_answer_like_the_programs_behind_a_pipe() {
     // What the programs refuse, read in their own way or take from files.
     for call in "tail -0, tail -n 0, tail -n 010, tail -n +0, tail +0, tail -+2, tail -r, tail -f, \
         tail -n 2 x, cut -c1-2,4, cut -c0-1, cut -c3-1, cut -c, grep, grep foo x, grep -r foo, \
-        grep -m1 foo, grep -o foo, grep -f x, grep -Z foo, head -c 3, sort -k2, sort -t: -k2, \
+        grep -m1 foo, grep -ow foo, grep -f x, grep -Z foo, head -c 3, sort -k2, sort -t: -k2, \
         sort -ru, sort -nu, sort -h, sort x, sort -, uniq -d, uniq x"
         .split(", ")
     {

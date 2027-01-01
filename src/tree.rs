@@ -59,10 +59,29 @@ impl Matcher<'_> {
             Self::Lines(lines) => lines.texts().map(|texts| texts.all.max_pattern_len()),
         }
     }
+
+    /// With `-o` it knows the matches in a line.
+    pub(crate) fn parted(&self) -> Option<&Lines> {
+        match self {
+            Self::Lines(lines) if lines.parted => Some(lines),
+            _ => None,
+        }
+    }
+
+    /// It knows them in a large file sooner than macOS grep.
+    pub(crate) fn quick(&self) -> bool {
+        self.parted().is_some_and(Lines::quick)
+    }
+
+    /// A line could not be judged, so the answers are not sure.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self, Self::Lines(lines) if lines.failed())
+    }
 }
 
 pub(crate) struct Request<'a> {
     pub(crate) matcher: Matcher<'a>,
+    pub(crate) utf8: bool,
     /// macOS grep reads a file with NUL byte by byte, whatever the locale.
     pub(crate) bytes: Option<Matcher<'a>>,
     /// Decides for plain text in lines that are no valid text, in a UTF-8 locale.
@@ -174,7 +193,8 @@ impl<'a> Request<'a> {
         let (short, long, mut roots) = words(args)?;
         let given = |c| short.iter().any(|&(flag, _)| flag == c);
         if !(given('r') || given('R'))
-            || short.iter().any(|(c, _)| !"rRnlhHEFGiIxseABC".contains(*c))
+            || short.iter().any(|(c, _)| !"rRnlhHEFGiIxseABCo".contains(*c))
+            || given('o') && short.iter().any(|(c, _)| "xABC".contains(*c))
             || given('h') && given('H')
             || std::env::var_os("GREP_OPTIONS").is_some()
         {
@@ -230,6 +250,8 @@ impl<'a> Request<'a> {
         }
         let bounds = if given('x') {
             Bounds::Line
+        } else if given('o') {
+            Bounds::Parts
         } else {
             Bounds::Open
         };
@@ -254,6 +276,7 @@ impl<'a> Request<'a> {
         for (c, word) in [
             ('n', "-n"),
             ('l', "-l"),
+            ('o', "-o"),
             ('i', "-i"),
             ('I', "-I"),
             ('x', "-x"),
@@ -272,6 +295,7 @@ impl<'a> Request<'a> {
         let below = [&["-r"], &long[..], &single[..]].concat();
         Some(Self {
             matcher,
+            utf8,
             bytes,
             broken,
             roots,
@@ -309,7 +333,8 @@ impl<'a> Request<'a> {
 
     /// A line could not be judged, so the answers are not sure.
     pub(crate) fn failed(&self) -> bool {
-        matches!(&self.matcher, Matcher::Lines(lines) if lines.failed())
+        self.matcher.failed()
+            || self.bytes.as_ref().is_some_and(Matcher::failed)
             || self.broken.as_ref().is_some_and(Lines::failed)
     }
 
@@ -321,6 +346,13 @@ impl<'a> Request<'a> {
         bounds: Bounds,
         utf8: Option<bool>,
     ) -> Option<Matcher<'a>> {
+        if bounds == Bounds::Parts {
+            let &[pattern] = patterns else {
+                return None;
+            };
+            let lines = Lines::with_parts(pattern, syntax, fold, utf8.is_some());
+            return lines.map(Matcher::Lines);
+        }
         if let &[pattern] = patterns
             && !fold
             && bounds == Bounds::Open
@@ -392,4 +424,6 @@ fn a_path_that_goes_to_macos_grep_alone_keeps_its_options() {
     let request = Request::new(&args, false).unwrap();
     let want = "-r --include=*.c --exclude=a* --exclude-dir=t -h -s -G -e a --";
     assert_eq!(request.below.join(" "), want);
+    let request = Request::new(&["-rhoE", ".{0,9}a", "t"], true).unwrap();
+    assert_eq!(request.single.join(" "), "-h -o -E -e .{0,9}a --");
 }

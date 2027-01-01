@@ -1175,6 +1175,13 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
             "grep -nF x.y",
             "grep -c -e (",
             "grep -nC1 bar -- *.txt",
+            "grep -no foo",
+            "grep -oh foo -- *.txt *.ts",
+            "grep -noE .{0,3}(foo|bar).{0,2} -- a.txt *.md *.ts",
+            "grep -oE foo. -- bin.dat a.txt",
+            "grep -hoiE [a-f]+o+ -- src a.txt",
+            "grep --only-matching -c foo",
+            "grep -lo foo",
             "grep -n foo a.txt src/deep",
             "grep foo -- nothere",
             "--no-optional-locks grep -n foo -- *.ts :!*.test.ts",
@@ -1185,6 +1192,7 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
             "grep -hin key HEAD -- fold.txt a.txt",
             "grep -l foo HEAD~0 -- *.ts *.dat :!src/deep/b.test.ts",
             "grep -nC1 foo topic -- src",
+            "grep -no o. HEAD -- src",
             "grep -nI foo HEAD --",
             "grep foo HEAD -- nothere src/dee",
             "-C src grep -n foo HEAD -- .. :!../topic",
@@ -1210,6 +1218,9 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
             "grep -A 010 foo -- a.txt",
             "grep -B 08 foo a.txt",
             "grep -lin foo a.txt",
+            "grep -oC1 foo a.txt",
+            "grep -o -e foo -e bar",
+            "grep -oE x*",
             "grep -head a.txt",
             "grep -nE foo|",
             "grep -nE \\bfoo",
@@ -1226,13 +1237,18 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
         ] {
             left(line);
         }
+        // Only Git knows which parts of a line match when its bytes are no text.
+        match locale {
+            "C" => own(&repo, "grep -noE o. -- broken.txt"),
+            _ => left("grep -noE o. -- broken.txt"),
+        }
         // Git ends with an error for a name that no file can have.
         place.left_to_git(&["grep", "foo", "a.txt", &"x".repeat(300)]);
         // Git alone opens a private file, and its lines stand in their place.
         place.write(".env.example", "foo\n");
         place.write("server.pem", "foo\n");
         place.run(&["add", ".env.example", "server.pem"]);
-        for line in ["grep -n foo", "grep -c foo", "grep -l foo", "grep -hn foo"] {
+        for line in ["grep -n foo", "grep -no foo", "grep -c foo", "grep -l foo", "grep -hn foo"] {
             left(line);
         }
         place.commit();
@@ -1278,15 +1294,16 @@ fn a_search_takes_untouched_files_out_of_packs() {
         place.commit();
         place.run(&["repack", "-adq"]);
         // Whoever opens one of the many files gets an error.
-        let shut = |args: &[&str]| {
+        let shut_but = |args: &[&str], more: &str| {
             let many = repo.join("many");
             let rule = format!(
-                "(deny file-read-data (require-all (subpath \"{}\") (vnode-type REGULAR-FILE)))",
+                "(deny file-read-data (require-all (subpath \"{}\") (vnode-type REGULAR-FILE))){more}",
                 many.display()
             );
             let args = [&["git"], args].concat();
             place.sandbox_and(&repo, &args, &rule).output().unwrap()
         };
+        let shut = |args: &[&str]| shut_but(args, "");
         for args in [
             &["grep", "-n", "foo [1-5]", "--", ":!many/large.txt"][..],
             &["grep", "-c", "foo", "--", "many/0*"],
@@ -1304,6 +1321,21 @@ fn a_search_takes_untouched_files_out_of_packs() {
             Some(126),
             "the large one has to be opened"
         );
+        same();
+        // Git reads the private files and no other one, also when no name is in front of a line.
+        place.write("keys/a", "foo 2: foo 3\n");
+        place.write("many/.env.example", "foo 4\nfoo\0");
+        place.run(&["add", "."]);
+        for options in ["-n", "-hn", "-ho", "-hc", "-l"] {
+            let args = ["grep", options, "foo [1-5]", "--", ":!many/large.txt"];
+            let env = repo.join("many/.env.example");
+            let more = format!(
+                "(allow process-exec*)(allow file-read-data (literal \"{}\"))",
+                env.display()
+            );
+            assert_eq!(shut_but(&args, &more), place.real(&repo, &args), "{args:?}");
+        }
+        place.run(&["rm", "-qf", "keys/a", "many/.env.example"]);
         same();
         // Another text of the same length and with the old time, in the second of the first one.
         // Not even `git status` sees that.
@@ -1438,7 +1470,7 @@ fn random_searches_have_the_lines_of_git() {
         "12 34",
         "Foo",
     ];
-    const PATTERNS: [&str; 24] = [
+    const PATTERNS: [&str; 25] = [
         "foo",
         "key",
         "set",
@@ -1463,6 +1495,7 @@ fn random_searches_have_the_lines_of_git() {
         "fn main",
         "foo$",
         "[0-9]{2}",
+        ".{0,2}(foo|key|f).{0,3}",
     ];
     const PATHS: [&str; 12] = [
         "src",
@@ -1544,7 +1577,7 @@ fn random_searches_have_the_lines_of_git() {
                 _ => {}
             }
             let mut args = vec!["grep"];
-            for option in ["-n", "-i", "-I", "-h", "-l", "-c", "-C1"] {
+            for option in ["-n", "-i", "-I", "-h", "-l", "-c", "-C1", "-o"] {
                 args.extend((seed.below(5) == 0).then_some(option));
             }
             args.extend([Some("-E"), Some("-F"), None, None][seed.below(4)]);
