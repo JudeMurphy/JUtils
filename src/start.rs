@@ -55,7 +55,7 @@ jumps! {
         "__error" "access" "chdir" "chroot" "close" "dup" "dup2" "faccessat" "fchdir" "fchmod"
         "fclonefileat" "fcntl" "fgetattrlist" "fgetxattr" "flistxattr" "flock" "fsetattrlist"
         "fstat" "fstatat" "fstatfs" "getattrlist" "getattrlistbulk" "getegid" "geteuid" "getgid" "getpgid" "getpid" "getppid"
-        "getrlimit" "getrusage" "getuid" "host_processor_info" "ioctl" "kevent" "kill" "kqueue" "listxattr" "lseek" "lstat"
+        "getrlimit" "getrusage" "getuid" "host_processor_info" "ioctl" "kevent" "kevent64" "kill" "kqueue" "listxattr" "lseek" "lstat"
         "mach_host_self" "mkdir" "mmap" "munmap" "open" "openat" "pathconf" "pipe" "poll"
         "posix_spawn_file_actions_adddup2" "posix_spawn_file_actions_destroy"
         "posix_spawn_file_actions_init" "posix_spawnattr_destroy" "posix_spawnattr_init"
