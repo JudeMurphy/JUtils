@@ -1304,6 +1304,29 @@ fn pipes_in_place_of_rules_are_left_to_ripgrep() {
     }
 }
 
+/// With `/dev/null` the search went to ripgrep with four threads, and next to other searches it
+/// took twice as long as ripgrep itself.
+#[test]
+fn a_search_for_the_exit_code_alone_needs_no_ripgrep() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("t")).unwrap();
+    fs::write(dir.path().join("t/a"), "x\n").unwrap();
+    for (word, code) in [("x", 0), ("y", 1)] {
+        let status = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .args(["rg", "-n", word, "t"])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .env_remove("COMMAND_MODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{word}");
+    }
+}
+
 /// Any repository can bring such a rule along.
 #[test]
 fn a_rule_with_many_stars_takes_no_time() {

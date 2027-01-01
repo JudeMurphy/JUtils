@@ -568,7 +568,10 @@ fn main() -> ExitCode {
     let discard = fast && destination.as_ref().is_some_and(is_dev_null);
     let result = match (tool, parsed.as_deref()) {
         ("rg", Some(a)) if discard => {
-            records::run_retaining_grep(tool, a, &mut out, None, c, None, true)
+            let one = records::run_retaining_grep(tool, a, &mut out, None, c, None, true);
+            #[cfg(target_os = "macos")]
+            let one = one.or_else(|| folders::run(a, folders::quiet(0), None, &mut out));
+            one
         }
         ("grep", Some(a)) if fast => match grep_or_native(a, c, discard, &mut out) {
             Ok(result) => Some(result),
