@@ -688,7 +688,11 @@ fn rg_large_tail_reads_through_eof_while_head_and_unusual_paths_keep_pipe_status
     let root = dir.path();
     let bin = root.join("rg");
     // Reproduce an early pipe close deterministically, independent of pipe capacity.
-    fs::write(&bin, "#!/bin/sh\nprintf '1:foo\\n2:foo\\n3:foo\\n'\nexit 1\n").unwrap();
+    fs::write(
+        &bin,
+        "#!/bin/sh\nprintf '1:foo\\n2:foo\\n3:foo\\n'\nexit 1\n",
+    )
+    .unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     let mut log = fs::File::create(root.join("log")).unwrap();
     let mut block = b"foo\n".repeat(1 << 18);

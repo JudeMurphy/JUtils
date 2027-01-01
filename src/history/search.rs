@@ -88,9 +88,8 @@ fn writes(arg: &str) -> bool {
         -p -u --patch -s --no-patch --stat --shortstat --numstat --summary --raw --name-only \
         --name-status --no-decorate --no-ext-diff --pickaxe-all ";
     let among = |all: &str, word: &str| !word.contains(' ') && all.contains(&format!(" {word} "));
-    let number = |text: &str| {
-        (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
-    };
+    let number =
+        |text: &str| (1..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
     let Some((option, value)) = arg.split_once('=') else {
         return among(WHOLE, arg);
     };
@@ -99,13 +98,19 @@ fn writes(arg: &str) -> bool {
         // tags, and one that moves during the search is no longer at the commits that were found.
         "--format" | "--pretty" if value.contains('%') => {
             // A sign can stand before the name.
-            let plain = value.replace("%+", "%").replace("%-", "%").replace("% ", "%");
+            let plain = value
+                .replace("%+", "%")
+                .replace("%-", "%")
+                .replace("% ", "%");
             let names = ["%S", "%d", "%D", "%(decorate", "%(describe"];
             !names.iter().any(|name| plain.contains(name))
         }
         "--format" | "--pretty" => among(" oneline short medium full fuller raw ", value),
         "--date" if value.starts_with("format:") => true,
-        "--date" => among(" short iso iso-strict rfc relative human raw unix default ", value),
+        "--date" => among(
+            " short iso iso-strict rfc relative human raw unix default ",
+            value,
+        ),
         "--color" => among(" always never auto ", value),
         "--decorate" => among(" auto no ", value),
         "--abbrev" => number(value),
@@ -133,11 +138,7 @@ pub(crate) fn form<'a>(args: &'a [&'a str]) -> Option<Form<'a>> {
     }
 }
 
-fn words<'a>(
-    folder: PathBuf,
-    start: &'a [&'a str],
-    args: &'a [&'a str],
-) -> Option<Form<'a>> {
+fn words<'a>(folder: PathBuf, start: &'a [&'a str], args: &'a [&'a str]) -> Option<Form<'a>> {
     let cut = args.iter().position(|arg| *arg == "--");
     let (args, paths) = args.split_at(cut.unwrap_or(args.len()));
     let (mut options, mut what) = (Vec::new(), None);
@@ -190,7 +191,10 @@ fn words<'a>(
     let what = what?;
     // For Git only one of these can be true.
     let one = |option: &&&str| {
-        matches!(**option, "-s" | "--no-patch" | "--name-only" | "--name-status")
+        matches!(
+            **option,
+            "-s" | "--no-patch" | "--name-only" | "--name-status"
+        )
     };
     if options.iter().filter(one).count() > 1 {
         return None;
@@ -200,7 +204,10 @@ fn words<'a>(
         return None;
     }
     let mut style = Style::default();
-    let known = options.iter().try_for_each(|option| style.add(option)).is_some();
+    let known = options
+        .iter()
+        .try_for_each(|option| style.add(option))
+        .is_some();
     Some(Form {
         folder,
         start,
@@ -374,7 +381,10 @@ struct Change {
 
 impl Change {
     fn size(&self) -> usize {
-        self.pairs.iter().map(|(_, _, path)| size_of::<Pair>() + path.len()).sum()
+        self.pairs
+            .iter()
+            .map(|(_, _, path)| size_of::<Pair>() + path.len())
+            .sum()
     }
 }
 
@@ -803,7 +813,11 @@ impl Pattern {
     /// None for a line that matches in no locale, false for one that perhaps does not in each.
     fn matches(&self, line: &[u8]) -> Option<bool> {
         let bytes = self.bytes.matches(line);
-        let signs = if line.is_ascii() { bytes } else { self.signs.matches(line) };
+        let signs = if line.is_ascii() {
+            bytes
+        } else {
+            self.signs.matches(line)
+        };
         match (bytes, signs) {
             (Some(false), Some(false)) => None,
             _ => Some(bytes == Some(true) && signs == Some(true)),
@@ -844,7 +858,11 @@ fn texts(pattern: &str) -> Option<Vec<Vec<u8>>> {
     loop {
         let b = bytes.next();
         let plain = match b {
-            Some(b'\\') => Some(bytes.next().filter(|b| b".\\/*+?()[]{}|^$-\"".contains(b))?),
+            Some(b'\\') => Some(
+                bytes
+                    .next()
+                    .filter(|b| b".\\/*+?()[]{}|^$-\"".contains(b))?,
+            ),
             Some(b'(') => {
                 depth += 1;
                 None
@@ -922,7 +940,10 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
     // No setting for differences at all, as for `diff --stat`.
     let repo = Repository::open(&folder, &git, &vars, true)?;
     // Git warns about a file with attributes that it cannot read.
-    for file in [repo.tree.join(".gitattributes"), repo.common.join("info/attributes")] {
+    for file in [
+        repo.tree.join(".gitattributes"),
+        repo.common.join("info/attributes"),
+    ] {
         status::local(&file)?;
     }
     // It reads its index only when it meets a submodule. Rules that are nowhere else count from
@@ -958,10 +979,18 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
     // Git shows the changed lines of a file only when these rules or its bytes make it a text.
     let rules = |entries| {
         let mut machine = system(&git, &vars)?;
-        machine.iter_mut().for_each(|file| file.set_file_name("gitattributes"));
+        machine
+            .iter_mut()
+            .for_each(|file| file.set_file_name("gitattributes"));
         let xcode = Path::new(crate::git_config::apple_git()).parent()?;
         machine.push(xcode.with_file_name("etc/gitattributes"));
-        Attributes::new(entries, &repo, &status::personal(&vars)?, &machine, repo.tree.clone())
+        Attributes::new(
+            entries,
+            &repo,
+            &status::personal(&vars)?,
+            &machine,
+            repo.tree.clone(),
+        )
     };
     let lines = matches!(finder, Finder::Lines(_));
     let mut rules = entries.as_ref().filter(|_| lines).and_then(rules);
@@ -972,7 +1001,12 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
     }
     let store = Store::open(repo.objects()?)?;
     let history = History::open(&repo)?;
-    let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
     let call = |options: &[&str], commits: &[Id]| {
         // The history was not replaced when the search began. And the list of a shallow clone stays
         // the one that the search has read, also when the clone gets deeper meanwhile. `log` reads
@@ -985,7 +1019,11 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
             Some(Err(_)) => Vec::new(),
         };
         // A branch can have the name of a commit, and Git would warn about that.
-        args.extend(words(&["--no-replace-objects", "-c", "core.warnAmbiguousRefs=false"]));
+        args.extend(words(&[
+            "--no-replace-objects",
+            "-c",
+            "core.warnAmbiguousRefs=false",
+        ]));
         args.extend(words(form.start));
         args.push(match form.what {
             What::Text(text) => format!("-S{text}"),
@@ -994,7 +1032,11 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
         args.extend(words(options));
         args.extend(commits.iter().map(|id| text(id)));
         // A name could be the one of a file too.
-        args.extend(words(if form.paths.is_empty() { &["--"] } else { form.paths }));
+        args.extend(words(if form.paths.is_empty() {
+            &["--"]
+        } else {
+            form.paths
+        }));
         let mut git = crate::caller::command(program, &args);
         if let Some(Ok(list)) = list {
             git.stdin(list);
@@ -1035,7 +1077,9 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
     let (send, parts) = sync_channel(2);
     let (all, (done, left, good)) = std::thread::scope(|threads| {
         let writer = || write(parts, form.count, list);
-        let writer = std::thread::Builder::new().spawn_scoped(threads, writer).ok()?;
+        let writer = std::thread::Builder::new()
+            .spawn_scoped(threads, writer)
+            .ok()?;
         let mut show = |hits: &[Hit]| {
             let mut first = hits.iter().position(|hit| !hit.sure).unwrap_or(hits.len());
             let mut size = NAMES;
@@ -1077,7 +1121,10 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
     }
     rewind(list);
     // What is written stays, and Git goes on behind it.
-    let (skip, count) = (format!("--skip={done}"), form.count.map(|_| format!("-{left}")));
+    let (skip, count) = (
+        format!("--skip={done}"),
+        form.count.map(|_| format!("-{left}")),
+    );
     let way = [&skip[..]].into_iter().chain(count.as_deref());
     let options: Vec<_> = way.chain(form.options.iter().copied()).collect();
     (done > 0).then(|| Some(call(&options, &[from])))
@@ -1148,7 +1195,9 @@ impl Pace {
 /// So each search takes a part of what is free, and those that start together see each other before
 /// they have many.
 fn share(threads: usize, free: usize, count: usize) -> usize {
-    (free * THREADS / count).min(threads * 2).clamp(FEW, THREADS)
+    (free * THREADS / count)
+        .min(threads * 2)
+        .clamp(FEW, THREADS)
 }
 
 /// A commit that can be meant.
@@ -1185,11 +1234,7 @@ fn named(git: &mut Command, list: Option<&File>) -> Option<Known<()>> {
 
 /// Writes these commits, and `count` of them at most. Returns how many Git has passed behind those
 /// that are written, how many more are wanted, and whether no Git ended with an error.
-fn write(
-    parts: Receiver<Part>,
-    count: Option<usize>,
-    list: Option<&File>,
-) -> (usize, usize, bool) {
+fn write(parts: Receiver<Part>, count: Option<usize>, list: Option<&File>) -> (usize, usize, bool) {
     let (mut done, mut left) = (0, count.unwrap_or(usize::MAX));
     loop {
         let mut part = match parts.recv_timeout(LOOK) {
@@ -1209,7 +1254,10 @@ fn write(
             std::process::exit(0);
         }
         let Some(part) = part else { continue };
-        let rows = part.rows.iter().filter(|(id, _)| id.is_none_or(|id| hits.contains_key(&id)));
+        let rows = part
+            .rows
+            .iter()
+            .filter(|(id, _)| id.is_none_or(|id| hits.contains_key(&id)));
         let rows: Vec<_> = rows.take(left).map(|(_, row)| &row[..]).collect();
         if !rows.is_empty() && !crate::caller::written(&rows.concat()) {
             std::process::exit(128);
@@ -1258,7 +1306,11 @@ fn candidates(
     loop {
         let mut part = Vec::new();
         // Whether Git is sooner there itself is always decided after the same commits.
-        let end = if looked < DENSE { size.min(DENSE - looked) } else { size };
+        let end = if looked < DENSE {
+            size.min(DENSE - looked)
+        } else {
+            size
+        };
         while part.len() < end
             && let Some(node) = every.pop()
         {
@@ -1311,7 +1363,9 @@ fn candidates(
         // Whether each commit can be a hit, and whether it is one for certain.
         let mut hits = Vec::new();
         for (i, &(node, _)) in shown.iter().enumerate() {
-            hits.push(judge(change(node), &counts, &mut clear, |pair| near.push((i, pair)))?);
+            hits.push(judge(change(node), &counts, &mut clear, |pair| {
+                near.push((i, pair))
+            })?);
         }
         near.retain(|(i, _)| lines && !hits[*i].0);
         let moved = all(readers, near.len(), 16, |reader, i| {
@@ -1634,7 +1688,9 @@ mod tests {
             let mut threads = vec![1; searches];
             for _ in 0..6 {
                 let free = 32usize.saturating_sub(threads.iter().sum());
-                threads.iter_mut().for_each(|own| *own = share(*own, free, 32));
+                threads
+                    .iter_mut()
+                    .for_each(|own| *own = share(*own, free, 32));
                 assert!(threads[0] <= most, "{searches}: {threads:?}");
             }
         }
@@ -1758,7 +1814,11 @@ mod tests {
             ("x\nb", "yx\nb", ("x\n", "yx\n")),
         ] {
             let found = middle(old.as_bytes(), new.as_bytes());
-            assert_eq!(found, (want.0.as_bytes(), want.1.as_bytes()), "{old:?} {new:?}");
+            assert_eq!(
+                found,
+                (want.0.as_bytes(), want.1.as_bytes()),
+                "{old:?} {new:?}"
+            );
         }
     }
 
@@ -1771,7 +1831,9 @@ mod tests {
             let whole = folders.clone().any(|folder| paths.whole(folder.as_bytes()));
             let found = paths.has(path.as_bytes(), false);
             assert!(!whole || found, "{words:?} {path}");
-            let entered = folders.into_iter().all(|folder| paths.enters(folder.as_bytes()));
+            let entered = folders
+                .into_iter()
+                .all(|folder| paths.enters(folder.as_bytes()));
             assert!(!found || entered, "{words:?} {path}");
             found
         };
@@ -1787,7 +1849,9 @@ mod tests {
         assert!(has(&["*.c"], "top/a/b.c"));
         assert!(!has(&["*.c"], "a/b.c"));
         assert!(!has(&["a/*.c"], "top/b.c"));
-        for word in ["..", ".", "a/../b", "/a", "a//b", ":a", "a?", "*a*", "[a]", "\u{e9}", "", "*/"] {
+        for word in [
+            "..", ".", "a/../b", "/a", "a//b", ":a", "a?", "*a*", "[a]", "\u{e9}", "", "*/",
+        ] {
             assert!(paths(&[word]).is_none(), "{word}");
         }
     }

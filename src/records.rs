@@ -1507,9 +1507,43 @@ fn sparse_first_hits_keep_split_matches_and_line_numbers() {
     }
 }
 
+/// Whether a pattern means just itself in each dialect, also as the new text of `sed`.
 pub(crate) fn literal(s: &str) -> bool {
     s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b" _-".contains(&b))
+        .all(|b| b.is_ascii_alphanumeric() || b" _-=:/,@%#\"'<>;!~".contains(&b))
+}
+
+/// A search for `key=7` or `12:30` in a log took ten times as long as one for `key`.
+#[test]
+#[cfg(target_os = "macos")]
+fn signs_without_a_meaning_need_no_other_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let path = path.to_str().unwrap();
+    for sign in "=:/,@%#\"'<>;!~".chars() {
+        let word = format!("a{sign}7");
+        std::fs::write(path, format!("x{word}y {word}\na7\n{word}\nA{sign}7\n")).unwrap();
+        let mut calls = vec![
+            ("grep", vec!["-c".to_owned(), word.clone()]),
+            ("grep", vec!["-n".to_owned(), format!("^{word}")]),
+        ];
+        if sign != '/' {
+            calls.push(("sed", vec!["-n".to_owned(), format!("/{word}/p")]));
+            calls.push(("sed", vec![format!("s/{word}/b{sign}8/g")]));
+            calls.push(("awk", vec![format!("/{word}/{{print $1}}")]));
+        }
+        for (tool, args) in calls {
+            let args: Vec<_> = args.iter().map(String::as_str).chain([path]).collect();
+            let want = std::process::Command::new(tool)
+                .args(&args)
+                .output()
+                .unwrap();
+            let mut out = Vec::new();
+            let status = run(tool, &args, &mut out, None, true);
+            assert_eq!(status.unwrap().unwrap(), 0, "{tool} {args:?}");
+            assert_eq!(out, want.stdout, "{tool} {args:?}");
+        }
+    }
 }
 
 pub(crate) fn utf8_locale() -> bool {

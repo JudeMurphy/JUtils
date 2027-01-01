@@ -168,10 +168,7 @@ fn kept(path: &Path) -> Option<Option<(Vec<u8>, File)>> {
     let len = len.min(LARGEST as u64);
     // With room to spare one call reads it all and the next one finds the end.
     let mut data = Vec::with_capacity(len as usize + 32);
-    (&file)
-        .take(LARGEST as u64)
-        .read_to_end(&mut data)
-        .ok()?;
+    (&file).take(LARGEST as u64).read_to_end(&mut data).ok()?;
     (data.len() < LARGEST).then_some(Some((data, file)))
 }
 
@@ -582,7 +579,10 @@ impl Objects {
     /// An object that has a file of its own.
     fn outside(&self, id: &Id, most: usize) -> Option<(u8, Vec<u8>)> {
         let name = text(id);
-        unpacked(&small(&self.folder.join(&name[..2]).join(&name[2..]))??, most)
+        unpacked(
+            &small(&self.folder.join(&name[..2]).join(&name[2..]))??,
+            most,
+        )
     }
     /// The names of the objects outside of packs that start with this byte.
     fn loose(&self, first: u8) -> Option<&[Id]> {
@@ -1504,7 +1504,10 @@ impl Commit {
         let line = lines.next()?.strip_prefix(b"committer ")?;
         let end = memchr::memrchr(b'>', line)?;
         let date = std::str::from_utf8(line.get(end + 2..)?).ok()?;
-        let date = date.split(' ').next().filter(|date| !date.starts_with('+'))?;
+        let date = date
+            .split(' ')
+            .next()
+            .filter(|date| !date.starts_with('+'))?;
         let date = date.parse().ok()?;
         // Git turns a text with an encoding into UTF-8.
         if lines.any(|line| line.starts_with(b"encoding ")) || data.contains(&0) {
@@ -1544,7 +1547,8 @@ impl Commit {
         let (date, zone) = date.split_once(' ')?;
         let (sign, zone) = zone.split_at_checked(1)?;
         let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-        let good = zone.len() == 4 && digits(zone) && (1..=11).contains(&date.len()) && digits(date);
+        let good =
+            zone.len() == 4 && digits(zone) && (1..=11).contains(&date.len()) && digits(date);
         if !good || !line[..end].contains(&b'<') || lines.any(|line| line.starts_with(who)) {
             return None;
         }
@@ -1568,7 +1572,10 @@ impl Commit {
         };
         let (year, month) = (parts.tm_year + 1900, parts.tm_mon + 1);
         let day = format!("{year:04}-{month:02}-{:02}", parts.tm_mday);
-        let time = format!("{:02}:{:02}:{:02}", parts.tm_hour, parts.tm_min, parts.tm_sec);
+        let time = format!(
+            "{:02}:{:02}:{:02}",
+            parts.tm_hour, parts.tm_min, parts.tm_sec
+        );
         let text = match form {
             b't' => date.to_owned(),
             b'd' => {
@@ -1683,10 +1690,22 @@ impl<'a> Style<'a> {
                 [b'B', ..] => out.extend_from_slice(&commit.data[commit.message..]),
                 [b'n', ..] => out.push(b'\n'),
                 [b'%', ..] => out.push(b'%'),
-                [who @ (b'a' | b'c'), form @ (b'd' | b's' | b'i' | b'I' | b't'), ..] => {
-                    let who: &[u8] = if *who == b'a' { b"author " } else { b"committer " };
+                [
+                    who @ (b'a' | b'c'),
+                    form @ (b'd' | b's' | b'i' | b'I' | b't'),
+                    ..,
+                ] => {
+                    let who: &[u8] = if *who == b'a' {
+                        b"author "
+                    } else {
+                        b"committer "
+                    };
                     // `%ad` takes its form from `--date`, the others have one.
-                    let form = if self.days && *form == b'd' { b's' } else { *form };
+                    let form = if self.days && *form == b'd' {
+                        b's'
+                    } else {
+                        *form
+                    };
                     commit.date(who, form, &mut out)?;
                     size = 3;
                 }

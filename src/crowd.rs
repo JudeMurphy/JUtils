@@ -899,7 +899,8 @@ impl<F, T, R> Stream<F, T, R> {
         while let Some(Part::Files(files)) = self.rest.pop_if(next) {
             let mut files = files.into_iter();
             while files.len() > 0 {
-                self.files.push_back(files.by_ref().take(GROUP.end).collect());
+                self.files
+                    .push_back(files.by_ref().take(GROUP.end).collect());
             }
         }
     }
@@ -917,7 +918,9 @@ impl<F, T, R> Stream<F, T, R> {
 
     /// Whoever waits for room can go on. For a little of it four threads would wake up each time.
     fn room(&self) -> bool {
-        let Queue { next, head, held, .. } = self.queue;
+        let Queue {
+            next, head, held, ..
+        } = self.queue;
         !self.ready() || next - head <= WINDOW / 2 && held <= HELD / 2
     }
 }
@@ -1541,7 +1544,11 @@ pub(crate) mod tests {
             }
             ControlFlow::<()>::Continue(())
         };
-        assert!(files.read(&turns, read, weight, |_, file| give(file)).is_continue());
+        assert!(
+            files
+                .read(&turns, read, weight, |_, file| give(file))
+                .is_continue()
+        );
         // The same while folders are listed: with too large answers, and with too many.
         for count in [200, 3 * WINDOW] {
             last.store(0, Ordering::Relaxed);
@@ -1739,7 +1746,8 @@ pub(crate) mod tests {
                 vec![Part::Folder(0), Part::Files(vec![usize::MAX])],
                 &turns,
                 |id: usize| {
-                    (0..if id.is_multiple_of(every) { 20 } else { 0 }).for_each(|_| thread::yield_now());
+                    (0..if id.is_multiple_of(every) { 20 } else { 0 })
+                        .for_each(|_| thread::yield_now());
                     list(&tree[id])
                 },
                 |&file, _| {

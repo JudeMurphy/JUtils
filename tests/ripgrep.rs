@@ -559,7 +559,8 @@ fn recursive_searches_answer_like_macos_grep() {
             fs::write(path, pick.of(LINES)).unwrap();
         }
         // For these macOS grep has a message or an answer of its own.
-        let closed = ["closed", "closed.ts"].map(|name| folders[pick.below(folders.len())].join(name));
+        let closed =
+            ["closed", "closed.ts"].map(|name| folders[pick.below(folders.len())].join(name));
         let _socket = (pick.below(3) == 0).then(|| {
             fs::create_dir(&closed[0]).unwrap();
             for file in [&closed[0].join("x.ts"), &closed[1]] {
@@ -688,7 +689,11 @@ fn a_missing_path_gets_the_words_and_the_code_of_ripgrep() {
         };
         let want = answer(&rg, &["--no-config"]);
         assert_eq!(want.0, Some(2));
-        assert_eq!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]), want, "{args:?}");
+        assert_eq!(
+            answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]),
+            want,
+            "{args:?}"
+        );
     }
 }
 
@@ -699,11 +704,23 @@ fn many_named_files_answer_like_ripgrep() {
     let dir = tempfile::tempdir().unwrap();
     let mut names: Vec<_> = (0..150).map(|i| format!("{i}.py")).collect();
     for (i, name) in names.iter().enumerate() {
-        fs::write(dir.path().join(name), format!("one {i}\ntwo\n").repeat(i % 7)).unwrap();
+        fs::write(
+            dir.path().join(name),
+            format!("one {i}\ntwo\n").repeat(i % 7),
+        )
+        .unwrap();
     }
     std::os::unix::fs::symlink("8.py", dir.path().join("link")).unwrap();
     names.extend(["link", "none", "3.py", "none"].map(str::to_owned));
-    for options in [&["-n"][..], &["-c"], &["-l"], &["-C1"], &["-v"], &["-oI"], &["-m1"]] {
+    for options in [
+        &["-n"][..],
+        &["-c"],
+        &["-l"],
+        &["-C1"],
+        &["-v"],
+        &["-oI"],
+        &["-m1"],
+    ] {
         let mut args: Vec<_> = options.iter().map(|&arg| arg.to_owned()).collect();
         args.push("one [1-8]".to_owned());
         args.extend(names.clone());
@@ -712,7 +729,11 @@ fn many_named_files_answer_like_ripgrep() {
             (got.status.code(), String::from_utf8(got.stdout).unwrap())
         };
         let want = answer(&rg, &["--no-config", "--sort", "path"]);
-        assert_eq!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]), want, "{options:?}");
+        assert_eq!(
+            answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]),
+            want,
+            "{options:?}"
+        );
     }
 }
 
@@ -770,7 +791,8 @@ fn a_file_ends_at_its_first_nul_however_large_it_is() {
     ] {
         // Behind the rows of nine bytes come zeros that take no place on the disk.
         let mut file = fs::File::create(dir.path().join(name)).unwrap();
-        file.write_all("one kiss\n".repeat(rows).as_bytes()).unwrap();
+        file.write_all("one kiss\n".repeat(rows).as_bytes())
+            .unwrap();
         file.set_len(size).unwrap();
     }
     for option in ["-n", "-c", "-l", "-vc", "-in"] {
@@ -780,7 +802,10 @@ fn a_file_ends_at_its_first_nul_however_large_it_is() {
             (got.status.code(), String::from_utf8(got.stdout).unwrap())
         };
         let want = answer(&rg, &["--no-config", "--sort", "path"]);
-        assert!(answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]) == want, "{option}");
+        assert!(
+            answer(env!("CARGO_BIN_EXE_jutils"), &["rg"]) == want,
+            "{option}"
+        );
     }
 }
 
@@ -790,7 +815,12 @@ fn a_file_ends_at_its_first_nul_however_large_it_is() {
 fn a_long_row_moves_the_ends_of_other_files() {
     let Some(rg) = ripgrep() else { return };
     let dir = tempfile::tempdir().unwrap();
-    for (long, rows) in [(65_535, 40_000), (65_536, 40_000), (300_000, 99_000), (300_000, 20_000)] {
+    for (long, rows) in [
+        (65_535, 40_000),
+        (65_536, 40_000),
+        (300_000, 99_000),
+        (300_000, 20_000),
+    ] {
         let folder = dir.path().join(format!("{long} {rows}"));
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("a"), "a".repeat(long) + "\n").unwrap();
@@ -1231,7 +1261,11 @@ fn worktrees_use_the_rules_of_their_repository() {
         (&here, main.join(".git").to_str(), Some("a\nsub/a\n")),
         (&here, None, Some("a\nsecret\nsub/a\nsub/b\n")),
         // ripgrep itself has to answer for these.
-        ("gitdir: ../main/.git/worktrees/one\n", Some("../..\n"), None),
+        (
+            "gitdir: ../main/.git/worktrees/one\n",
+            Some("../..\n"),
+            None,
+        ),
         ("something\n", Some("../..\n"), None),
         ("", Some("../..\n"), None),
     ] {
@@ -1248,7 +1282,15 @@ fn worktrees_use_the_rules_of_their_repository() {
             let list = |out: Output| String::from_utf8(out.stdout).unwrap();
             assert_eq!(got.status.success(), want.is_some(), "{link} {at}");
             let got = list(got);
-            assert_eq!(got, if at == "one" { want.unwrap_or("") } else { &got }, "{link}");
+            assert_eq!(
+                got,
+                if at == "one" {
+                    want.unwrap_or("")
+                } else {
+                    &got
+                },
+                "{link}"
+            );
             if let Some(rg) = ripgrep().filter(|_| want.is_some()) {
                 let sorted = ["--no-config", "--sort", "path"];
                 let theirs = list(run(&rg, &sorted, &args, &folder, &home, None));
@@ -1268,8 +1310,16 @@ fn pipes_in_place_of_rules_are_left_to_ripgrep() {
     fs::create_dir(home.join("git")).unwrap();
     fs::create_dir(home.join("one")).unwrap();
     fs::write(home.join("one/a"), "x\n").unwrap();
-    fs::write(home.join("one/.git"), format!("gitdir: {}/git\n", home.display())).unwrap();
-    for (name, own) in [("none", true), ("git/commondir", false), ("one/.ignore", false)] {
+    fs::write(
+        home.join("one/.git"),
+        format!("gitdir: {}/git\n", home.display()),
+    )
+    .unwrap();
+    for (name, own) in [
+        ("none", true),
+        ("git/commondir", false),
+        ("one/.ignore", false),
+    ] {
         let status = Command::new("mkfifo").arg(home.join(name)).status();
         assert!(status.unwrap().success());
         let mut writer = Command::new("/bin/sh")
@@ -1289,7 +1339,9 @@ fn pipes_in_place_of_rules_are_left_to_ripgrep() {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let ended = child.wait_timeout(std::time::Duration::from_secs(20)).unwrap();
+            let ended = child
+                .wait_timeout(std::time::Duration::from_secs(20))
+                .unwrap();
             if ended.is_none() {
                 child.kill().unwrap();
             }

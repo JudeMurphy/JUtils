@@ -291,7 +291,18 @@ fn possible_stage(stage: &[&str]) -> bool {
 fn file_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "grep" | "rg" | "sed" | "head" | "tail" | "wc" | "cat" | "cut" | "nl" | "rev" | "sort" | "uniq"
+        "grep"
+            | "rg"
+            | "sed"
+            | "head"
+            | "tail"
+            | "wc"
+            | "cat"
+            | "cut"
+            | "nl"
+            | "rev"
+            | "sort"
+            | "uniq"
     )
 }
 
@@ -352,13 +363,7 @@ fn search(
     }
 }
 
-fn clipped(
-    cwd: &Path,
-    source: &[&str],
-    filter: &[&str],
-    c: bool,
-    out: &mut Buffer,
-) -> Option<()> {
+fn clipped(cwd: &Path, source: &[&str], filter: &[&str], c: bool, out: &mut Buffer) -> Option<()> {
     use std::io::Write;
     #[cfg(target_os = "macos")]
     if source.first() == Some(&"rg") {
@@ -373,11 +378,12 @@ fn clipped(
     }
     let status = match source {
         ["cat", _] => one(cwd, source, c, &mut text, &mut None)?,
-        ["grep", "-n" | "-F" | "-nF" | "-Fn" | "-E" | "-nE", pattern, _]
-            if !pattern.starts_with('-') =>
-        {
-            named::run(cwd, &source[1..], !c, &mut text)?.ok()?
-        }
+        [
+            "grep",
+            "-n" | "-F" | "-nF" | "-Fn" | "-E" | "-nE",
+            pattern,
+            _,
+        ] if !pattern.starts_with('-') => named::run(cwd, &source[1..], !c, &mut text)?.ok()?,
         _ => return None,
     };
     if status != 0 {
@@ -698,7 +704,10 @@ fn batch_preview_cuts_only_selected_rows_and_delegates_as_a_unit() {
         assert_eq!(preview(&cmd, true, 9), Some((0, b"xx\na\n\nbc\n".to_vec())));
     }
     fs::write(dir.path().join("wide"), format!("{}é", "x".repeat(8191))).unwrap();
-    assert_eq!(preview("jutils batch head -1 wide :: cut -c1-2", false, 9), None);
+    assert_eq!(
+        preview("jutils batch head -1 wide :: cut -c1-2", false, 9),
+        None
+    );
     for stage in [
         "tail -n 02 log :: cut -c1-2",
         "tail -2 log :: cut -c1-2 log",
@@ -981,7 +990,9 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
     real(&["init", "-q", "one/two"]);
     fs::write(dir.join("one/two/file"), "text\n").unwrap();
     // Older than the index, or Git would write that one again.
-    let file = fs::File::options().write(true).open(dir.join("one/two/file"));
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.join("one/two/file"));
     let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
     file.unwrap().set_modified(old).unwrap();
     real(&["-C", "one/two", "add", "file"]);
@@ -1053,7 +1064,11 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
         ("log --oneline -Sword -- src", true),
         ("log --oneline -Sword --all", false),
     ] {
-        assert_eq!(git_state(&args.split(' ').collect::<Vec<_>>()), known, "{args}");
+        assert_eq!(
+            git_state(&args.split(' ').collect::<Vec<_>>()),
+            known,
+            "{args}"
+        );
     }
 }
 

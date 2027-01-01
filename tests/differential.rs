@@ -2108,7 +2108,11 @@ fn a_closed_pipe_ends_a_search_before_it_comes_to_the_last_folders() {
     // An agent gets the output in a file. One beside the tree cannot be part of the search.
     let place = c.dir.path().join("out");
     let mut cmd = c.command(&c.bin);
-    let mut child = cmd.args(args).stdout(File::create(&place).unwrap()).spawn().unwrap();
+    let mut child = cmd
+        .args(args)
+        .stdout(File::create(&place).unwrap())
+        .spawn()
+        .unwrap();
     let start = std::time::Instant::now();
     while fs::read(&place).unwrap().is_empty() && start.elapsed().as_secs() < 10 {
         thread::yield_now();
@@ -2117,7 +2121,11 @@ fn a_closed_pipe_ends_a_search_before_it_comes_to_the_last_folders() {
     child.wait().unwrap();
     let all = format!("tree/{}/a:hit\n", first.file_name().unwrap().display()).repeat(2000);
     let part = fs::read_to_string(&place).unwrap();
-    assert!(all.starts_with(&part) && part.len().is_multiple_of(4096), "{}", part.len());
+    assert!(
+        all.starts_with(&part) && part.len().is_multiple_of(4096),
+        "{}",
+        part.len()
+    );
 }
 
 /// `head` had left after its lines, and the next ones ended the search with 141. macOS grep keeps
@@ -2174,7 +2182,11 @@ fn a_recursive_search_in_front_of_head_has_the_code_of_macos_grep() {
         };
         let native = ask(&["/usr/bin/grep".as_ref()]);
         assert!(native.stdout.ends_with(end.as_bytes()), "{native:?}");
-        same(&["grep -r | head"], ask(&[c.bin.as_ref(), "grep".as_ref()]), native);
+        same(
+            &["grep -r | head"],
+            ask(&[c.bin.as_ref(), "grep".as_ref()]),
+            native,
+        );
     }
 }
 
@@ -2193,7 +2205,12 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
         fs::write(root.join(file), "needle").unwrap();
     }
     fs::write(root.join("t/names/x.ts"), "needle").unwrap();
-    let links = [("t/a", "folder"), ("f.ts", "file"), ("none", "broken"), ("a", "t/in")];
+    let links = [
+        ("t/a", "folder"),
+        ("f.ts", "file"),
+        ("none", "broken"),
+        ("a", "t/in"),
+    ];
     for (to, link) in links.into_iter().chain([("x.ts", "t/names/link")]) {
         symlink(to, root.join(link)).unwrap();
     }
@@ -2206,7 +2223,12 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
     // The path of the tree can be too long for a socket.
     let _socket = std::os::unix::net::UnixListener::bind(root.join("s")).unwrap();
     fs::rename(root.join("s"), root.join("t/a/socket.ts")).unwrap();
-    let closed = [("t/closed", 0), ("t/z/closed.ts", 0), ("t/names", 0o444), ("t/blind", 0o111)];
+    let closed = [
+        ("t/closed", 0),
+        ("t/z/closed.ts", 0),
+        ("t/names", 0o444),
+        ("t/blind", 0o111),
+    ];
     let closed = closed.map(|(path, mode)| (root.join(path), mode));
     for (path, mode) in &closed {
         fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
@@ -2258,7 +2280,10 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
                 fs::write(&private, "needle\nzzz\n").unwrap();
             }
             let mut cmd = c.command(&c.bin);
-            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             // SAFETY: setrlimit may be called between fork and exec.
             unsafe {
                 cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NPROC, &none) {
@@ -2273,7 +2298,11 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
     }
     // This file is too large to be searched here. macOS grep can take long for one, so it has to
     // end with this process, and its lines must not fill the memory here.
-    fs::write(root.join("large"), format!("needle {}\n", "x".repeat(1 << 20)).repeat(64)).unwrap();
+    fs::write(
+        root.join("large"),
+        format!("needle {}\n", "x".repeat(1 << 20)).repeat(64),
+    )
+    .unwrap();
     for option in ["-rn", "-rnC1"] {
         let args = ["grep", option, "needle", "large", "u"];
         let mut child = c.command(&c.bin).args(args).spawn().unwrap();
@@ -2281,10 +2310,17 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
         let output = child.stdout.as_mut().unwrap();
         std::io::Read::read_exact(output, &mut [0]).unwrap();
         let mut ps = Command::new("ps");
-        let name = ps.args(["-o", "comm=", "-p", &child.id().to_string()]).output().unwrap();
+        let name = ps
+            .args(["-o", "comm=", "-p", &child.id().to_string()])
+            .output()
+            .unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(String::from_utf8_lossy(&name.stdout).trim(), "grep", "{option}");
+        assert_eq!(
+            String::from_utf8_lossy(&name.stdout).trim(),
+            "grep",
+            "{option}"
+        );
     }
     for (before, line) in [
         // macOS grep keeps its lines for a while, so its messages come first.
@@ -2296,10 +2332,11 @@ fn a_search_of_folders_starts_no_program_for_paths_that_cannot_be_read() {
         ("ulimit -n 5;", "-rnC1 needle u t"),
         ("ulimit -n 7;", "-rnC1 needle u t"),
     ] {
-        let [want, got] = ["/usr/bin/grep", &format!("'{}' grep", c.bin.display())].map(|program| {
-            let code = format!("{before} exec {program} {line}");
-            run(c.command("/bin/sh").args(["-c", &code]))
-        });
+        let [want, got] =
+            ["/usr/bin/grep", &format!("'{}' grep", c.bin.display())].map(|program| {
+                let code = format!("{before} exec {program} {line}");
+                run(c.command("/bin/sh").args(["-c", &code]))
+            });
         same(&[before, line], got, want);
     }
     for (path, _) in &closed {
@@ -2321,7 +2358,13 @@ fn a_search_reads_a_pipe_once_and_leaves_nobody_waiting_for_it() {
     }
     fs::remove_file(root.join("p/x")).unwrap();
     let pipe = root.join("p/pipe");
-    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
     for line in [
         "-rn needle a p b",
         "-rn needle p a",
@@ -2350,7 +2393,10 @@ fn a_search_reads_a_pipe_once_and_leaves_nobody_waiting_for_it() {
                 drop(from.open(&pipe).unwrap());
                 thread::yield_now();
             }
-            writer.join().unwrap().unwrap_or_else(|e| assert!(line.contains("exclude"), "{line} {e}"));
+            writer
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| assert!(line.contains("exclude"), "{line} {e}"));
             got
         });
         same(&args, got, want);
@@ -2364,7 +2410,10 @@ fn a_search_reads_a_pipe_once_and_leaves_nobody_waiting_for_it() {
             match to.write(true).custom_flags(libc::O_NONBLOCK).open(&pipe) {
                 Ok(writer) => break writer,
                 Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-                    assert!(start.elapsed().as_secs() < 10, "{line}: nobody reads the pipe");
+                    assert!(
+                        start.elapsed().as_secs() < 10,
+                        "{line}: nobody reads the pipe"
+                    );
                     thread::yield_now();
                 }
                 Err(e) => panic!("{line}: {e}"),

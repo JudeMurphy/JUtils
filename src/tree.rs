@@ -193,7 +193,9 @@ impl<'a> Request<'a> {
         let (short, long, mut roots) = words(args)?;
         let given = |c| short.iter().any(|&(flag, _)| flag == c);
         if !(given('r') || given('R'))
-            || short.iter().any(|(c, _)| !"rRnlhHEFGiIxseABCo".contains(*c))
+            || short
+                .iter()
+                .any(|(c, _)| !"rRnlhHEFGiIxseABCo".contains(*c))
             || given('o') && short.iter().any(|(c, _)| "xABC".contains(*c))
             || given('h') && given('H')
             || std::env::var_os("GREP_OPTIONS").is_some()
@@ -420,7 +422,13 @@ fn a_path_that_goes_to_macos_grep_alone_keeps_its_options() {
     let request = Request::new(&args, false).unwrap();
     let want = "-H -C 2 -n -i -I --color=never -G -e a|b --";
     assert_eq!(request.single.join(" "), want);
-    let args = ["-Rsh", "--include=*.c", "--exclude=a*", "a", "--exclude-dir=t"];
+    let args = [
+        "-Rsh",
+        "--include=*.c",
+        "--exclude=a*",
+        "a",
+        "--exclude-dir=t",
+    ];
     let request = Request::new(&args, false).unwrap();
     let want = "-r --include=*.c --exclude=a* --exclude-dir=t -h -s -G -e a --";
     assert_eq!(request.below.join(" "), want);

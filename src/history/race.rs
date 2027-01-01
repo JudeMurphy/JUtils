@@ -163,7 +163,11 @@ impl Voice {
             if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, LOOK) } <= 0 {
                 return None;
             }
-            for (i, pipe) in pipes.iter_mut().enumerate().filter(|(_, pipe)| pipe.revents != 0) {
+            for (i, pipe) in pipes
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, pipe)| pipe.revents != 0)
+            {
                 match (&self.0[i]).read(data) {
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Ok(read @ 1..) => return Some((i, read)),
@@ -183,13 +187,15 @@ fn start(mut git: Command) -> Option<(File, Child, Voice)> {
     let (from, to) = std::io::pipe().ok()?;
     let mut voice = vec![from];
     // Not everything has a number.
-    git.stderr(if place(&out)? == place(&messages)? && place(&out)?.1 != 0 {
-        to.try_clone().ok()?
-    } else {
-        let (from, to) = std::io::pipe().ok()?;
-        voice.push(from);
-        to
-    });
+    git.stderr(
+        if place(&out)? == place(&messages)? && place(&out)?.1 != 0 {
+            to.try_clone().ok()?
+        } else {
+            let (from, to) = std::io::pipe().ok()?;
+            voice.push(from);
+            to
+        },
+    );
     Some((out, git.stdout(to).spawn().ok()?, Voice(voice)))
 }
 
@@ -210,6 +216,9 @@ fn write(out: &mut File, mut data: &[u8], git: &mut Child) {
 }
 
 fn end(git: &mut Child) -> ! {
-    let code = git.wait().ok().and_then(|end| end.code().or(end.signal().map(|n| 128 + n)));
+    let code = git
+        .wait()
+        .ok()
+        .and_then(|end| end.code().or(end.signal().map(|n| 128 + n)));
     std::process::exit(code.unwrap_or(128))
 }

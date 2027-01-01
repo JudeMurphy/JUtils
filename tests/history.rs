@@ -536,7 +536,11 @@ fn a_closed_pipe_ends_a_read_as_it_ends_git() {
             let want = run("/usr/bin/git", args);
             assert!(want.0.code().is_none(), "{want:?}");
             let own = [&["git"], args].concat();
-            assert_eq!(run(env!("CARGO_BIN_EXE_jutils"), &own), want, "{how} {args:?}");
+            assert_eq!(
+                run(env!("CARGO_BIN_EXE_jutils"), &own),
+                want,
+                "{how} {args:?}"
+            );
         }
     }
 }
@@ -873,8 +877,16 @@ fn changes(place: &Place) {
     // The same count, so only -G can see it.
     let moved = "one\ntwo\nword\nword\n";
     commit(3, &[2], 60, &[(FILE, "src/a.c", moved)]);
-    commit(4, &[3], 120, &[("", "src/a.c", ""), (FILE, "src/c.c", moved)]);
-    let less = [(FILE, "src/deep/b.c", "word\n"), (FILE, "bytes", "\0word\n")];
+    commit(
+        4,
+        &[3],
+        120,
+        &[("", "src/a.c", ""), (FILE, "src/c.c", moved)],
+    );
+    let less = [
+        (FILE, "src/deep/b.c", "word\n"),
+        (FILE, "bytes", "\0word\n"),
+    ];
     commit(5, &[4], 180, &less);
     let words = [(FILE, "note.txt", "caf\u{e9} au lait\nend word")];
     commit(6, &[4], 150, &words);
@@ -935,7 +947,11 @@ fn noted(place: &Place) {
 
 /// How many commits each Git got.
 fn ids(calls: &str) -> Vec<usize> {
-    let ids = |call: &str| call.split_whitespace().filter(|word| word.len() == 40).count();
+    let ids = |call: &str| {
+        call.split_whitespace()
+            .filter(|word| word.len() == 40)
+            .count()
+    };
     calls.lines().map(ids).collect()
 }
 
@@ -955,7 +971,10 @@ fn raced(place: &Place, args: &[&str]) -> String {
 
 #[track_caller]
 fn calls(place: &Place, args: &[&str], name: &str) -> String {
-    let notes = tempfile::Builder::new().prefix(name).tempfile_in(place.home()).unwrap();
+    let notes = tempfile::Builder::new()
+        .prefix(name)
+        .tempfile_in(place.home())
+        .unwrap();
     let extra = Some(("NOTES", notes.path().to_str().unwrap()));
     let own = place.own(&place.repo(), args, extra);
     assert_eq!(own, place.real(&place.repo(), args, ""), "{args:?}");
@@ -987,7 +1006,10 @@ fn a_search_in_the_history_gives_git_only_the_commits_that_can_be_meant() {
                 (&["log", "-p", "-Gword", "--", "src/a.c"], 4),
                 (&["log", "--oneline", "-s", "-G^wo+rd$", "--", "*.c"], 4),
                 (&["log", "--reverse", "--name-only", "-Sword"], 5),
-                (&["log", "--reverse", "--reverse", "--format=%an", "-Sword"], 5),
+                (
+                    &["log", "--reverse", "--reverse", "--format=%an", "-Sword"],
+                    5,
+                ),
                 (&["log", "-1", "--raw", "-Sword", "--", "src/deep"], 1),
                 (&["log", "-Scaf\u{e9}", "--", "note.txt"], 2),
                 (&["log", "-Sword", "HEAD~50", "--", "note.txt"], 1),
@@ -1007,17 +1029,25 @@ fn a_search_in_the_history_gives_git_only_the_commits_that_can_be_meant() {
     compare();
     // A list of commits in two files, and a newer commit that is in none of them.
     place.git(&["checkout", "-q", "--detach"]);
-    for (end, split) in [("HEAD~6", "--split=replace"), ("HEAD~1", "--split=no-merge")] {
+    for (end, split) in [
+        ("HEAD~6", "--split=replace"),
+        ("HEAD~1", "--split=no-merge"),
+    ] {
         place.git(&["branch", "-q", "-f", "main", end]);
         place.git(&["commit-graph", "write", "--reachable", split]);
     }
-    let chain = place.repo().join(".git/objects/info/commit-graphs/commit-graph-chain");
+    let chain = place
+        .repo()
+        .join(".git/objects/info/commit-graphs/commit-graph-chain");
     assert_eq!(fs::read_to_string(chain).unwrap().lines().count(), 2);
     compare();
     // Some build servers name a tag after its commit, and Git warns about such a name.
     let args = ["log", "--stat", "-Sword", "--", "src/"];
     let calls = raced(&place, &args);
-    let id = calls.split_whitespace().find(|word| word.len() == 40).unwrap();
+    let id = calls
+        .split_whitespace()
+        .find(|word| word.len() == 40)
+        .unwrap();
     place.git(&["update-ref", &format!("refs/tags/{id}"), "HEAD"]);
     raced(&place, &args);
     // The state of a submodule is a text of its own, even when a file here has its name. And two
@@ -1026,9 +1056,17 @@ fn a_search_in_the_history_gives_git_only_the_commits_that_can_be_meant() {
     let (one, two) = (id("note.txt"), id("src/c.c"));
     let mut stream = String::new();
     for (mark, from, change) in [
-        (1, "", format!("M 160000 {one} sub\nM 100644 inline old\ndata 4\nword\n")),
+        (
+            1,
+            "",
+            format!("M 160000 {one} sub\nM 100644 inline old\ndata 4\nword\n"),
+        ),
         (2, "from :1\n", format!("M 160000 {two} sub\n")),
-        (3, "from :1\n", "M 100644 inline tie\ndata 4\ntie\n".to_owned()),
+        (
+            3,
+            "from :1\n",
+            "M 100644 inline tie\ndata 4\ntie\n".to_owned(),
+        ),
         (4, "from :3\nmerge :2\n", String::new()),
     ] {
         stream += &format!("commit refs/heads/more\nmark :{mark}\n");
@@ -1036,7 +1074,10 @@ fn a_search_in_the_history_gives_git_only_the_commits_that_can_be_meant() {
         stream += &format!("{from}{change}\n");
     }
     feed(&place, &[], &stream);
-    for (word, count) in [(format!("-S{}", &two[..9]), 2), (format!("-G{}|tie", &two[..9]), 3)] {
+    for (word, count) in [
+        (format!("-S{}", &two[..9]), 2),
+        (format!("-G{}|tie", &two[..9]), 3),
+    ] {
         let calls = raced(&place, &["log", &word, "more"]);
         assert_eq!(ids(&calls), [count], "{calls}");
     }
@@ -1061,7 +1102,10 @@ fn a_search_in_the_history_writes_known_forms_itself() {
         for call in [
             (&["log", "--oneline", "-Sword"][..], &[4][..]),
             // Without an index nobody knows if a rule makes a file binary.
-            (&["log", "--format=%h %ad %s", "--date=short", "-Gword"], &[7]),
+            (
+                &["log", "--format=%h %ad %s", "--date=short", "-Gword"],
+                &[7],
+            ),
             (&["log", "--reverse", "--pretty=%as%n%B|%b", "-Sword"], &[4]),
             (&["log", "-1", "--format=%cd", "-Sword"], &[]),
             // Git knows the second hit, and that the next commit is none.
@@ -1080,24 +1124,39 @@ fn a_search_in_the_history_writes_known_forms_itself() {
     own.env("LONG", "x".repeat(512 << 10));
     assert_eq!(own.output().unwrap(), place.real(&place.repo(), &args, ""));
     let calls = fs::read_to_string(&notes).unwrap();
-    assert!(calls.contains(" --skip=2 --oneline ") && ids(&calls) == [1], "{calls}");
+    assert!(
+        calls.contains(" --skip=2 --oneline ") && ids(&calls) == [1],
+        "{calls}"
+    );
     // When Git ends with an error another one goes on, and says it when it is one for it too.
     let look = "echo \"$*\" >>\"$NOTES\"\ncase \"$*\" in *--format=%H*)";
     let bad = "/usr/bin/git \"$@\" | head -1; echo bad >&2; exit 7 ;; esac";
     acts(&place, &format!("{look} {bad}\nexec /usr/bin/git \"$@\""));
     for (args, want) in [
         (&["log", "--oneline", "-Sword"][..], " --skip=2 --oneline "),
-        (&["log", "-3", "--format=%s", "-Sword"], " --skip=2 -2 --format=%s "),
-        (&["log", "--reverse", "--format=%s", "-Sword"], "\nlog --reverse --format=%s -Sword\n"),
+        (
+            &["log", "-3", "--format=%s", "-Sword"],
+            " --skip=2 -2 --format=%s ",
+        ),
+        (
+            &["log", "--reverse", "--format=%s", "-Sword"],
+            "\nlog --reverse --format=%s -Sword\n",
+        ),
     ] {
         let calls = asked(&place, args);
-        assert!(calls.contains(want) && calls.lines().count() == 2, "{calls}");
+        assert!(
+            calls.contains(want) && calls.lines().count() == 2,
+            "{calls}"
+        );
     }
     // Its other messages are for the caller.
     acts(&place, "echo note >&2\nexec /usr/bin/git \"$@\"");
     let own = place.own(&place.repo(), &args, None);
     assert_eq!(String::from_utf8(own.stderr).unwrap(), "note\n");
-    assert_eq!(String::from_utf8(own.stdout).unwrap().trim_end(), place.git(&args));
+    assert_eq!(
+        String::from_utf8(own.stdout).unwrap().trim_end(),
+        place.git(&args)
+    );
 }
 
 /// The first hits can be all that is wanted, with a count and for somebody who reads from a pipe.
@@ -1109,20 +1168,31 @@ fn the_first_hits_in_the_history_come_before_the_old_commits_are_read() {
     changes(&place);
     noted(&place);
     let id = place.git(&["rev-parse", "HEAD~45:src"]);
-    let path = place.repo().join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let path = place
+        .repo()
+        .join(".git/objects")
+        .join(&id[..2])
+        .join(&id[2..]);
     fs::remove_file(path).unwrap();
     assert_eq!(asked(&place, &["log", "-1", "--oneline", "-Sline 60"]), "");
     let calls = raced(&place, &["log", "-1", "--stat", "-Sline 60"]);
     assert_eq!(ids(&calls), [1], "{calls}");
     // Two commits are written, and Git says then what is missing.
     let calls = asked(&place, &["log", "--format=%h", "-Sline 5"]);
-    assert!(calls.contains(" --skip=11 --format=%h ") && ids(&calls) == [1], "{calls}");
+    assert!(
+        calls.contains(" --skip=11 --format=%h ") && ids(&calls) == [1],
+        "{calls}"
+    );
     // A new file and one that is gone are certain hits, but not both in one commit: they could be
     // the same one with another name and other lines.
     let mut stream = String::new();
     let new = |name, data| format!("M 100644 inline {name}\ndata {data}\n");
     let first = format!("from refs/heads/main^0\n{}", new("a", "6\nfresh"));
-    for change in [first, format!("D a\n{}", new("b", "7\nfresh!")), "D b".to_owned()] {
+    for change in [
+        first,
+        format!("D a\n{}", new("b", "7\nfresh!")),
+        "D b".to_owned(),
+    ] {
         let who = "committer A <a@example.com> 1700000999 +0000";
         stream += &format!("commit refs/heads/fresh\n{who}\ndata 1\nc\n{change}\n");
     }
@@ -1144,10 +1214,17 @@ fn git_goes_on_exactly_behind_the_first_part_of_a_search_in_the_history() {
     more(&place, &("W+".repeat(20) + "WW+W+W+W+xwm"));
     let who = "committer A <a@example.com> 1700000950 +0000";
     let from = "from refs/heads/main^0\nmerge refs/heads/main~3\n";
-    feed(&place, &[], &format!("commit refs/heads/top\n{who}\ndata 1\nc\n{from}\n"));
+    feed(
+        &place,
+        &[],
+        &format!("commit refs/heads/top\n{who}\ndata 1\nc\n{from}\n"),
+    );
     noted(&place);
     for (paths, skip) in [(&[][..], 12), (&["--", "n", "sub", "much"], 10)] {
-        let calls = asked(&place, &[&["log", "--oneline", "-Sword", "top"], paths].concat());
+        let calls = asked(
+            &place,
+            &[&["log", "--oneline", "-Sword", "top"], paths].concat(),
+        );
         assert_eq!(ids(&calls), [8, 1], "{calls}");
         assert!(calls.contains(&format!(" --skip={skip} ")), "{calls}");
     }
@@ -1279,7 +1356,11 @@ fn a_search_in_the_history_does_not_hide_a_missing_object() {
         ("HEAD~2", &[], &[0]),
     ] {
         let id = place.git(&["rev-parse", name]);
-        let path = place.repo().join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let path = place
+            .repo()
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]);
         let whole = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
         let args = [&args, paths].concat();
@@ -1296,9 +1377,8 @@ fn a_search_with_attributes_in_the_index_alone_is_left_to_git() {
     let place = Place::empty();
     place.fake();
     noted(&place);
-    let file = |name: &str, text: &str| {
-        format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len())
-    };
+    let file =
+        |name: &str, text: &str| format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len());
     // Only the rules make texts of the files with a zero byte. From both ends Git meets another
     // file first, then the submodule. That file is no hit, so here it would not get it.
     let rules = file(".gitattributes", "zero diff\n") + &file("src/.gitattributes", "one diff\n");
@@ -1353,7 +1433,11 @@ fn a_file_too_large_for_a_search_in_the_history_makes_a_hit_uncertain() {
         stream += &format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len());
     }
     // Neither of them is stored as a change of the other one.
-    feed(&place, &["-c", "pack.depth=0", "-c", "fastimport.unpackLimit=1"], &stream);
+    feed(
+        &place,
+        &["-c", "pack.depth=0", "-c", "fastimport.unpackLimit=1"],
+        &stream,
+    );
     let calls = asked(&place, &["log", "-1", "--oneline", "-Sword"]);
     assert_eq!(ids(&calls), [1, 1], "{calls}");
 }
@@ -1367,9 +1451,8 @@ fn git_only_looks_at_uncertain_commits_of_a_search_in_the_history() {
     place.fake();
     changes(&place);
     let who = "committer A <a@example.com> 1700000000 +0000";
-    let file = |name: &str, text: &str| {
-        format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len())
-    };
+    let file =
+        |name: &str, text: &str| format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len());
     let commit = |branch: &str, files: String| {
         format!("commit refs/heads/{branch}\n{who}\ndata 1\nc\n{files}\n")
     };
@@ -1395,17 +1478,25 @@ fn git_only_looks_at_uncertain_commits_of_a_search_in_the_history() {
     // One of two files with the same bytes is gone.
     let [one, two] = [file("x/1", "word\nend"), file("y/2", "word\nend")];
     stream += &commit("twice", one + &two);
-    stream += &commit("twice", "D x/1\nD y/2\n".to_owned() + &file("x/2", "word\nend"));
+    stream += &commit(
+        "twice",
+        "D x/1\nD y/2\n".to_owned() + &file("x/2", "word\nend"),
+    );
     // A file that is no text only moved, and a new one hides no other new one.
     stream += &commit("still", file("a", "word\0"));
     let new = file("b", "word\0") + &file("c", "word") + &file("d", "end\0");
     stream += &commit("still", "D a\n".to_owned() + &new);
     // Git would warn about so many new files for those that are gone, unless they only moved.
     let files = |folder: &str, text: usize| {
-        (0..1001).map(|i| format!("M 100644 :{text} {folder}/{i}\n")).collect::<String>()
+        (0..1001)
+            .map(|i| format!("M 100644 :{text} {folder}/{i}\n"))
+            .collect::<String>()
     };
     stream += "blob\nmark :1\ndata 4\nword\nblob\nmark :2\ndata 4\nthis\n";
-    let moves = [("moves", "R a b\n".to_owned()), ("others", "D a\n".to_owned() + &files("b", 2))];
+    let moves = [
+        ("moves", "R a b\n".to_owned()),
+        ("others", "D a\n".to_owned() + &files("b", 2)),
+    ];
     for (branch, new) in moves {
         stream += &commit(branch, files("a", 1));
         stream += &commit(branch, new);
@@ -1413,10 +1504,19 @@ fn git_only_looks_at_uncertain_commits_of_a_search_in_the_history() {
     stream += &commit("lost", file("a", "word") + &file("b", "gone"));
     feed(&place, &["-c", "fastimport.unpackLimit=9999"], &stream);
     let id = place.git(&["rev-parse", "lost:b"]);
-    fs::remove_file(place.repo().join(".git/objects").join(&id[..2]).join(&id[2..])).unwrap();
+    fs::remove_file(
+        place
+            .repo()
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .unwrap();
     // Names in a history can lead out of the repository. Rules there do not count.
     let tree = |mode: &str, name: &str, id: &str| {
-        let id = (0..40).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap());
+        let id = (0..40)
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap());
         let mut data = format!("{mode} {name}\0").into_bytes();
         data.extend(id);
         let path = place.home().join("tree");
@@ -1424,7 +1524,11 @@ fn git_only_looks_at_uncertain_commits_of_a_search_in_the_history() {
         let path = path.to_str().unwrap();
         place.git(&["hash-object", "-t", "tree", "-w", "--literally", path])
     };
-    let up = tree("40000", "..", &tree("100644", "a", &place.git(&["rev-parse", "same:b"])));
+    let up = tree(
+        "40000",
+        "..",
+        &tree("100644", "a", &place.git(&["rev-parse", "same:b"])),
+    );
     place.git(&["branch", "up", &place.git(&["commit-tree", "-m", "c", &up])]);
     noted(&place);
     let place = &place;
@@ -1435,7 +1539,18 @@ fn git_only_looks_at_uncertain_commits_of_a_search_in_the_history() {
     };
     std::thread::scope(|scope| {
         for (args, count) in [
-            (&["log", "-1", "--format=%h", "--date=short", "-Sline 5", "--", "src"][..], 0),
+            (
+                &[
+                    "log",
+                    "-1",
+                    "--format=%h",
+                    "--date=short",
+                    "-Sline 5",
+                    "--",
+                    "src",
+                ][..],
+                0,
+            ),
             (&["log", "--reverse", "--oneline", "-Sline 5"], 0),
             (&["log", "--oneline", "-Gline 59"], 0),
             (&["log", "-1", "--format=%h", "-Gline 5"], 0),
@@ -1549,7 +1664,11 @@ fn a_search_in_the_history_needs_no_room_for_a_program() {
         }
     };
     for (args, start, end) in [
-        (&["log", "-1", "--format=%s", "-Sword"][..], "002\n", "002\n"),
+        (
+            &["log", "-1", "--format=%s", "-Sword"][..],
+            "002\n",
+            "002\n",
+        ),
         (&["log", "--format=%s", "-Sword"], "002\n", " --\n"),
         (&["log", "--stat", "-Sword"], "log --stat -Sword\n", "\n"),
     ] {
@@ -1579,7 +1698,9 @@ fn a_search_in_the_history_ends_with_its_reader() {
         let mut child = place.command(&place.repo(), &args, None);
         let mut child = child.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
         fs::write(place.home().join("gone"), "").unwrap();
         assert!(child.wait().unwrap().success(), "{form}");
         assert!(place.git(&args[1..]).starts_with(line.trim_end()), "{line}");
@@ -1595,13 +1716,19 @@ fn a_search_that_only_git_can_write_has_the_answer_of_one_git() {
     let place = Place::empty();
     place.fake();
     more(&place, "w.w");
-    acts(&place, "case \"$*\" in *--no-walk*) eval \"$SECOND\" ;; *) eval \"$FIRST\" ;; esac");
+    acts(
+        &place,
+        "case \"$*\" in *--no-walk*) eval \"$SECOND\" ;; *) eval \"$FIRST\" ;; esac",
+    );
     let args = ["log", "--stat", "-Sword"];
     let real = String::from_utf8(place.real(&place.repo(), &args, "").stdout).unwrap();
     let git = "/usr/bin/git \"$@\"";
     // A pipe without a reader ends when the second Git does.
     let gate = |i: usize| place.home().join(format!("gate{i}"));
-    let gates = Command::new("/usr/bin/mkfifo").args((0..9).map(gate)).status().unwrap();
+    let gates = Command::new("/usr/bin/mkfifo")
+        .args((0..9).map(gate))
+        .status()
+        .unwrap();
     assert!(gates.success());
     let ended = ": >\"$GATE.now\"; perl -e 'alarm 20; open F, shift; <F>' \"$GATE\"";
     let opened = |text: &str| {
@@ -1613,26 +1740,80 @@ fn a_search_that_only_git_can_write_has_the_answer_of_one_git() {
         for (i, (first, second, out, messages, code)) in [
             // The second one takes over, also in the middle, and with its own end.
             (never.to_owned(), git.to_owned(), &real[..], "", 0),
-            (format!("{git} | head -c 30; {never}"), git.to_owned(), &real, "", 0),
-            (never.to_owned(), format!("{git}; echo note >&2; exit 5"), &real, "note\n", 5),
+            (
+                format!("{git} | head -c 30; {never}"),
+                git.to_owned(),
+                &real,
+                "",
+                0,
+            ),
+            (
+                never.to_owned(),
+                format!("{git}; echo note >&2; exit 5"),
+                &real,
+                "note\n",
+                5,
+            ),
             // The first one goes on.
-            (format!("echo a; {ended}; echo b; exit 7"), opened(git), "a\nb\n", "", 7),
-            (format!("{git}; echo more; {ended}; exit 4"), opened(git), &more, "", 4),
-            (format!("{git}; {ended}; echo more"), opened(&format!("{git}; exit 3")), &more, "", 0),
-            (format!("echo note >&2; {ended}; {git}"), opened(&format!("{git}; exit 3")), &real, "note\n", 0),
-            (format!("{ended}; {git}"), opened(&format!("echo bad >&2; {never}")), &real, "", 0),
-            (format!("{git}; kill -9 $$"), never.to_owned(), &real, "", 137),
+            (
+                format!("echo a; {ended}; echo b; exit 7"),
+                opened(git),
+                "a\nb\n",
+                "",
+                7,
+            ),
+            (
+                format!("{git}; echo more; {ended}; exit 4"),
+                opened(git),
+                &more,
+                "",
+                4,
+            ),
+            (
+                format!("{git}; {ended}; echo more"),
+                opened(&format!("{git}; exit 3")),
+                &more,
+                "",
+                0,
+            ),
+            (
+                format!("echo note >&2; {ended}; {git}"),
+                opened(&format!("{git}; exit 3")),
+                &real,
+                "note\n",
+                0,
+            ),
+            (
+                format!("{ended}; {git}"),
+                opened(&format!("echo bad >&2; {never}")),
+                &real,
+                "",
+                0,
+            ),
+            (
+                format!("{git}; kill -9 $$"),
+                never.to_owned(),
+                &real,
+                "",
+                137,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
             let mut own = place.command(&place.repo(), &[&["git"], &args[..]].concat(), None);
-            own.env("FIRST", &first).env("SECOND", second).env("GATE", gate(i));
+            own.env("FIRST", &first)
+                .env("SECOND", second)
+                .env("GATE", gate(i));
             scope.spawn(move || {
                 let own = own.output().unwrap();
                 let said = [own.stdout, own.stderr].map(|text| String::from_utf8(text).unwrap());
                 let [out, messages] = [out, messages].map(str::to_owned);
-                assert_eq!((said, own.status.code()), ([out, messages], Some(code)), "{first}");
+                assert_eq!(
+                    (said, own.status.code()),
+                    ([out, messages], Some(code)),
+                    "{first}"
+                );
             });
         }
     });
@@ -1646,11 +1827,16 @@ fn a_search_that_only_git_can_write_has_the_answer_of_one_git() {
         let mut tries = (0..100).map(|_| own.output().unwrap());
         let own = tries.find(|own| !early(own)).unwrap();
         let said = [own.stdout, own.stderr].map(|text| String::from_utf8(text).unwrap());
-        assert_eq!((said, own.status.code()), (want.map(str::to_owned), Some(4)), "{first}");
+        assert_eq!(
+            (said, own.status.code()),
+            (want.map(str::to_owned), Some(4)),
+            "{first}"
+        );
     }
     // Nobody waits for the second one when the reader is gone.
     let mut own = place.command(&place.repo(), &[&["git"], &args[..]].concat(), None);
-    own.env("FIRST", never).env("SECOND", format!("{git} | head -1; {never}"));
+    own.env("FIRST", never)
+        .env("SECOND", format!("{git} | head -1; {never}"));
     let mut child = own.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     let out = std::io::BufReader::new(child.stdout.take().unwrap());
@@ -1660,14 +1846,25 @@ fn a_search_that_only_git_can_write_has_the_answer_of_one_git() {
     // Messages and lines that go to the same place keep their order.
     let (mut from, to) = std::io::pipe().unwrap();
     let mut own = place.command(&place.repo(), &[&["git"], &args[..]].concat(), None);
-    own.env("FIRST", "for i in 1 2 3 4 5 6 7 8 9; do echo $i; echo $i >&2; done").env("SECOND", never);
-    let mut child = own.stdout(to.try_clone().unwrap()).stderr(to).spawn().unwrap();
+    own.env(
+        "FIRST",
+        "for i in 1 2 3 4 5 6 7 8 9; do echo $i; echo $i >&2; done",
+    )
+    .env("SECOND", never);
+    let mut child = own
+        .stdout(to.try_clone().unwrap())
+        .stderr(to)
+        .spawn()
+        .unwrap();
     // It has the other ends of the pipe.
     drop(own);
     let mut said = String::new();
     std::io::Read::read_to_string(&mut from, &mut said).unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(said, (1..10).map(|i| format!("{i}\n{i}\n")).collect::<String>());
+    assert_eq!(
+        said,
+        (1..10).map(|i| format!("{i}\n{i}\n")).collect::<String>()
+    );
 }
 
 /// Git reads the date only behind an author, and a commit without one is the oldest one for it.
@@ -1675,7 +1872,9 @@ fn a_search_that_only_git_can_write_has_the_answer_of_one_git() {
 fn a_commit_without_an_author_is_left_to_git() {
     let place = Place::new();
     let text = place.git(&["cat-file", "commit", "HEAD"]);
-    let lines = text.split_inclusive('\n').filter(|line| !line.starts_with("author "));
+    let lines = text
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("author "));
     let file = place.home().join("commit");
     fs::write(&file, lines.collect::<String>()).unwrap();
     let file = file.to_str().unwrap();

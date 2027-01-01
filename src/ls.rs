@@ -748,7 +748,10 @@ mod tests {
         for (name, size) in [("packed", 5), ("packed in parts", 100_000)] {
             let packed = CString::new(at(name)).unwrap();
             // SAFETY: the path is terminated.
-            assert_eq!(unsafe { libc::chflags(packed.as_ptr(), libc::UF_COMPRESSED) }, 0);
+            assert_eq!(
+                unsafe { libc::chflags(packed.as_ptr(), libc::UF_COMPRESSED) },
+                0
+            );
             let stat = look(libc::AT_FDCWD, &packed).unwrap();
             assert_eq!((stat.st_flags, stat.st_size), (libc::UF_COMPRESSED, size));
         }

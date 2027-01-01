@@ -1248,7 +1248,13 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
         place.write(".env.example", "foo\n");
         place.write("server.pem", "foo\n");
         place.run(&["add", ".env.example", "server.pem"]);
-        for line in ["grep -n foo", "grep -no foo", "grep -c foo", "grep -l foo", "grep -hn foo"] {
+        for line in [
+            "grep -n foo",
+            "grep -no foo",
+            "grep -c foo",
+            "grep -l foo",
+            "grep -hn foo",
+        ] {
             left(line);
         }
         place.commit();
@@ -1380,7 +1386,10 @@ fn a_search_ends_when_its_reader_has_all_lines() {
             place.write(name, text);
         }
         for i in 0..600 {
-            place.write(&format!("many/{i:03}"), format!("line {i}\nfoo {}\n", i % 7));
+            place.write(
+                &format!("many/{i:03}"),
+                format!("line {i}\nfoo {}\n", i % 7),
+            );
         }
         // Too large for a look into the pack.
         place.write("many/100", "foo and more\n".repeat(4000));
@@ -1397,7 +1406,11 @@ fn a_search_ends_when_its_reader_has_all_lines() {
             let args: Vec<_> = args.split(' ').collect();
             let own = place.first(&repo, lines, &args, more)?;
             let real = place.real(&repo, &args);
-            assert_eq!(top(&own, lines), top(&real, lines), "{git} {lines} {args:?}");
+            assert_eq!(
+                top(&own, lines),
+                top(&real, lines),
+                "{git} {lines} {args:?}"
+            );
             assert!(own.stderr.is_empty(), "{git} {lines} {args:?} {own:?}");
             Some(())
         };

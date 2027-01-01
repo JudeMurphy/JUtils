@@ -146,26 +146,20 @@ impl Expressions {
     ) -> Option<Self> {
         let patterns: Result<Vec<_>, _> = patterns.iter().map(|&p| CString::new(p)).collect();
         let flags = libc::REG_NEWLINE
-            | if extended { libc::REG_EXTENDED } else { ENHANCED }
+            | if extended {
+                libc::REG_EXTENDED
+            } else {
+                ENHANCED
+            }
             | if fold { libc::REG_ICASE } else { 0 };
         Self::compile(&patterns.ok()?, flags, utf8, false)
     }
 
-    fn compile(
-        patterns: &[CString],
-        flags: libc::c_int,
-        utf8: bool,
-        whole: bool,
-    ) -> Option<Self> {
+    fn compile(patterns: &[CString], flags: libc::c_int, utf8: bool, whole: bool) -> Option<Self> {
         let locale = if utf8 { c"en_US.UTF-8" } else { c"C" };
         // SAFETY: the name is a string that ends with NUL.
-        let locale = unsafe {
-            libc::newlocale(
-                libc::LC_CTYPE_MASK,
-                locale.as_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
+        let locale =
+            unsafe { libc::newlocale(libc::LC_CTYPE_MASK, locale.as_ptr(), std::ptr::null_mut()) };
         if locale.is_null() {
             return None;
         }
@@ -779,7 +773,9 @@ impl Around {
             (at, end) = (more.start(), end.max(more.end()));
         }
         // Where two texts of one later match end alike, macOS can take that match for a longer one.
-        if self.alike && let Some(most) = most {
+        if self.alike
+            && let Some(most) = most
+        {
             let late = ahead(line, hit.end(), after + most, wide).unwrap_or(last);
             if text(until + 1, late).is_some() {
                 return Err(());
@@ -1743,19 +1739,64 @@ fn parts_are_the_matches_that_macos_grep_prints() {
         (seed >> 33) as usize % n
     };
     const DOTS: &[&str] = &[
-        "", "", ".", ".*", ".+", "..", ".?", ".{0,2}", ".{1,3}", ".{2}", ".{0,9}", ".{3,}", ".{0,40}",
-        ".{0,255}", ".{60}",
+        "", "", ".", ".*", ".+", "..", ".?", ".{0,2}", ".{1,3}", ".{2}", ".{0,9}", ".{3,}",
+        ".{0,40}", ".{0,255}", ".{60}",
     ];
     const WORDS: &[&str] = &[
         "a", "b", "ab", "ba", "aab", "aba", "abab", "foo", "fo", "ofo", "k", "Sa", "foo", "ab",
     ];
     const OTHER: &[&str] = &[
-        "\\.", "[ab]", "[^a]", "[a-b]o", "a.", "a+", "ab?", "\\bab", "ab\\b", "^a", "b$", "\\wo",
-        "[[:alpha:]]b", "oo*", "a.*b", "(ab)+", "\\<a", "[k]", "(a|^b)o", "a{2}",
+        "\\.",
+        "[ab]",
+        "[^a]",
+        "[a-b]o",
+        "a.",
+        "a+",
+        "ab?",
+        "\\bab",
+        "ab\\b",
+        "^a",
+        "b$",
+        "\\wo",
+        "[[:alpha:]]b",
+        "oo*",
+        "a.*b",
+        "(ab)+",
+        "\\<a",
+        "[k]",
+        "(a|^b)o",
+        "a{2}",
     ];
     const TEXT: &[&str] = &[
-        "a", "a", "a", "b", "b", "b", "f", "o", "o", "ab", "foo", "k", "K", "s", "A", "B", "F", " ", ".",
-        "_", "x", "\r", "\u{e9}", "\u{20ac}", "\u{1f600}", "\u{212a}", "\u{17f}", "\u{ffff}", "\u{301}",
+        "a",
+        "a",
+        "a",
+        "b",
+        "b",
+        "b",
+        "f",
+        "o",
+        "o",
+        "ab",
+        "foo",
+        "k",
+        "K",
+        "s",
+        "A",
+        "B",
+        "F",
+        " ",
+        ".",
+        "_",
+        "x",
+        "\r",
+        "\u{e9}",
+        "\u{20ac}",
+        "\u{1f600}",
+        "\u{212a}",
+        "\u{17f}",
+        "\u{ffff}",
+        "\u{301}",
     ];
     let (mut known, mut quick) = (0, 0);
     for case in 0..cases {
@@ -1776,7 +1817,13 @@ fn parts_are_the_matches_that_macos_grep_prints() {
             ("-F", Syntax::Fixed),
         ][pick(6).min(3) % 3];
         if syntax == Syntax::Basic {
-            let special = |c: char| if "(){}|+?".contains(c) { format!("\\{c}") } else { c.into() };
+            let special = |c: char| {
+                if "(){}|+?".contains(c) {
+                    format!("\\{c}")
+                } else {
+                    c.into()
+                }
+            };
             pattern = pattern.chars().map(special).collect();
         } else if syntax == Syntax::Fixed {
             pattern = words[0].to_owned();
@@ -1787,7 +1834,11 @@ fn parts_are_the_matches_that_macos_grep_prints() {
         };
         known += 1;
         quick += usize::from(lines.around.is_some());
-        let letters = if pick(2) == 0 { TEXT.len() } else { TEXT.len() - 7 };
+        let letters = if pick(2) == 0 {
+            TEXT.len()
+        } else {
+            TEXT.len() - 7
+        };
         let row = |pick: &mut dyn FnMut(usize) -> usize| {
             let long = [4, 12, 12, 12, 40, 40, 40, 700][pick(8)];
             let row: Vec<_> = (0..pick(long)).map(|_| TEXT[pick(letters)]).collect();
@@ -1821,7 +1872,10 @@ fn parts_are_the_matches_that_macos_grep_prints() {
                 got.extend(part);
                 got.push(b'\n');
             }
-            assert!(got.len() > before, "case {case} {pattern:?} chose a line without a match");
+            assert!(
+                got.len() > before,
+                "case {case} {pattern:?} chose a line without a match"
+            );
             number += 1;
             at = (end + 1).min(text.len());
         }
@@ -1853,7 +1907,10 @@ fn parts_are_the_matches_that_macos_grep_prints() {
             "case {case} {flag} {pattern:?} fold {fold} utf8 {utf8} {other:?}"
         );
     }
-    assert!(known > cases * 2 / 3 && quick > cases / 4, "{known} {quick}");
+    assert!(
+        known > cases * 2 / 3 && quick > cases / 4,
+        "{known} {quick}"
+    );
 }
 
 /// The packed search takes blocks of 16 bytes, so 16 places to start are all there are.

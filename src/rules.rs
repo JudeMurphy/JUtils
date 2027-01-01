@@ -197,7 +197,11 @@ impl Ways {
             if start && now & self.behind != 0 {
                 return true;
             }
-            let stay = if start { self.before } else { self.before | self.star };
+            let stay = if start {
+                self.before
+            } else {
+                self.before | self.star
+            };
             now = now & stay | (now & self.takes[usize::from(b)]) << 1;
             if now == 0 {
                 return false;
@@ -209,7 +213,11 @@ impl Ways {
 
     /// A star can be empty, `**/` ends only where a name starts.
     fn skip(&self, mut now: u128, start: bool) -> u128 {
-        let empty = if start { self.before | self.star } else { self.star };
+        let empty = if start {
+            self.before | self.star
+        } else {
+            self.star
+        };
         loop {
             let more = now | (now & empty) << 1;
             if more == now {
@@ -468,7 +476,10 @@ fn text(path: &Path) -> std::io::Result<Option<String>> {
     }
     let mut bytes = Vec::with_capacity(8 << 10);
     let mut options = fs::OpenOptions::new();
-    let file = options.read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let file = options
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
     let plain = file.metadata()?.is_file();
     let size = file.take(LARGEST).read_to_end(&mut bytes)?;
     let whole = plain && (size as u64) < LARGEST;
@@ -767,7 +778,11 @@ fn globs_fit_whole_paths_at_their_edges() {
         (&long, &long[1..], false),
     ] {
         let tokens = tokens(glob.as_bytes()).unwrap();
-        assert_eq!(Ways::new(&tokens).fit(path.as_bytes()), want, "{glob} {path}");
+        assert_eq!(
+            Ways::new(&tokens).fit(path.as_bytes()),
+            want,
+            "{glob} {path}"
+        );
         let glob = Glob::new(tokens);
         assert_eq!(glob.fits(path.as_bytes()), want, "{glob:?} {path}");
     }
@@ -799,7 +814,9 @@ fn globs_fit_whole_paths_at_their_edges() {
     };
     let mut seen = [[0; 2]; 2];
     for _ in 0..20_000 {
-        let parts = ["a", "b", "/", "?", "*", "[ab]", "[!a]", "**/", "/**", "[+-.b-z]"];
+        let parts = [
+            "a", "b", "/", "?", "*", "[ab]", "[!a]", "**/", "/**", "[+-.b-z]",
+        ];
         let glob: String = (0..random(7)).map(|_| parts[random(10)]).collect();
         let text: Vec<u8> = (0..random(7)).map(|_| b"ab/"[random(3)]).collect();
         let Some(tokens) = tokens(glob.as_bytes()) else {
@@ -863,7 +880,11 @@ fn the_last_rule_for_a_name_decides() {
     ] {
         let mut rules = Rules::default();
         text.lines().for_each(|line| rules.add(line).unwrap());
-        let name: &[u8] = if text.contains(".x") { b"b/a.x" } else { b"b/a" };
+        let name: &[u8] = if text.contains(".x") {
+            b"b/a.x"
+        } else {
+            b"b/a"
+        };
         assert_eq!(rules.judge(name, false), file, "{text}");
         assert_eq!(rules.judge(name, true), folder, "{text}");
     }

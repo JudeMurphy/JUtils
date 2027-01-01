@@ -2067,11 +2067,19 @@ fn a_batch_keeps_files_only_for_a_later_search_of_the_same_folder() {
             "1 - -",
         ),
         (
-            [&["rg", "a", &one, &two][..], &["rg", "b", &two], &["rg", "c"]].join(&":::"),
+            [
+                &["rg", "a", &one, &two][..],
+                &["rg", "b", &two],
+                &["rg", "c"],
+            ]
+            .join(&":::"),
             "2 - -",
         ),
         (vec!["rg", "a", ":::", "rg", "-g", "*.rs", "b", "."], ". -"),
-        (vec!["grep", "-rn", "a", &one, ":::", "rg", "b", &one], "1 -"),
+        (
+            vec!["grep", "-rn", "a", &one, ":::", "rg", "b", &one],
+            "1 -",
+        ),
         (vec!["rg", "a", ":::", "grep", "-r", "-e", "b"], ". -"),
         (vec!["rg", "a", &one, ":::", "rg", "b", &two], "- -"),
         (vec!["rg", "a", &one, ":::", "rg", "b", &long], "- -"),

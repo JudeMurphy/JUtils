@@ -235,9 +235,7 @@ impl<'a> Find<'a> {
                 return None;
             }
             let matcher = match patterns[..] {
-                [one] if !ask.fold && !ask.only => {
-                    Matcher::Text(memmem::Finder::new(one), false)
-                }
+                [one] if !ask.fold && !ask.only => Matcher::Text(memmem::Finder::new(one), false),
                 _ => Request::matcher(patterns, Syntax::Fixed, ask.fold, bounds, None)?,
             };
             let letters = |p: &&str| p.contains(['k', 'K', 's', 'S']);
@@ -280,9 +278,8 @@ impl<'a> Find<'a> {
         utf8: bool,
     ) -> Option<Vec<(usize, usize)>> {
         // Where the matches in such lines are only Git knows. With a limit nobody asks for that.
-        let sure = |chosen: Vec<_>| {
-            (!ask.only || limit == 1 || chosen.is_empty()).then_some(chosen)
-        };
+        let sure =
+            |chosen: Vec<_>| (!ask.only || limit == 1 || chosen.is_empty()).then_some(chosen);
         let (matcher, exact) = match self {
             Self::Text(matcher, alike) => {
                 let there = |(sign, _): &(&str, _)| memmem::find(rows, sign.as_bytes()).is_some();
@@ -714,7 +711,14 @@ impl Search<'_> {
     /// that it is binary.
     fn add(&self, hits: Hits, attributes: &mut Attributes, found: &mut Found) -> Option<()> {
         let ask = self.ask;
-        for (row, Hit { mut binary, mut text }) in hits {
+        for (
+            row,
+            Hit {
+                mut binary,
+                mut text,
+            },
+        ) in hits
+        {
             if self.done(found) {
                 break;
             }
@@ -751,7 +755,11 @@ impl Search<'_> {
                 {
                     found.add(row, text)?;
                 }
-                self.add(hit.map(|hit| (row, hit)).into_iter().collect(), attributes, &mut found)
+                self.add(
+                    hit.map(|hit| (row, hit)).into_iter().collect(),
+                    attributes,
+                    &mut found,
+                )
             };
             let sure = all().is_some();
             match sure && !self.done(&found) {
@@ -933,7 +941,11 @@ impl<'a> Start<'a> {
         // Whether a folder was looked at, and which files are as Git left them.
         let mut looked = vec![false; entries.folders.len()];
         let mut same = vec![true; entries.len()];
-        let mut step = if enough == usize::MAX { rows.len() } else { FIRST };
+        let mut step = if enough == usize::MAX {
+            rows.len()
+        } else {
+            FIRST
+        };
         if rows.len() < MANY {
             left = std::mem::take(&mut rows);
         }
@@ -966,7 +978,9 @@ impl<'a> Start<'a> {
                 left.append(&mut rows);
                 break;
             };
-            same.iter_mut().zip(now).for_each(|(same, now)| *same &= now);
+            same.iter_mut()
+                .zip(now)
+                .for_each(|(same, now)| *same &= now);
             // Such a file has the bytes that a pack holds. With another length Git changed them
             // when it wrote the file.
             let (hits, others) = search.unpacked(&part, |row| {

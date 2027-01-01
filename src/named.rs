@@ -489,7 +489,12 @@ fn a_large_file_is_left_to_macos_or_comes_in_pieces() {
     // At the end stands what nobody could know when the first lines came out.
     for end in ["", "last value", "value\n\0 value\nvalue\n"] {
         file.write_all(end.as_bytes()).unwrap();
-        for options in [&around[..], &["-ohE", "value"], &["-olE", "value"], &["-onE", "[1-3]+|w"]] {
+        for options in [
+            &around[..],
+            &["-ohE", "value"],
+            &["-olE", "value"],
+            &["-onE", "[1-3]+|w"],
+        ] {
             let mut grep = Command::new("/usr/bin/grep");
             grep.args(options).arg(&path).env("LC_ALL", "en_US.UTF-8");
             let want = grep.output().unwrap();
@@ -518,7 +523,8 @@ fn the_first_parts_of_lines_do_not_wait_for_the_end_of_a_smaller_file() {
         }
     }
     let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all("some value 12345\n".repeat(20_000).as_bytes()).unwrap();
+    file.write_all("some value 12345\n".repeat(20_000).as_bytes())
+        .unwrap();
     let path = file.path().to_str().unwrap().to_owned();
     let (args, mut out) = (["-oE", "[0-9]+", &path], Vec::new());
     if crate::EMBEDDED {
@@ -573,7 +579,10 @@ fn a_file_that_grows_does_not_move_the_lines_of_the_next_ones() {
         let grep = Command::new("/usr/bin/grep").args(&args).output().unwrap();
         assert_eq!(grep.status.code(), Some(code.into()), "{args:?}");
         let mut out = Grows(&a, &b, Vec::new());
-        assert_eq!(run(Path::new(""), &args, true, &mut out).unwrap().unwrap(), code);
+        assert_eq!(
+            run(Path::new(""), &args, true, &mut out).unwrap().unwrap(),
+            code
+        );
         assert!(out.2 == grep.stdout, "{args:?}");
     }
 }

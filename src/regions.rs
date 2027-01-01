@@ -330,22 +330,38 @@ fn a_crash_while_reading_regions_ends_the_others() {
                 crash(true, i);
                 Some(i)
             };
-            let _ = ordered(200, || (), make, |i| {
-                crash(false, i);
-                Ok(true)
-            });
+            let _ = ordered(
+                200,
+                || (),
+                make,
+                |i| {
+                    crash(false, i);
+                    Ok(true)
+                },
+            );
         }
     };
     let numbered = || {
         let mut file = tempfile::tempfile().unwrap();
         let lines = b"line\n".repeat(500_000);
-        file.write_all(&[&lines[..], b"crash\n", &lines].concat()).unwrap();
+        file.write_all(&[&lines[..], b"crash\n", &lines].concat())
+            .unwrap();
         let check = |data: &[u8]| {
-            assert!(memchr::memmem::find(data, b"crash").is_none(), "as intended");
+            assert!(
+                memchr::memmem::find(data, b"crash").is_none(),
+                "as intended"
+            );
             true
         };
         let meta = file.metadata().unwrap();
-        run(&file, &meta, Some(&check), true, |_, _, _| [0; 2], &mut Vec::new());
+        run(
+            &file,
+            &meta,
+            Some(&check),
+            true,
+            |_, _, _| [0; 2],
+            &mut Vec::new(),
+        );
     };
     assert!(crashes(items(true)) && crashes(items(false)) && crashes(numbered));
 }

@@ -181,7 +181,11 @@ fn real_paths_are_those_of_realpath() {
     std::os::unix::fs::symlink("caf\u{e9}", home.join("link")).unwrap();
     std::os::unix::fs::symlink("none", home.join("broken")).unwrap();
     let mut direct = 0;
-    for start in [dir.path(), &home, Path::new("/System/Volumes/Data/private/tmp")] {
+    for start in [
+        dir.path(),
+        &home,
+        Path::new("/System/Volumes/Data/private/tmp"),
+    ] {
         for end in [
             "",
             ".",

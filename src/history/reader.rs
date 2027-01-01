@@ -353,7 +353,13 @@ mod tests {
         std::fs::create_dir(&file).unwrap();
         assert!(Reader::new(&store).read(&id).is_none());
         std::fs::remove_dir(&file).unwrap();
-        assert!(Command::new("/usr/bin/mkfifo").arg(&file).status().unwrap().success());
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(Reader::new(&store).read(&id).is_none());
         std::fs::remove_file(&file).unwrap();
         symlink("/dev/null", &file).unwrap();

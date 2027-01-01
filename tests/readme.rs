@@ -28,10 +28,16 @@ fn phone_tables_compare_every_rival() {
         let number = |s: &str| s.replace(',', "").parse::<f64>().expect(line);
         let time = number(cells[1]);
         // The speed is the same measurement, rounded for reading.
-        assert!((number(cells[2]) * time / 1000.0 - 1.0).abs() < 0.08, "{line}");
+        assert!(
+            (number(cells[2]) * time / 1000.0 - 1.0).abs() < 0.08,
+            "{line}"
+        );
         if cells[0] == "JUtils" {
             ours = time;
-            assert!(["Fastest", "Tied", "Not first"].contains(&cells[3]), "{line}");
+            assert!(
+                ["Fastest", "Tied", "Not first"].contains(&cells[3]),
+                "{line}"
+            );
         } else if let Some(ratio) = cells[3].strip_suffix("× slower") {
             assert!(number(ratio) >= 1.0 && time >= ours, "{line}");
         } else if let Some(ratio) = cells[3].strip_suffix("× faster") {

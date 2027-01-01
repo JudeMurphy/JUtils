@@ -211,8 +211,7 @@ fn every_kind_of_file_is_answered_here_like_macos_grep() {
                     let mut long = false;
                     search.blocks(path, &mut Vec::new(), LIMIT, &mut long);
                     let name = path.file_name().unwrap().to_str().unwrap();
-                    let needs =
-                        "start,middle,two blocks,end,many,long characters,broken before";
+                    let needs = "start,middle,two blocks,end,many,long characters,broken before";
                     let needs = !request.list && needs.split(',').any(|n| n == name);
                     assert_eq!(long, needs, "{form} {utf8} {name}");
                 }
@@ -289,8 +288,14 @@ fn a_large_file_with_parts_of_lines_comes_out_as_it_is_read() {
         out.append(&mut answer.rest);
         // A shell never comes this far.
         let calls = usize::from(crate::EMBEDDED && most == FILE_LIMIT);
-        assert_eq!((code.unwrap().unwrap(), answer.calls), (0, calls), "{pattern}");
-        let grep = std::process::Command::new("/usr/bin/grep").args(args).output();
+        assert_eq!(
+            (code.unwrap().unwrap(), answer.calls),
+            (0, calls),
+            "{pattern}"
+        );
+        let grep = std::process::Command::new("/usr/bin/grep")
+            .args(args)
+            .output();
         assert!(out == grep.unwrap().stdout, "{pattern}");
         if calls == 0 {
             // A file in front of it still waits for macOS grep.
@@ -299,7 +304,10 @@ fn a_large_file_with_parts_of_lines_comes_out_as_it_is_read() {
             let (mut answer, mut out) = (Answer::new(&request), Vec::new());
             (answer.calls, answer.asked) = (24, Instant::now());
             answer.files.push(small.path().to_owned());
-            answer.add((path.clone(), true), None, &mut out).unwrap().unwrap();
+            answer
+                .add((path.clone(), true), None, &mut out)
+                .unwrap()
+                .unwrap();
             out.append(&mut answer.rest);
             assert!(out.starts_with(first.as_bytes()) && out.len() > most / 17);
         }
@@ -339,10 +347,17 @@ fn many_files_go_to_macos_grep_in_groups() {
         let found = (i % 2 == 1 && !answer.files.is_empty()).then(|| b"known".to_vec());
         let mut out = Vec::new();
         let code = answer.add(entry, found, &mut out);
-        assert_eq!((code.unwrap().unwrap(), answer.rest.len() + out.len()), (0, 0));
+        assert_eq!(
+            (code.unwrap().unwrap(), answer.rest.len() + out.len()),
+            (0, 0)
+        );
     }
     answer.ask(true, &mut Vec::new()).unwrap();
-    assert!(answer.files.is_empty() && answer.calls < 75, "{}", answer.calls);
+    assert!(
+        answer.files.is_empty() && answer.calls < 75,
+        "{}",
+        answer.calls
+    );
 }
 
 /// `head -20` waited for eight blocks, so the search opened many files too many.
@@ -357,7 +372,10 @@ fn the_first_blocks_are_written_when_they_are_full() {
         answer.print(&vec![b'x'; bytes], &mut out).unwrap();
         out.len() >> 10
     });
-    assert_eq!((blocks, answer.rest.len()), ([0, 1, 2, 4, 132, 132, 265], 884));
+    assert_eq!(
+        (blocks, answer.rest.len()),
+        ([0, 1, 2, 4, 132, 132, 265], 884)
+    );
 
     // A full block goes out with the next byte.
     (answer.written, answer.rest) = (0, Vec::new());
@@ -968,7 +986,9 @@ impl<'a> Answer<'a> {
     ) -> crate::files::Outcome {
         let mut done = Ok(());
         // From here on it is named at its place.
-        let _ = self.missing.pop_if(|(next, _)| found.is_none() && *next == path);
+        let _ = self
+            .missing
+            .pop_if(|(next, _)| found.is_none() && *next == path);
         match found {
             Some(bytes) if bytes.is_empty() => {}
             Some(bytes) if self.files.is_empty() => {
@@ -994,7 +1014,10 @@ impl<'a> Answer<'a> {
                     if parts {
                         done = self.ask(true, out);
                     }
-                    match (parts && done.is_ok()).then(|| self.parts(&path, out)).flatten() {
+                    match (parts && done.is_ok())
+                        .then(|| self.parts(&path, out))
+                        .flatten()
+                    {
                         Some(end) => {
                             done = end.map(|code| match code {
                                 0 => self.status &= 2,
@@ -1041,7 +1064,12 @@ impl<'a> Answer<'a> {
         let mut grep = std::process::Command::new("/usr/bin/grep");
         // -H reads a file that became a symlink like BSD's traversal does. -r would skip it.
         let files = std::mem::take(&mut self.files);
-        let done = self.call(grep.args(&self.request.single).args(&files), &files, None, out);
+        let done = self.call(
+            grep.args(&self.request.single).args(&files),
+            &files,
+            None,
+            out,
+        );
         self.asked = Instant::now();
         done
     }
@@ -1054,12 +1082,7 @@ impl<'a> Answer<'a> {
     }
 
     /// A path that nobody can open, or whose text comes slowly.
-    fn other(
-        &mut self,
-        path: &PathBuf,
-        slow: bool,
-        out: &mut dyn Write,
-    ) -> std::io::Result<()> {
+    fn other(&mut self, path: &PathBuf, slow: bool, out: &mut dyn Write) -> std::io::Result<()> {
         match fs::File::open(path) {
             Ok(from) if slow => {
                 let mut grep = std::process::Command::new("/usr/bin/grep");
@@ -1221,12 +1244,14 @@ pub(crate) fn run(
         rlim_max: 0,
     };
     // SAFETY: the kernel writes one limit.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 || limit.rlim_cur < 64
-    {
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 || limit.rlim_cur < 64 {
         return None;
     }
     let turns = Turns::new();
-    let roots = request.roots.iter().map(|root| (*root, fs::symlink_metadata(root)));
+    let roots = request
+        .roots
+        .iter()
+        .map(|root| (*root, fs::symlink_metadata(root)));
     let roots: Vec<_> = roots.collect();
     // Between the lines of two files stands a separator, but not around a binary file.
     let context = request.before + request.after > 0 && !request.list;
@@ -1277,9 +1302,9 @@ pub(crate) fn run(
     while !early && let Some(part) = rest.pop() {
         match part {
             Part::Files(all) => all.into_iter().for_each(|file| files.push(file)),
-            Part::Folder(folder) => {
-                files.walk(folder, &turns, 100_000, |folder| list(&folder.0, &folder, &request, false))?
-            }
+            Part::Folder(folder) => files.walk(folder, &turns, 100_000, |folder| {
+                list(&folder.0, &folder, &request, false)
+            })?,
             Part::Busy(_) => {}
         }
     }
@@ -1359,9 +1384,8 @@ pub(crate) fn run(
     let apart = |(path, _): &Entry| {
         fs::symlink_metadata(path).is_ok_and(|m| {
             m.len() <= 64 << 20
-                && destination.is_none_or(|(dst, _)| {
-                    discard || (m.dev(), m.ino()) != (dst.dev(), dst.ino())
-                })
+                && destination
+                    .is_none_or(|(dst, _)| discard || (m.dev(), m.ino()) != (dst.dev(), dst.ino()))
         })
     };
     let mut status = 1;
@@ -1567,18 +1591,37 @@ fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
             .output()
             .unwrap();
         let all = inside(&home, &args, false, None, 1, None).unwrap();
-        assert_eq!((Some(all.code.into()), all.early), (want.status.code(), false), "{line}");
+        assert_eq!(
+            (Some(all.code.into()), all.early),
+            (want.status.code(), false),
+            "{line}"
+        );
         assert!(all.bytes == want.stdout, "{line}");
-        let said: Vec<_> = all.errors.iter().flat_map(|(_, row)| row).copied().collect();
-        assert_eq!(String::from_utf8_lossy(&said), String::from_utf8_lossy(&want.stderr), "{line}");
-        assert!(all.errors.iter().all(|(at, _)| *at <= all.bytes.len()), "{line}");
+        let said: Vec<_> = all
+            .errors
+            .iter()
+            .flat_map(|(_, row)| row)
+            .copied()
+            .collect();
+        assert_eq!(
+            String::from_utf8_lossy(&said),
+            String::from_utf8_lossy(&want.stderr),
+            "{line}"
+        );
+        assert!(
+            all.errors.iter().all(|(at, _)| *at <= all.bytes.len()),
+            "{line}"
+        );
         let rows = std::sync::atomic::AtomicUsize::new(0);
         let ten = |piece: &[u8]| {
             let new = memchr_iter(b'\n', piece).count();
             rows.fetch_add(new, Ordering::Relaxed) + new >= 10
         };
         let some = inside(&home, &args, false, None, 1, Some(&ten)).unwrap();
-        assert!(all.bytes.starts_with(&some.bytes) && some.early == long, "{line}");
+        assert!(
+            all.bytes.starts_with(&some.bytes) && some.early == long,
+            "{line}"
+        );
         assert!(!long || some.bytes.len() < all.bytes.len() / 4, "{line}");
         // A path that is missing is named also when the search ends before it.
         assert_eq!(some.errors.len(), all.errors.len(), "{line}");
@@ -1586,7 +1629,10 @@ fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
         rows.store(0, Ordering::Relaxed);
         let some = inside(&home, &args, false, None, 1 << 10, Some(&ten)).unwrap();
         let full = some.bytes.len() >= 1 << 10;
-        assert!(all.bytes.starts_with(&some.bytes) && some.early == (long && full), "{line}");
+        assert!(
+            all.bytes.starts_with(&some.bytes) && some.early == (long && full),
+            "{line}"
+        );
         assert_eq!(some.errors.len(), all.errors.len(), "{line}");
     }
     for line in [
@@ -1599,7 +1645,10 @@ fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
         "-rn one t/c/f4/none",
     ] {
         let args: Vec<_> = line.split(' ').collect();
-        assert!(inside(&home, &args, false, None, 1, None).is_none(), "{line}");
+        assert!(
+            inside(&home, &args, false, None, 1, None).is_none(),
+            "{line}"
+        );
     }
     // As in the command, a private file that turns up on the way stays out.
     let private = inside(&home, &["-rn", "secret", "t"], false, None, 1, None).unwrap();

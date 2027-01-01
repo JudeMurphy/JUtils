@@ -60,13 +60,13 @@ mod tree;
 #[cfg(target_os = "macos")]
 mod wait;
 
+use caller::command;
 #[cfg(target_os = "macos")]
 use caller::written;
 #[cfg(target_os = "macos")]
 use history::search::Form;
 #[cfg(target_os = "macos")]
 use recursive::is_dev_null;
-use caller::command;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, IsTerminal, Seek, Write};
@@ -136,7 +136,12 @@ fn own_git(raw: &[OsString], apple: bool) -> Option<ExitCode> {
 /// A search in the history. None leaves it to Git.
 #[cfg(target_os = "macos")]
 fn search(form: &Form<'_>, args: &[&str], apple: bool) -> Option<ExitCode> {
-    let program = if apple { git_config::apple_git() } else { "git" }.as_ref();
+    let program = if apple {
+        git_config::apple_git()
+    } else {
+        "git"
+    }
+    .as_ref();
     let find = || history::search::narrow(form, program);
     if !form.own() {
         if !stdio::inherited_closed(0) && !stdio::inherited_closed(2) {

@@ -579,7 +579,10 @@ fn limited_rg_keeps_the_first_matches_and_checks_the_entire_file() {
     ]));
     assert_eq!(rows[0], json!({"status":0,"out":"1:skip\n2:x\n"}));
     let n = data.iter().filter(|&&b| b == b'\n').count();
-    assert_eq!(rows[1], json!({"status":0,"out":format!("{n}:needle\n{}:late\n", n + 1)}));
+    assert_eq!(
+        rows[1],
+        json!({"status":0,"out":format!("{n}:needle\n{}:late\n", n + 1)})
+    );
     assert_eq!(rows[2], json!({"status":1,"out":""}));
     assert_eq!(rows[3], json!({"status":0,"out":"needle\nlate\n"}));
     assert_eq!(rows[4], rows[2]);
@@ -754,10 +757,16 @@ fn the_skill_names_the_tools_that_the_server_offers() {
         }
         // What the server cannot do has to lead to the command that can.
         for command in ["jutils batch", "jutils git", "jutils edit", "jutils run"] {
-            assert!(instructions.contains(command) && short.contains(command), "{command}");
+            assert!(
+                instructions.contains(command) && short.contains(command),
+                "{command}"
+            );
         }
         for field in ["snippets", "index.reused", "index.rescanned"] {
-            assert!(instructions.contains(field), "startup guidance missing {field}");
+            assert!(
+                instructions.contains(field),
+                "startup guidance missing {field}"
+            );
             assert!(skill.contains(field), "skill missing {field}");
         }
         for tool in tools {
@@ -806,7 +815,9 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                 _ => (),
             }
         }
-        assert!(!instructions.contains("jutils_changes") && !instructions.contains("jutils_impact"));
+        assert!(
+            !instructions.contains("jutils_changes") && !instructions.contains("jutils_impact")
+        );
     }
 }
 

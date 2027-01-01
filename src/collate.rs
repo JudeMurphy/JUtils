@@ -380,7 +380,8 @@ fn byte_order_sort_checks_utf8_before_emitting_borrowed_rows() {
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(data).unwrap();
         let mut out = Vec::new();
-        let status = crate::sorted::sort(&f, &f.metadata().unwrap(), true, false, Some(&c), &mut out);
+        let status =
+            crate::sorted::sort(&f, &f.metadata().unwrap(), true, false, Some(&c), &mut out);
         (status.map(Result::unwrap), out)
     };
     let prefix = "0123456789abcdef";
