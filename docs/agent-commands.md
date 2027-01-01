@@ -8,7 +8,7 @@ After adopting the skill, invoke `$jutils` in Codex or `/jutils` in Claude Code.
 
 Read a known file directly. For several unfamiliar symbols, call [`jutils_understand`](worker.md#code-context) once with `{"root":"src","query":["context_row","with_sources"]}`. Check each row’s `status` and `context` or `error`. Use a fresh request after edits.
 
-For mixed reads in one approved project, prefer the [JUtils worker](worker.md) when the host provides it. The `jutils_read` tool accepts an array of argument lists and returns one result per read. Reuse one process across calls. For one-off CLI work, use `batch` when output can be concatenated and a nonzero status should stop subsequent reads.
+For mixed reads in one approved project, prefer the [JUtils worker](worker.md) when the host provides it. The `jutils_read` tool accepts an array of argument lists and returns one result per read. Reuse one process across calls. For one-off CLI work, use `batch` when output can be concatenated. It runs every read, also after a miss.
 
 ```json
 {"reads":[["index","files","src","main"],["index","lines","src","fn run",".rs"],["head","-n","5","README.md"]]}

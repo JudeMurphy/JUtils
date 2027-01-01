@@ -1,71 +1,76 @@
-# Set up JBash, JUtils and JTerm for an AI agent
+# Set up JUtils, JBash and JTerm
 
-Give your agent this request on a new Mac. Specify the folder it may read.
+This page is for an AI agent whose user wants one of these tools or all of them, in whatever words, and for people who do it by hand. There is one installer for the three. JBash is built with JUtils, so they come together, with JTerm's job runner and without its [window](https://github.com/JudeMurphy/JTerm#get-the-mac-app).
 
-> Set up the three tools using [the agent setup guide](https://github.com/JudeMurphy/JUtils/blob/main/docs/agent-setup.md). Check existing installs first. Enable the fast paths in my agent clients. Keep MCP access within the project I approve. Verify the installed tools and a fresh client connection, and tell me what still needs a restart.
+They work on macOS 11 or later, on Apple silicon and Intel. **On any other system stop here and say so.**
 
-The combined install supports Apple silicon and Intel Macs. It installs the headless JTerm helpers. The [windowed app](https://github.com/JudeMurphy/JTerm#install) is optional. On other systems use the project's native tools. Never run a downloaded installer from an unreviewed source or copy binaries, credentials or configuration from another machine.
+## 1. Look
 
-## 1. Install or update as the account owner
-
-For an existing installation, look for `~/.local/share/jude-tools/JUtils/scripts/check-agent-tools.py` first. If present, run it with `python3 -I` and review the result. **Older installers ignore arguments and may install even when given `--check`.** Only use the flags below with a reviewed installer that supports them.
-
-Use the [Xcode Command Line Tools](https://developer.apple.com/xcode/resources/), [rustup](https://rustup.rs/) and Python 3.9 or later. Use the normal account home, without sudo. Put the checkout in a trusted, user-owned directory. On a fresh Mac, fetch the installer for review.
+This gets the source of JUtils and shows what the Mac is missing, what would be installed and which settings files would change. It installs nothing.
 
 ```sh
-base="$HOME/.local/share/jude-tools"
-mkdir -p "$base"
-git clone --branch main https://github.com/JudeMurphy/JUtils.git "$base/JUtils"
+dir="$HOME/.local/share/jude-tools/JUtils"
+if [ "$(uname)" != Darwin ]; then echo 'These tools only work on macOS.'
+elif ! xcode-select -p; then echo 'First run xcode-select --install and confirm the window that opens.'
+elif if [ -d "$dir" ]; then git -C "$dir" pull --ff-only; else git clone https://github.com/JudeMurphy/JUtils.git "$dir"; fi
+then sh "$dir/scripts/install-agent-tools.sh" --plan; fi
 ```
 
-If the checkout already exists, reuse it. Inspect its origin, branch and changes first. Use a reviewed revision of the [installer](../scripts/install-agent-tools.sh) and its sibling repositories. The following command clones missing siblings, builds locked releases, verifies and installs JUtils with JCore, and links the skills. Existing checkouts must be clean on `main`. It leaves their revisions in place.
+Add `--project "/path/to/project"` to the last command when the user works in one project. It also connects the read-only MCP server to that folder and to no other.
+
+| Missing | What it is |
+| --- | --- |
+| Xcode Command Line Tools | Apple's compiler, Git and Python. `xcode-select --install` opens a window that a person has to confirm |
+| rustup | Brings the Rust compiler. The way to install it is on [rustup.rs](https://rustup.rs/), or `brew install rustup` |
+| Space | 3 GB. The build takes 1 GB, the Rust compiler 0.7 GB |
+
+The installer names everything that is missing at once and installs none of it. Ask the user before you do. Homebrew and ripgrep are not needed.
+
+## 2. Ask, then install
+
+Show the user the plan. When they agree:
 
 ```sh
-sh "$HOME/.local/share/jude-tools/JUtils/scripts/install-agent-tools.sh"
+sh "$HOME/.local/share/jude-tools/JUtils/scripts/install-agent-tools.sh" --update --yes --project "/path/to/project"
 ```
 
-For an approved update use the same command with `--update` to fast-forward all three checkouts. If an older installer lacks these options, update the clean JUtils checkout first with `git pull --ff-only origin main` from its root. Stop on conflicts. Preserve local changes and custom skills.
+- `--yes` stands for the user's yes to the settings files. Without it the installer asks at a terminal, and for an agent it leaves these files alone and says so.
+- Leave out `--project` when there is no single project. Every command works in every folder without the MCP server.
+- The build takes some minutes: two and a half on a busy Mac Studio with an M3 Ultra, with the packages there already, and more on a smaller Mac. Nothing is installed unless all of it was built. Run the same command again after a problem.
+- It ends with a test of the installed programs.
 
-## 2. Make the tools discoverable
+| What it changes | Where |
+| --- | --- |
+| Five programs | `jutils`, `jutils-agent`, `jbash`, `jterm-jobs` and `jterm-exec` in `~/.local/bin`, `libjcore.dylib` in `~/.local/lib` |
+| Three skills, as links | `~/.claude/skills` and `~/.agents/skills`, or `~/.codex/skills` if they are there already |
+| After a yes: [a short rule](agent-rule.md) in a marked block | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`, only for agents that are in use |
+| After a yes: the MCP server of the named project | Claude Code's local settings for that project, and `.codex/config.toml` in the project |
 
-Use the absolute executables in `$HOME/.local/bin`, or prepend that directory to the agent process's `PATH` once. Check `command -v` for `jbash`, `jutils`, `jutils-agent`, `jterm-jobs` and `jterm-exec` in a fresh client. Use the project’s required interpreter and test runner. Leave the login shell unchanged.
+It leaves the login shell, `PATH`, permissions and every other setting alone. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honored. The `.codex/config.toml` holds paths of this Mac, so keep it out of commits. Codex reads it once the user trusts the project.
 
-The installer links all three skills into the [user skills directory](https://developers.openai.com/codex/skills/) at `~/.agents/skills` and [Claude Code](https://code.claude.com/docs/en/skills) at `~/.claude/skills`. It honors `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, and keeps earlier installations in `~/.codex/skills`. Rerun after changing client homes.
+**Other agents**, such as Cursor: put the text of [the rule](agent-rule.md) into the instructions that they read in every project. If they support MCP servers over stdio, register `~/.local/bin/jutils-agent` with the arguments `--mcp`, `--root` and the path of one project, all as absolute paths.
 
-For clients that use instruction files, merge this block once into the user’s approved agent guidance. Preserve other rules. For clients without skills, use it as the project instructions.
+## 3. Start a new session
 
-```text
-Choose the installed tools automatically. Use JBash for shell commands and JTerm's jterm-jobs for independent processes. Reuse a private session for one task, project and permission level. Keep explicit interpreters, approvals and required test runners.
-For reads, reuse the approved JUtils MCP connection. Group independent inputs with jutils_read, several literals with jutils_search_many and related symbols with one jutils_understand query array. Inspect snippets, limits and every status. Read again after edits.
-Without MCP, group byte-oriented reads with LC_ALL=C jutils batch. Keep locale changes local to the read. Use the native tool for unsupported syntax. Respect refusals and never retry writes automatically.
-```
+An agent reads skills, rules and MCP servers when it starts. Until then use the programs by their full path, such as `~/.local/bin/jutils`. In the new session the agent picks the right tool by itself. `claude mcp get jutils` or `codex mcp get jutils`, run in the project, shows the connection.
 
-## 3. Connect the approved project
+## Later
 
-From the approved project run `pwd -P` and `printf '%s\n' "$HOME/.local/bin/jutils-agent"`. Use those literal absolute paths. Keep the project root narrow. Check for an existing `jutils` entry first and preserve unrelated settings. The installer leaves client configuration and trust decisions to the user and agent.
+| You want to | Run `install-agent-tools.sh` with |
+| --- | --- |
+| Update all three | `--update` |
+| Connect one more project | `--project DIR`, no new build |
+| Test the installed programs | `--check` |
+| Disconnect one project | `--undo --project DIR` |
+| Remove programs, skills, rule and connections | `--undo`, which shows the list and asks first |
 
-- **Codex** — Merge the [project TOML example](worker.md#codex-and-claude-code) into the trusted project’s `.codex/config.toml`. Keep machine-specific paths out of shared commits.
-- **Claude Code** — For a [local registration](https://code.claude.com/docs/en/mcp) run the command below once from the approved project.
-- **Other MCP clients** — Register the same executable over stdio with separate arguments `--mcp`, `--root` and the project path. Keep the connection open for related requests.
+An installer from before 2027 does not know these options, and a very old one ignores them and installs. The `git pull` in step 1 brings the current one. The checkouts must be on a clean `main`. Stop on a conflict and keep local changes.
 
-```sh
-claude mcp add --transport stdio --scope local jutils -- "$HOME/.local/bin/jutils-agent" --mcp --root "$(pwd -P)"
-```
+## If something is not right
 
-Default MCP exposes four read-only tools. Only add `--trusted-git` for an explicitly trusted repository that needs changes and impact analysis. A permission change requires a new connection. The worker runs with the account’s permissions. JTerm programs have no filename filter.
-
-## 4. Prove the optimizations are active
-
-```sh
-sh "$HOME/.local/share/jude-tools/JUtils/scripts/install-agent-tools.sh" --check
-```
-
-This [local check](../scripts/check-agent-tools.py) uses a disposable project. It checks the skill links, CLI batching, real reads through both JCore hosts, and two lookups on one MCP connection. It never pulls or installs. The second lookup must reuse both files without rescanning or parsing either.
-
-For a client that advertises `rg -N`, run `["rg","-N","-m","1","def|return","one.py"]` on an approved example with `def probe():` on the first line. Expect status 0 and `def probe():` followed by a newline. The same query with `-n` should start with `1:`. With an older server, keep using `-n` until the next connection to the updated binary.
-
-1. Open a fresh client connection. Check `codex mcp get jutils` or `claude mcp get jutils` where available. Run `jutils_read` on two approved files. Check each status. Local checks alone cannot confirm which server a running client uses.
-2. Run `jutils_understand` twice for a known symbol in a small source directory. Inspect `snippets` for definitions, callers and likely tests. Check `index.reused`, `index.rescanned` and `index.parsed`. After an edit, ask again. JUtils checks the file list and every file before reuse. Cold, changed or evicted files can require fresh scans.
-3. Reuse a private [JBash session](https://github.com/JudeMurphy/JBash/blob/main/docs/session.md) for shell state and a [JTerm session](https://github.com/JudeMurphy/JTerm/tree/main/Tools/Jobs) for independent jobs. Compatible queued reads can share a call, up to four at once. Group known reads directly. Keep writes ordered and inspect every reply and `done.ok`.
-
-If JCore is unavailable, check ownership and permissions on `~/.local/lib/libjcore.dylib` and its parent directories. Use the real account home and trusted regular files. Never load a project-supplied library. If a client still lacks snippets or search counters, check its executable path and reconnect after saving work. For shell batches keep macOS `COMMAND_MODE` unset or `unix2003` when compatible. Use `LC_ALL=C` only on byte-oriented reads, never globally or on locale-sensitive sorting, builds or tests.
+- **`command not found`**: `~/.local/bin` is not on the `PATH` of the agent. Use the full path.
+- **`rg` not found inside JBash**: plain `rg` needs ripgrep. `jutils rg` does not.
+- **JCore is missing**: check the owner and the rights of `~/.local/lib/libjcore.dylib` and its folders. Never load a library that a project brings along.
+- **Reads inside the shell are slow**: leave `COMMAND_MODE` unset or `unix2003`.
+- **Old MCP tool descriptions**: reconnect the server or start a new session.
+- **Git questions over MCP**: only a server started with `--trusted-git` answers them. Add that by hand, for a repository that the user trusts. The command `jutils git` needs no such server.

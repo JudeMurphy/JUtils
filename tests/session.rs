@@ -723,8 +723,14 @@ fn concurrent_projects_keep_identical_requests_isolated() {
 #[test]
 fn the_skill_names_the_tools_that_the_server_offers() {
     let tmp = fixture();
-    let skill = include_str!("../.agents/skills/jutils/SKILL.md");
-    let rows: Vec<_> = skill
+    fs::create_dir(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join("src/main.rs"), "fn main() {\n}\n").unwrap();
+    let short = include_str!("../.agents/skills/jutils/SKILL.md");
+    // The short skill is loaded in every session that uses it, the details only on demand.
+    assert!(short.len() < 8 * 1024, "{} bytes", short.len());
+    let details = include_str!("../.agents/skills/jutils/references/details.md");
+    let skill = &format!("{short}{details}");
+    let rows: Vec<_> = short
         .lines()
         .filter(|l| l.starts_with("| `jutils_"))
         .collect();
@@ -745,6 +751,10 @@ fn the_skill_names_the_tools_that_the_server_offers() {
         assert_eq!(offered, named, "{flags:?}");
         for name in ["jutils_read", "jutils_understand", "jutils_search_many"] {
             assert!(instructions.contains(name) && offered.contains(&name));
+        }
+        // What the server cannot do has to lead to the command that can.
+        for command in ["jutils batch", "jutils git", "jutils edit", "jutils run"] {
+            assert!(instructions.contains(command) && short.contains(command), "{command}");
         }
         for field in ["snippets", "index.reused", "index.rescanned"] {
             assert!(instructions.contains(field), "startup guidance missing {field}");
@@ -774,6 +784,23 @@ fn the_skill_names_the_tools_that_the_server_offers() {
                     assert!(description.contains("'-n','-m','5','error|warning'"));
                     assert!(skill.contains(r#"["rg","-n","-m","5","error|warning","file"]"#));
                     assert!(description.contains("1,3p;20,22p"));
+                    // Every example of the description is a read that the server takes.
+                    for (n, example) in description.split("['").skip(1).enumerate() {
+                        let words = example.split("']").next().unwrap().split("','");
+                        let read: Vec<_> = words
+                            .map(|w| match w {
+                                "file" | "log" | "a.rs" | "b.rs" => "src/main.rs",
+                                w => w,
+                            })
+                            .collect();
+                        let call = json!({"name":"jutils_read","arguments":{"reads":[read]}});
+                        let reply = c.send(
+                            json!({"jsonrpc":"2.0","id":100 + n,"method":"tools/call","params":call}),
+                        );
+                        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                        let rows: Value = serde_json::from_str(text).unwrap();
+                        assert!(rows[0]["status"].as_i64().unwrap() < 2, "{read:?}: {text}");
+                    }
                 }
                 "jutils_understand" | "jutils_impact" => assert!(description.contains("snippets")),
                 _ => (),

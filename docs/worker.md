@@ -6,7 +6,7 @@ The process inherits its caller’s user and sandbox. `--root` selects a working
 
 ## Codex and Claude Code
 
-Use the [combined agent setup](agent-setup.md) or build the [universal binaries](guide.md#build-and-use). Set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits client configuration. By default MCP exposes four read-only tools. Optional trusted Git support adds two fixed queries. There is no shell or file editing tool.
+The [combined agent setup](agent-setup.md) makes the entries below for you with `--project`. By hand, use it or build the [universal binaries](guide.md#build-and-use). Set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits client configuration. By default MCP exposes four read-only tools. Optional trusted Git support adds two fixed queries. There is no shell or file editing tool.
 
 For [Codex project configuration](https://developers.openai.com/codex/mcp/), add this entry to the trusted project's `.codex/config.toml` if you choose to enable it.
 
@@ -36,9 +36,9 @@ The MCP initialization reply explains automatic batching, connection reuse, `sni
 {"reads":[["index","files","src",".rs"],["index","lines","src","fn main",".rs"],["head","-n","5","README.md"]]}
 ```
 
-Codex CLI 0.180.0 discovered both tools and the array schema in two isolated projects. It verified single and grouped queries, per-row errors, warm index reuse and parent traversal rejection. Claude Code 2.1.356 reported a connected stdio server and discovered the skills. A live Claude model call remains unverified. The [protocol tests](../tests/session.rs) check initialization, ordered reads and rejected operations.
+Codex CLI 0.180.0 discovered the tools and the array schema in two isolated projects. It verified single and grouped queries, per-row errors, warm index reuse and parent traversal rejection. Claude Code 2.1.356 reported a connected stdio server and discovered the skills. A live Claude model call remains unverified. The [protocol tests](../tests/session.rs) check initialization, ordered reads and rejected operations.
 
-A client should only enable this integration if the worker process runs with the intended filesystem restrictions. MCP tool permissions and permissions on shell commands can differ. The [MCP implementation](../src/mcp.rs) supports the stdio initialize handshake, ping, tool discovery and calls. Both tools return JSON as text on success. `jutils_understand` returns one context object for a string query. An array query and `jutils_read` both return ordered rows. Check for a JSON-RPC error first. For a tool error, inspect the text. A failed single query can return a plain diagnostic. A batch with `isError: true` can still contain successful rows. The server has no shell execution fallback, resource subscriptions, prompts or remote transports.
+A client should only enable this integration if the worker process runs with the intended filesystem restrictions. MCP tool permissions and permissions on shell commands can differ. The [MCP implementation](../src/mcp.rs) supports the stdio initialize handshake, ping, tool discovery and calls. `jutils_read` and `jutils_understand` return JSON as text on success, the other tools plain text. `jutils_understand` returns one context object for a string query. An array query and `jutils_read` both return ordered rows. Check for a JSON-RPC error first. For a tool error, inspect the text. A failed single query can return a plain diagnostic. A batch with `isError: true` can still contain successful rows. The server has no shell execution fallback, resource subscriptions, prompts or remote transports.
 
 ## Native runner protocol
 

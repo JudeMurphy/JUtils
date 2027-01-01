@@ -13,7 +13,7 @@ jutils batch ps -p "$$" -o pid=,ppid=,pgid= ::: head -n 5 src/main.rs
 
 The physical walk includes hidden and ignored files. Pass `-print0` output to a NUL-aware reader. Use `ls -1A` or `ls -la` for a directory listing, also with several names, `stat` for the link itself, `readlink` for its stored target and `realpath` for an existing resolved path. Use macOS `ps` for isolated checks and full listings.
 
-Use `rg -nF` in a batch for one explicit, unconfigured text file. A standalone piped `jutils rg` delegates to ripgrep. Prefer native ripgrep for recursion, configuration, BOMs or binary files. Use `diff -q A B` for equality and standalone `diff -u A B` for a patch. Status 1 means the files differ.
+`jutils rg` searches files and folders itself, alone, in a pipe and in a batch. `-q`, `-r`, `-U`, `-S`, `--json` and `-P`, and a file named by `RIPGREP_CONFIG_PATH`, need ripgrep. Use `diff -q A B` for equality and standalone `diff -u A B` for a patch. Status 1 means the files differ.
 
 ## Narrow logs and lists
 
@@ -32,7 +32,7 @@ Keep data out of awk programs and shell source. Use plain positive decimal line 
 
 ## Keep delegation explicit
 
-A compatible macOS JBash can execute `jutils batch head -n 2 file ::: wc -l file` in the shell for bounded regular files. `jutils batch ls -l dir` still requires a separate supported command. The embedded reader handles no writes. Replacing a file during native grep fallback leaves the open input and its original label intact.
+A compatible macOS JBash can execute `jutils batch head -n 2 file ::: wc -l file` in the shell for bounded regular files. The embedded reader handles no writes. Replacing a file during native grep fallback leaves the open input and its original label intact.
 
 A chain in a batch, such as `jutils batch cat FILE :: grep -n TEXT :: cut -c1-200 :: head -20`, runs in one process. Filters JUtils does not know, such as `sort -k 2`, start their program, and the stages before them do not.
 
