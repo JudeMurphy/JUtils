@@ -1517,9 +1517,8 @@ pub(crate) fn literal(s: &str) -> bool {
 #[test]
 #[cfg(target_os = "macos")]
 fn signs_without_a_meaning_need_no_other_program() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let path = path.to_str().unwrap();
+    let file = tempfile::NamedTempFile::new_in(".").unwrap();
+    let path = file.path().file_name().unwrap().to_str().unwrap();
     for sign in "=:/,@%#\"'<>;!~".chars() {
         let word = format!("a{sign}7");
         std::fs::write(path, format!("x{word}y {word}\na7\n{word}\nA{sign}7\n")).unwrap();
