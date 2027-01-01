@@ -1378,7 +1378,8 @@ fn drain(input: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
 
 /// ripgrep goes on with what was already read and with the rest as it comes.
 fn hand_over(args: &[&str], taken: &[u8], mut input: File) -> io::Result<u8> {
-    let mut rg = Command::new("rg")
+    let mut rg = ripgrep()
+        .unwrap_or_else(|| Command::new("rg"))
         .args(rg_threads())
         .args(args)
         .stdin(Stdio::piped())
@@ -1392,6 +1393,19 @@ fn hand_over(args: &[&str], taken: &[u8], mut input: File) -> io::Result<u8> {
     let status = rg.wait()?;
     let signal = status.signal().unwrap_or_default();
     Ok(status.code().unwrap_or(128 + signal) as u8)
+}
+
+/// ripgrep from `PATH`. Agents often start with the `PATH` of macOS alone, then from where Homebrew
+/// puts it. A `PATH` without `/usr/bin` is meant to be short and stays so.
+pub(crate) fn ripgrep() -> Option<Command> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|dir| dir.join("rg").is_file()) {
+        return Some(Command::new("rg"));
+    }
+    std::env::split_paths(&path).find(|dir| dir == Path::new("/usr/bin"))?;
+    let places = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg"];
+    let place = places.iter().find(|place| Path::new(place).is_file())?;
+    Some(Command::new(place))
 }
 
 fn cores() -> usize {

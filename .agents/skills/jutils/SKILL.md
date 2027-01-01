@@ -15,7 +15,7 @@ Commands are in `~/.local/bin`. Write the full path when `jutils` is not found. 
 | Search a folder | `jutils rg -n PATTERN DIR`, works without ripgrep. Whole words `'\bword\b'`. Add `-uu` for ignored and hidden files | `grep -r`, which also reads build output |
 | Find a symbol, its callers and tests | `jutils understand --root src NAME` or MCP `jutils_understand` | Search after search |
 | Search several words at once | `jutils search-many --root src -- WORD WORD` or MCP `jutils_search_many` | One search per word |
-| See the function around a hit | `jutils grep --block -nF TEXT FILE` | A search, then `sed` |
+| See the function around a hit | `jutils grep --block -nF TEXT FILE`, also in a batch | A search, then `sed` |
 | State of a checkout | `jutils batch git status --short ::: git diff --stat ::: git log --oneline -5`, or `jutils changes` with the whole diff | One Git call each |
 | Search tracked files | `jutils git grep -n TEXT -- src` | |
 | Find the commit that added or removed a text | `jutils git log --oneline -S 'TEXT' -- PATH`, `-G 'PATTERN'` for changed lines | Plain `git log -S` |
@@ -53,6 +53,7 @@ Both give the same answers. Use the MCP server where it is connected and the com
 
 ## Know this
 
+- A stage that a batch refuses is named with the reason and the form that works, status 2. `sed s///`, output files, `find -exec` and programs it does not know are refused on purpose: run those alone.
 - A batch runs every stage. A miss is named on stderr and the first non-zero status comes back at the end, so status 1 can mean that one search found nothing.
 - `understand` answers with code and can be longer than a search. For one place whose name you know use `jutils rg`.
 - Ask again after an edit. Files are checked before reuse: `index.reused`, `index.rescanned`.

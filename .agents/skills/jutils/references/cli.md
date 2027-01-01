@@ -34,7 +34,7 @@ Keep data out of awk programs and shell source. Use plain positive decimal line 
 
 A compatible macOS JBash can execute `jutils batch head -n 2 file ::: wc -l file` in the shell for bounded regular files. The embedded reader handles no writes. Replacing a file during native grep fallback leaves the open input and its original label intact.
 
-A chain in a batch, such as `jutils batch cat FILE :: grep -n TEXT :: cut -c1-200 :: head -20`, runs in one process. Filters JUtils does not know, such as `sort -k 2`, start their program, and the stages before them do not.
+A chain in a batch, such as `jutils batch cat FILE :: grep -n TEXT :: cut -c1-200 :: head -20`, runs in one process. Filters JUtils does not answer itself, such as `sort -k 2` or `awk '{print $2}'`, start their program, and the stages before them do not.
 
 `jutils --gnu TOOL ...` requests a corresponding installed GNU tool. Use it only for requested GNU semantics. `jutils git log --oneline -5 [NAME]`, `jutils git log -5 --format='%h %as %s'`, `jutils git show REV:FILE`, `jutils git branch --show-current` and `jutils git rev-parse [--short] NAME` are answered without starting Git when no setting changes them. On macOS, `jutils git status --short`, `status --porcelain`, `git diff` and `git grep` read an ordinary working tree directly too. The [guide](https://github.com/JudeMurphy/JUtils/blob/main/docs/guide.md#git-routing) lists what goes to Git. In every other form `jutils git` invokes PATH Git. Prefer the intended Git directly. Use `jutils apple-git` only for approved reads. It starts the Git of the selected Xcode directly, and `/usr/bin/git` when `DEVELOPER_DIR` is set or another developer folder is selected. Both wrappers can execute mutations. Preserve normal Git approval checks.
 

@@ -23,7 +23,11 @@ pub fn command(args: &[OsString]) -> Option<ExitCode> {
         return None;
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
-    let code = run(args, &mut out).and_then(|code| out.flush().map(|()| code));
+    let words: Option<Vec<_>> = args.iter().map(|a| a.to_str()).collect();
+    let code = words
+        .ok_or_else(|| io::Error::other(USAGE))
+        .and_then(|words| run(&words, &mut out))
+        .and_then(|code| out.flush().map(|()| code));
     Some(match code {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -33,15 +37,10 @@ pub fn command(args: &[OsString]) -> Option<ExitCode> {
     })
 }
 
-fn run(args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
+/// The answer for these arguments, which ask for blocks.
+pub fn run(mut words: &[&str], out: &mut impl Write) -> io::Result<u8> {
     let usage = || io::Error::other(USAGE);
-    let words = args
-        .iter()
-        .map(|a| a.to_str())
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(usage)?;
     let mut flags = Vec::new();
-    let mut words = words.as_slice();
     while let [first, rest @ ..] = words
         && first.starts_with('-')
     {

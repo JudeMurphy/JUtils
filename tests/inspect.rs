@@ -270,9 +270,6 @@ fn late_difference_falls_back_without_partial_output() {
     data[1] = b'X';
     data[420_000] = b'Y';
     fs::write(root.join("b"), &data).unwrap();
-    let refused = call(root, "diff", &["-u", "a", "b"], "batch");
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(refused.stdout.is_empty());
-    check(root, "diff", &["-u", "a", "b"], false);
+    check(root, "diff", &["-u", "a", "b"], true);
     check(root, "diff", &["-q", "a", "b"], true);
 }

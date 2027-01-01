@@ -4,7 +4,7 @@
 use crate::{
     files::{self, Outcome},
     filters::{self, Buffer},
-    folders, git_config, named, records, sed, tree,
+    folders, git_config, named, native_read, records, sed, tree,
 };
 use std::{
     io::{self, Write},
@@ -31,7 +31,8 @@ struct Parsed<'a> {
     formats: Vec<&'a str>,
 }
 
-fn parse<'a>(args: &[&'a str], g: &Grammar) -> Option<Parsed<'a>> {
+/// An error is the word that is not approved.
+fn parse<'a>(args: &[&'a str], g: &Grammar) -> Result<Parsed<'a>, &'a str> {
     let mut out = Parsed::default();
     let mut words = args.iter().copied();
     while let Some(word) = words.next() {
@@ -42,11 +43,12 @@ fn parse<'a>(args: &[&'a str], g: &Grammar) -> Option<Parsed<'a>> {
         if let Some(name) = word.strip_prefix("--") {
             if let Some((key, value)) = name.split_once('=') {
                 if !g.long_valued.contains(&key) {
-                    return None;
+                    return Err(word);
                 }
                 if matches!(key, "format" | "pretty") {
                     out.formats.push(value);
                 }
+                out.pattern |= key == "regexp";
             } else if g.long.contains(&name) {
                 out.files |= name == "files";
             } else {
@@ -57,16 +59,17 @@ fn parse<'a>(args: &[&'a str], g: &Grammar) -> Option<Parsed<'a>> {
                         "format" | "pretty" | "abbrev" | "date" | "decorate" | "unified"
                     )
                 {
-                    return None;
+                    return Err(word);
                 }
+                out.pattern |= name == "regexp";
                 // Git takes some values only with `=`. Never skip over what could be an option.
-                words.next().filter(|v| !v.starts_with('-'))?;
+                words.next().filter(|v| !v.starts_with('-')).ok_or(word)?;
             }
             continue;
         }
         let Some(flags) = word.strip_prefix('-').filter(|s| !s.is_empty()) else {
             if word == "-" {
-                return None;
+                return Err(word);
             }
             out.operands.push(word);
             continue;
@@ -79,21 +82,21 @@ fn parse<'a>(args: &[&'a str], g: &Grammar) -> Option<Parsed<'a>> {
             if g.valued.contains(c) {
                 out.pattern |= c == 'e';
                 if rest.as_str().is_empty() {
-                    words.next().filter(|v| !v.starts_with('-'))?;
+                    words.next().filter(|v| !v.starts_with('-')).ok_or(word)?;
                 }
                 break;
             }
             if !g.letters.contains(c) {
-                return None;
+                return Err(word);
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 const RG: Grammar = Grammar {
-    letters: "nNiSsFwxvclLoHIUu",
-    valued: "ABCmegtTr",
+    letters: "nNiSsFwxvclLoHIUuaPq0",
+    valued: "ABCmegtTrdjM",
     long: &[
         "no-heading",
         "heading",
@@ -120,6 +123,15 @@ const RG: Grammar = Grammar {
         "no-config",
         "files",
         "trim",
+        "column",
+        "vimgrep",
+        "json",
+        "null",
+        "text",
+        "quiet",
+        "pcre2",
+        "follow",
+        "no-ignore-vcs",
     ],
     long_valued: &[
         "glob",
@@ -133,7 +145,13 @@ const RG: Grammar = Grammar {
         "before-context",
         "context",
         "sort",
+        "sortr",
         "color",
+        "regexp",
+        "replace",
+        "threads",
+        "type-add",
+        "max-filesize",
     ],
     digits: false,
 };
@@ -145,9 +163,9 @@ const GREP: Grammar = Grammar {
     digits: true,
 };
 
-/// A program that only reads its standard input.
-fn filter(tool: &str, args: &[&str]) -> Option<Command> {
-    let g = match tool {
+/// What a tool reads and prints. Options that write, or start a program, are in none of these.
+fn grammar(tool: &str) -> Option<Grammar> {
+    Some(match tool {
         "head" | "tail" => Grammar {
             valued: "nc",
             digits: true,
@@ -167,7 +185,6 @@ fn filter(tool: &str, args: &[&str]) -> Option<Command> {
             valued: "kt",
             ..Default::default()
         },
-        // A second name would be an output file, so uniq gets no names at all.
         "uniq" => Grammar {
             letters: "cdui",
             ..Default::default()
@@ -184,73 +201,149 @@ fn filter(tool: &str, args: &[&str]) -> Option<Command> {
             letters: "benstuv",
             ..Default::default()
         },
+        "awk" => Grammar {
+            valued: "Fv",
+            ..Default::default()
+        },
+        "diff" => Grammar {
+            letters: "aBbdeinpqTtuwy",
+            valued: "CFILUW",
+            long: &["brief", "text", "ignore-case", "ignore-all-space"],
+            ..Default::default()
+        },
         "rev" => Grammar::default(),
         "grep" => GREP,
         "rg" => RG,
-        "sed" => {
-            let ["-n", script] = args else { return None };
-            for part in script.split(';') {
-                let open_end = part
-                    .strip_suffix(",$p")
-                    .is_some_and(|n| files::number(n).is_some());
-                if part != "$p" && !open_end {
-                    files::sed_range(part)?;
-                }
-            }
-            let mut cmd = Command::new("/usr/bin/sed");
-            cmd.args(args);
-            return Some(cmd);
-        }
         _ => return None,
-    };
+    })
+}
+
+/// A program that only reads its standard input, or the word that is not approved.
+fn filter<'a>(tool: &'a str, args: &[&'a str]) -> Result<Command, &'a str> {
+    if tool == "sed" {
+        let words = native_read::script(args)?;
+        return match args.get(words) {
+            Some(name) => Err(name),
+            None => Ok(native(tool, args)),
+        };
+    }
+    let g = grammar(tool).filter(|_| tool != "diff").ok_or(tool)?;
     let p = parse(args, &g)?;
     let names = match tool {
         "tr" => 1..=2,
         "grep" | "rg" if p.pattern => 0..=0,
-        "grep" | "rg" => 1..=1,
+        "grep" | "rg" | "awk" => 1..=1,
+        // A second name of uniq would be an output file, so it gets no names at all.
         _ => 0..=0,
     };
-    if p.files || !names.contains(&p.operands.len()) {
-        return None;
+    if p.files {
+        return Err("--files");
     }
-    let mut cmd = match tool {
-        "rg" => return ripgrep(args),
-        "cat" => Command::new("/bin/cat"),
-        _ => Command::new(format!("/usr/bin/{tool}")),
-    };
+    if !names.contains(&p.operands.len()) {
+        return Err(p.operands.get(*names.end()).copied().unwrap_or_default());
+    }
+    match tool {
+        "rg" => ripgrep(args),
+        "awk" => awk(p.operands[0], args),
+        _ => Ok(native(tool, args)),
+    }
+}
+
+fn native(tool: &str, args: &[&str]) -> Command {
+    let dir = if tool == "cat" { "/bin" } else { "/usr/bin" };
+    let mut cmd = Command::new(format!("{dir}/{tool}"));
     cmd.args(args).env_remove("GREP_OPTIONS");
-    Some(cmd)
+    cmd
 }
 
-fn ripgrep(args: &[&str]) -> Option<Command> {
-    // A user config can name a preprocessor.
-    if std::env::var_os("RIPGREP_CONFIG_PATH").is_some() {
-        return None;
+/// With `-safe` awk itself refuses `system`, pipes and every output file before it runs. It would
+/// also hide the environment without a word, and `getline` could wait for a terminal.
+fn awk<'a>(program: &str, args: &[&'a str]) -> Result<Command, &'a str> {
+    for word in AWK_REFUSED {
+        if program.contains(word) {
+            return Err(word);
+        }
     }
-    let mut cmd = Command::new("rg");
-    cmd.args(crate::folders::rg_threads());
-    cmd.arg("--no-config").args(args);
-    Some(cmd)
+    let mut cmd = native("awk", &["-safe"]);
+    cmd.args(args);
+    Ok(cmd)
+}
+const AWK_REFUSED: [&str; 2] = ["getline", "ENVIRON"];
+
+/// Tools without a place in `native_read`, with the names of their files.
+fn reader<'a>(tool: &'a str, args: &[&'a str]) -> Result<Command, &'a str> {
+    let p = parse(args, &grammar(tool).ok_or(tool)?)?;
+    let mut names = &p.operands[..];
+    if tool == "awk" {
+        names = names.get(1..).unwrap_or_default();
+        // It would be a variable, and with `-safe` it is a file.
+        if let Some(name) = names.iter().find(|name| name.contains('=')) {
+            return Err(name);
+        }
+    }
+    let most = match tool {
+        // The second name of uniq is an output file.
+        "uniq" | "nl" => 1,
+        "diff" => 2,
+        _ => usize::MAX,
+    };
+    if names.is_empty() || tool == "diff" && names.len() < 2 {
+        return Err("");
+    }
+    if let Some(name) = names
+        .get(most)
+        .copied()
+        .or(native_read::special(names, true))
+    {
+        return Err(name);
+    }
+    // All files of two folders are another question, also because of private ones.
+    if tool == "diff"
+        && let Some(name) = names.iter().find(|name| Path::new(name).is_dir())
+    {
+        return Err(name);
+    }
+    if tool == "awk" {
+        return awk(p.operands[0], args);
+    }
+    Ok(native(tool, args))
 }
 
-/// The first program of a stage, reading files or a repository.
-fn source(tool: &str, args: &[&str]) -> Option<Command> {
+fn ripgrep<'a>(args: &[&str]) -> Result<Command, &'a str> {
+    // A user config can name a preprocessor.
+    if std::env::var_os(RG_CONFIG).is_some() {
+        return Err(RG_CONFIG);
+    }
+    let mut cmd = folders::ripgrep().ok_or(NO_RG)?;
+    cmd.args(folders::rg_threads());
+    cmd.arg("--no-config").args(args);
+    Ok(cmd)
+}
+const RG_CONFIG: &str = "RIPGREP_CONFIG_PATH";
+const NO_RG: &str = "ripgrep";
+
+/// The first program of a stage, reading files or a repository, or the word that is not approved.
+fn source<'a>(tool: &'a str, args: &[&'a str]) -> Result<Command, &'a str> {
     match tool {
         "git" => git(args),
         "rg" => {
             let p = parse(args, &RG)?;
             let skip = usize::from(!p.pattern && !p.files);
-            if p.operands.len() < skip
-                || p.operands[skip..]
-                    .iter()
-                    .any(|name| std::fs::metadata(name).is_ok_and(|m| !m.is_file() && !m.is_dir()))
-            {
-                return None;
+            let names = p.operands.get(skip..).ok_or("")?;
+            match native_read::special(names, true) {
+                Some(name) => Err(name),
+                None => ripgrep(args),
             }
-            ripgrep(args)
         }
-        _ => crate::native_read::command(tool, args),
+        "sort" | "cut" | "nl" | "rev" | "uniq" | "awk" | "diff" => reader(tool, args),
+        _ => native_read::command(tool, args),
     }
+}
+
+/// `grep --block` is a form of its own, which no program knows.
+fn blocks(tool: &str, args: &[&str]) -> bool {
+    let mut options = args.iter().take_while(|word| **word != "--");
+    tool == "grep" && options.any(|word| *word == "--block")
 }
 
 const LOG_LETTERS: &str = "pswbiEFPM";
@@ -345,10 +438,10 @@ struct Read<'a, 'b> {
     args: &'b [&'a str],
 }
 
-fn approved<'a, 'b>(mut args: &'b [&'a str]) -> Option<Read<'a, 'b>> {
+fn approved<'a, 'b>(mut args: &'b [&'a str]) -> Result<Read<'a, 'b>, &'a str> {
     // Settings from `git -c` of a caller win over the overrides below.
-    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
-        return None;
+    if std::env::var_os(GIT_CONFIG).is_some() {
+        return Err(GIT_CONFIG);
     }
     let mut dirs = Vec::new();
     while let ["-C", dir, rest @ ..] = args {
@@ -358,7 +451,7 @@ fn approved<'a, 'b>(mut args: &'b [&'a str]) -> Option<Read<'a, 'b>> {
     if let ["--no-pager", rest @ ..] = args {
         args = rest;
     }
-    let (&sub, args) = args.split_first()?;
+    let (&sub, args) = args.split_first().ok_or("")?;
     let (g, fixed): (Grammar, &'static [&'static str]) = match sub {
         "status" => (
             Grammar {
@@ -468,19 +561,65 @@ fn approved<'a, 'b>(mut args: &'b [&'a str]) -> Option<Read<'a, 'b>> {
             },
             &[],
         ),
-        _ => return None,
+        // Not `-O`, which starts a pager, `-f` and `--textconv`.
+        "grep" => (
+            Grammar {
+                letters: "aiIwvhHEGPFnlLocqpWz",
+                valued: "eABCm",
+                long: &[
+                    "cached",
+                    "untracked",
+                    "heading",
+                    "break",
+                    "count",
+                    "name-only",
+                    "files-with-matches",
+                    "files-without-match",
+                    "ignore-case",
+                    "word-regexp",
+                    "invert-match",
+                    "line-number",
+                    "column",
+                    "only-matching",
+                    "extended-regexp",
+                    "fixed-strings",
+                    "perl-regexp",
+                    "show-function",
+                    "function-context",
+                    "full-name",
+                    "no-color",
+                    "all-match",
+                    "and",
+                    "or",
+                    "not",
+                ],
+                long_valued: &[
+                    "max-depth",
+                    "max-count",
+                    "after-context",
+                    "before-context",
+                    "context",
+                ],
+                digits: true,
+            },
+            &[],
+        ),
+        _ => return Err(sub),
     };
     let p = parse(args, &g)?;
-    let known = p.formats.iter().all(|f| plain_format(f));
-    known.then_some(Read {
+    if let Some(format) = p.formats.iter().find(|f| !plain_format(f)) {
+        return Err(format);
+    }
+    Ok(Read {
         folders: dirs,
         command: sub,
         fixed,
         args,
     })
 }
+const GIT_CONFIG: &str = "GIT_CONFIG_PARAMETERS";
 
-fn git(args: &[&str]) -> Option<Command> {
+fn git<'a>(args: &[&'a str]) -> Result<Command, &'a str> {
     let read = approved(args)?;
     let (dirs, sub) = (read.folders, read.command);
     let mut cmd = Command::new("git");
@@ -493,13 +632,14 @@ fn git(args: &[&str]) -> Option<Command> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     let filters = if matches!(sub, "status" | "diff") {
-        git_config::program_keys("git".as_ref(), &dirs)?
+        git_config::program_keys("git".as_ref(), &dirs).ok_or(GIT_SETTINGS)?
     } else {
         Vec::new()
     };
-    git_config::override_config(&mut cmd, &filters)?;
-    Some(cmd)
+    git_config::override_config(&mut cmd, &filters).ok_or(GIT_SETTINGS)?;
+    Ok(cmd)
 }
+const GIT_SETTINGS: &str = "git config";
 
 /// A name can be an alias from the repository, and %G runs the signature program.
 fn plain_format(f: &str) -> bool {
@@ -528,7 +668,7 @@ fn split<'a, 'b>(stage: &'b [&'a str]) -> Vec<&'b [&'a str]> {
             _ => None,
         };
         let is_pattern = g
-            .and_then(|g| parse(&stage[start + 1..i], g))
+            .and_then(|g| parse(&stage[start + 1..i], g).ok())
             .is_some_and(|p| p.operands.is_empty() && !p.pattern && !p.files);
         if !is_pattern {
             parts.push(&stage[start..i]);
@@ -544,14 +684,17 @@ pub(crate) fn has_filter(stage: &[&str]) -> bool {
 }
 
 /// The changed files as Git shows them. This starts no program, so no settings are read for one.
-fn state(args: &[&str]) -> Option<Vec<u8>> {
-    use crate::history::{difference, status};
-    if approved(args)?.command == "diff" {
-        let (code, answer) = difference::read(args, &mut None)?;
-        return (code == 0).then_some(answer);
+fn state(args: &[&str]) -> Option<(u8, Vec<u8>)> {
+    use crate::history::{difference, grep, status};
+    match approved(args).ok()?.command {
+        "diff" => difference::read(args, &mut None).filter(|(code, _)| *code == 0),
+        "grep" => grep::read(args, None),
+        // In a batch it is always so.
+        _ => Some((
+            0,
+            status::read(&[&["--no-optional-locks"], args].concat(), &mut None)?,
+        )),
     }
-    // In a batch it is always so.
-    status::read(&[&["--no-optional-locks"], args].concat(), &mut None)
 }
 
 /// The whole output of the first stage. None starts its program.
@@ -564,6 +707,14 @@ fn read(
 ) -> Option<(u8, Vec<u8>)> {
     if tool == "git" {
         return Some((0, crate::history::answer(args, false)?));
+    }
+    if blocks(tool, args) {
+        let mut out = Buffer::default();
+        let code = jcore::block::run(args, &mut out).unwrap_or_else(|e| {
+            eprintln!("jutils grep --block: {e}");
+            2
+        });
+        return Some((code, out.0));
     }
     if !known {
         return None;
@@ -629,14 +780,102 @@ fn pass(tool: &str, args: &[&str], text: &[u8], c: bool) -> Option<(u8, Vec<u8>)
     }
 }
 
+/// Why a stage was left out, with the word that is the reason and what to write instead.
+pub(crate) fn refusal(stage: &[&str]) -> String {
+    let parts = split(stage);
+    for (i, part) in parts.iter().enumerate() {
+        let Some((&tool, args)) = part.split_first() else {
+            return "a command is missing beside ::".into();
+        };
+        let word = match i {
+            0 if blocks(tool, args) => continue,
+            0 => source(tool, args).err(),
+            _ => filter(tool, args).err(),
+        };
+        if let Some(word) = word {
+            return why(tool, word, i > 0);
+        }
+    }
+    "this text or file is not one it can read, run this command separately".into()
+}
+
+fn why(tool: &str, word: &str, filter: bool) -> String {
+    const ALONE: &str = "run this command separately";
+    let option = word.len() > 1 && word.starts_with('-');
+    let hint = match (tool, word) {
+        (_, NO_RG) => return "ripgrep is not installed, leave out its rarer options".into(),
+        (_, "") if filter => return "a pattern or script is missing".into(),
+        ("git", "") => return "a command such as status or diff is missing".into(),
+        (_, "") => {
+            return "a pattern or a file name is missing, a batch reads no standard input".into();
+        }
+        (_, RG_CONFIG | GIT_CONFIG) => "it can name a program, unset it",
+        (_, GIT_SETTINGS) => "it cannot be read",
+        (_, "-") => "a batch reads no standard input, name the file",
+        _ if word == tool && tool.contains('/') => {
+            let name = tool.rsplit('/').next().unwrap_or_default();
+            return format!("{tool}, write {name} without its folder");
+        }
+        _ if word == tool && filter => {
+            "here work head, tail, cut, wc, sort, uniq, tr, nl, cat, rev, awk, sed, grep and rg"
+        }
+        _ if word == tool => "this form is not one of its reads, run this command separately",
+        _ if !option && native_read::special(&[word], true).is_some() => {
+            "it is neither a file nor a folder"
+        }
+        ("sed", _) if !option && (!filter || native_read::script(&["-n", word]).is_err()) => {
+            "only addresses with p, d, q or = work here, such as /A/,/B/p"
+        }
+        ("awk", "ENVIRON") => "pass the value with -v NAME=VALUE",
+        ("awk", "getline") => "name the files after the program",
+        ("git", _) if !option && !word.contains('%') => {
+            "only status, diff, log, show, rev-parse and grep work here"
+        }
+        _ if !option && filter => "a filter reads the text before ::, name no file",
+        ("uniq", _) if !option => {
+            "a second name is an output file, redirect the output of a separate command"
+        }
+        ("diff", _) if !option => "only two files work here, run this command separately",
+        ("rg", _) if !word.starts_with("--") && word.contains('E') => {
+            "-E of rg names an encoding, leave it out: rg knows such patterns anyway"
+        }
+        ("rg" | "grep", _) if !word.starts_with("--") && word.contains('f') => {
+            "write each pattern with -e"
+        }
+        ("awk", "-f") => "write the program as an argument",
+        ("sed", _) if word.starts_with("-i") => "a batch writes no file, use jutils edit",
+        ("sort", _) if word.contains('o') => {
+            "a batch writes no file, redirect the output of a separate command"
+        }
+        ("tail", "-f" | "-F") => "use jutils wait --tail N text FILE TEXT",
+        ("find", "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir") => {
+            "a batch only reads: list the names with -print, then run this command separately"
+        }
+        _ => ALONE,
+    };
+    // A whole script would hide the hint.
+    let mut short: String = word.chars().take(60).collect();
+    if short.len() < word.len() {
+        short.push('…');
+    }
+    let after = if filter { " after ::" } else { "" };
+    format!("{}{after}, {hint}", short.replace('\n', " "))
+}
+
 /// None means the stage is not approved and nothing was started.
 pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
     let parts = split(stage);
     let last = parts.len() - 1;
-    let mut text = match parts[0] {
-        ["git", args @ ..] => state(args),
-        _ => None,
-    };
+    let (mut notes, mut code, mut text) = (String::new(), 0, None);
+    if let ["git", args @ ..] = parts[0]
+        && let Some((n, answer)) = state(args)
+    {
+        code = n;
+        if n != 0 && last > 0 {
+            notes = format!("jutils: git before :: returned {n}\n");
+        }
+        text = Some(answer);
+    }
     let start = usize::from(text.is_some());
     let mut commands = Vec::new();
     for (i, part) in parts.iter().enumerate().skip(start) {
@@ -647,13 +886,18 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
             filter(tool, args)
         };
         // Such a stage never starts its program. It runs here or not at all.
-        if cmd.is_none() && i == 0 && !matches!(tool, "sort" | "uniq" | "cut" | "sed") {
+        let own = blocks(tool, args) || matches!(tool, "sort" | "uniq" | "cut" | "sed");
+        if let (Err(word), 0) = (&cmd, i)
+            && !own
+            && *word != NO_RG
+        {
             return None;
         }
-        commands.push((tool, cmd));
+        commands.push((tool, cmd.ok()));
     }
     // This process answers as many stages as it can, from the first one on.
-    let known = (c || records::verified_utf8_locale()) && !ends_early(&parts);
+    let early = ends_early(&parts) && commands.first().is_some_and(|(_, cmd)| cmd.is_some());
+    let known = (c || records::verified_utf8_locale()) && !early;
     if known
         && let [source, filter] = parts.as_slice()
         && let Some(bytes) = filters::preview(source, filter, c)
@@ -677,8 +921,6 @@ pub(crate) fn run(stage: &[&str], c: bool, out: &mut impl Write) -> Outcome {
         [["rg", ..], ["head", args @ ..], ..] => filters::head_count(args),
         _ => None,
     };
-    let mut notes = String::new();
-    let mut code = 0;
     let mut done = start;
     for part in &parts[start..] {
         let (tool, args) = (part[0], &part[1..]);

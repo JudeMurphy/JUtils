@@ -73,6 +73,13 @@ const SOURCES: &[&str] = &[
     "git rev-parse HEAD~1",
     "git rev-parse --abbrev-ref HEAD",
     "git -C src rev-parse --show-prefix",
+    "git grep -n FAIL1",
+    "git grep -cE line|staged HEAD -- src",
+    "git -C src grep --untracked -n line",
+    "git grep -p -n changed",
+    "awk {print(NF)} f2.txt src/a.rs",
+    "diff f2.txt f3.txt",
+    "ls -R src",
     "rg --sort=path -n FAIL[12]",
     "rg -n ^line.*FAIL1 src/a.rs",
     "rg --sort=path -l staged .",
@@ -337,11 +344,9 @@ fn a_chain_refuses_what_it_can_only_answer_itself() {
         &["uniq", "f2.txt", "out", "::", "wc", "-l"],
         &["sed", "-n", "/line/w out", "f2.txt", "::", "wc", "-l"],
         &["sed", "-i", "", "s/line/x/", "f2.txt", "::", "wc", "-l"],
-        &["sed", "-n", "/line/,/x/p", "zero", "::", "wc", "-l"],
         &["cat", "f2.txt", "::", "sed", "-n", "/line/w out"],
         &["cat", "f2.txt", "::", "sort", "-o", "out"],
         &["cat", "f2.txt", "::", "tee", "out"],
-        &["cat", "zero", "::", "sed", "-n", "/a/,/x/p"],
         &["touch", "out", "::", "wc", "-l"],
     ] {
         for locale in ["C", "en_US.UTF-8"] {
@@ -582,7 +587,47 @@ fn writers_and_program_options_are_refused() {
         "cat f1.txt :: uniq - out",
         "cat f1.txt :: sed -n 1wout",
         "cat f1.txt :: sed s/a/b/",
-        "cat f1.txt :: awk {print}",
+        "cat f1.txt :: awk {getline;print}",
+        "cat f1.txt :: awk {print} f2.txt",
+        "awk BEGIN{print(ENVIRON[1])} f1.txt",
+        "awk -f f1.txt f2.txt",
+        "awk {print} f1.txt x=1",
+        "awk {print} /dev/stdin",
+        "git grep -O x",
+        "git grep -Oless x",
+        "git grep --open-files-in-pager=less x",
+        "git grep --textconv x",
+        "git grep --ext-grep x",
+        "git grep -nf f1.txt",
+        "git grep --no-index x",
+        "rg --hostname-bin=touch x src",
+        "rg --hostname-bin touch x src",
+        "rg --search-zip x src",
+        "diff src src",
+        "diff f1.txt src",
+        "diff -l f1.txt f2.txt",
+        "diff --paginate f1.txt f2.txt",
+        "diff -r src src",
+        "diff f1.txt -",
+        "diff f1.txt /dev/stdin",
+        "cat f1.txt :: diff f1.txt f2.txt",
+        "sed -n /a/wout f1.txt",
+        "sed -n /a/p;wout f1.txt",
+        "sed -n /a/{p;wout f1.txt",
+        "sed -n /[[.].]/p;/x]/wout f1.txt",
+        "sed -n /[a/]/p;wout f1.txt",
+        "sed -n /a\\/p;wout/p;wout f1.txt",
+        "sed -n -e p -e wout f1.txt",
+        "sed s/a/b/wout f1.txt",
+        "sed /a/rf2.txt f1.txt",
+        "sed :a;ba f1.txt",
+        "sed -i.out p f1.txt",
+        "sed -n p -i.out f1.txt",
+        "sort f1.txt -o out",
+        "nl f1.txt f2.txt",
+        "uniq -c f1.txt out",
+        "cut -c1 /dev/stdin",
+        "sort -k1",
         "cat f1.txt :: tail -f",
         "cat f1.txt :: head f2.txt",
         "cat f1.txt :: grep -f f2.txt",
@@ -598,6 +643,482 @@ fn writers_and_program_options_are_refused() {
         assert!(err.contains("unavailable"), "{line} {err}");
         assert!(r.stdout.is_empty(), "{line}");
         assert!(!p.join("out").exists() && !p.join("ut").exists(), "{line}");
+    }
+}
+
+/// Agents start with the `PATH` of macOS alone, where Homebrew's ripgrep is not found.
+const PATH: &str = "/usr/bin:/bin";
+const LOCALES: [&str; 2] = ["C", "en_US.UTF-8"];
+
+/// Folders, names with spaces, empty, binary, damaged and long files.
+fn project() -> tempfile::TempDir {
+    let dir = repository();
+    let p = dir.path();
+    fs::create_dir_all(p.join("a b/deep er")).unwrap();
+    fs::write(p.join("a b/c d.py"), PYTHON).unwrap();
+    fs::write(p.join("a b/deep er/x.vue"), "a.scroll\nscroll caf\u{e9}\n").unwrap();
+    fs::write(p.join("tabs"), "1\tupload\t3\n2\tbuild\t4\n3\tno\t5").unwrap();
+    fs::write(p.join("empty"), "").unwrap();
+    fs::write(p.join("zero"), b"def a\0b\nx\n").unwrap();
+    fs::write(p.join("wrong"), b"def a \xff b\nx)\n").unwrap();
+    // Over the 8 MiB that JUtils keeps in memory, in few lines.
+    let row = format!("def row (x) caf\u{e9} {}\n) end\n", "-".repeat(200));
+    fs::write(p.join("large"), row.repeat(40_000)).unwrap();
+    git(p, &["add", "a b", "tabs"]);
+    dir
+}
+const PYTHON: &str = "import os\n\n\ndef first(a):\n    return a\n\n\nclass Slot:\n    x = 1\n\n\n\
+SIGNED_READS = (\n    \"caf\u{e9}\",\n)\n\n\ndef second(b):\n    return first(b)\n";
+
+fn agent(root: &Path, locale: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_jutils"))
+        .current_dir(root)
+        .env("LC_ALL", locale)
+        .env("PATH", PATH)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn ripgrep() -> Option<String> {
+    let path = std::env::var("PATH").unwrap();
+    let dirs = path
+        .split(':')
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"]);
+    dirs.map(|dir| format!("{dir}/rg"))
+        .find(|rg| Path::new(rg).is_file())
+}
+fn text(r: &Output) -> (Option<i32>, String, String) {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (r.status.code(), text(&r.stdout), text(&r.stderr))
+}
+
+/// What agents wrote on 2027-01-01 and a batch refused, with the edges of each form.
+#[test]
+fn a_read_that_a_batch_refused_is_the_same_as_alone() {
+    let dir = project();
+    let p = dir.path();
+    let files = [
+        "a b/c d.py",
+        "f2.txt",
+        "tabs",
+        "empty",
+        "zero",
+        "wrong",
+        "large",
+        "gone",
+        "a b",
+    ];
+    let scripts = [
+        "/SIGNED_READS = /,/^)/p",
+        "/^class Slot\\b/,/^class /p;/^def second\\b/,/^class /p",
+        "/^def/{=;p;}",
+        "/[[:space:]]x/,+1p",
+        "/caf\\w/I!d",
+        "2q",
+    ];
+    let mut cases: Vec<Vec<&str>> = Vec::new();
+    for file in files {
+        // One long file is enough for the slow ones.
+        let some = if file == "large" { 1 } else { scripts.len() };
+        cases.extend(scripts[..some].iter().map(|s| vec!["sed", "-n", *s, file]));
+        cases.push(vec!["sed", "/x/d", file]);
+        cases.push(vec!["sed", "-nE", "/(def|class) /p", file]);
+        cases.push(vec![
+            "sed",
+            "-ne",
+            "/def\\b/p",
+            "-e",
+            "/x/,$p",
+            file,
+            "f1.txt",
+        ]);
+        cases.push(vec!["wc", "-l", "f1.txt", file, "src"]);
+        cases.push(vec!["cat", file, "src", "f1.txt"]);
+        cases.push(vec!["head", "-n", "1", file, "src", "f1.txt"]);
+        cases.push(vec!["tail", "-n", "1", "src", file]);
+        cases.push(vec!["grep", "-n", "def", "src", file, "f1.txt"]);
+        cases.push(vec!["awk", "-F\\t", "{print NF}", file]);
+        cases.push(vec![
+            "awk",
+            "-F",
+            "\t",
+            "-v",
+            "n=2",
+            "$1 > 1 {print $n, $1/2}",
+            file,
+        ]);
+        // The limits of a long file are in the tools above.
+        if file == "large" {
+            continue;
+        }
+        cases.push(vec!["sort", "-t", " ", "-k2", file]);
+        cases.push(vec!["cut", "-d", " ", "-f2", file, "f1.txt"]);
+        if file != "a b" {
+            cases.push(vec!["diff", "-u", "-L", "a", "-L", "b", file, "f2.txt"]);
+            cases.push(vec!["diff", file, "f2.txt"]);
+        }
+    }
+    for args in [
+        &["ls", "-R"][..],
+        &["ls", "-R", "a b", "src"],
+        &["ls", "-R", "a b", "gone", "f1.txt"],
+        &["ls", "-laR", "a b"],
+        &["ls", "-R", "gone"],
+        &["git", "grep", "-nE", "def|FAIL1", "--", "*.py"],
+        &["git", "grep", "-nEi", "FIRST|slot|x", "--", "*.py"],
+        &["git", "grep", "-n", "zzz"],
+        &["git", "grep", "-c", "line", "--", "src", "a b"],
+        &["git", "grep", "-l", "-e", "upload", "--or", "-e", "first"],
+        &["git", "-C", "src", "grep", "-n", "-A1", "FAIL1"],
+        &["git", "grep", "-n", "("],
+        &["git", "grep", "-n", "x", "nobranch", "--"],
+        &["git", "grep", "-n", "line", "HEAD~1", "--", "f1.txt"],
+    ] {
+        cases.push(args.to_vec());
+    }
+    if ripgrep().is_some() {
+        for args in [
+            &["rg", "--sort=path", "-rn", "-i", "def", "a b", "f2.txt"][..],
+            &[
+                "rg",
+                "--sort=path",
+                "-rn",
+                "",
+                "--files-with-matches",
+                "first",
+                "a b",
+                "src",
+            ],
+            &[
+                "rg",
+                "-n",
+                "a\\.scroll",
+                "a b",
+                "--type-add",
+                "vue:*.vue",
+                "-t",
+                "vue",
+                "-g",
+                "!**/t/**",
+            ],
+            &[
+                "rg",
+                "--sort=path",
+                "-n",
+                "-w",
+                "-C1",
+                "first|(line) 3",
+                "a b",
+                "src",
+            ],
+            &["rg", "--sort=path", "-n", "x", "gone", "a b"],
+            &["rg", "-n", "(", "src"],
+        ] {
+            cases.push(args.to_vec());
+        }
+    }
+    std::thread::scope(|scope| {
+        for (n, locale) in [0, 1, 2, 3].map(|n| (n, LOCALES[n % 2])) {
+            let cases = cases.iter().skip(n / 2).step_by(2);
+            scope.spawn(move || {
+                for case in cases {
+                    let program = match case[0] {
+                        "rg" => ripgrep().unwrap(),
+                        "cat" | "ls" => format!("/bin/{}", case[0]),
+                        tool => format!("/usr/bin/{tool}"),
+                    };
+                    let want = Command::new(program)
+                        .current_dir(p)
+                        .env("LC_ALL", locale)
+                        .stdin(std::process::Stdio::null())
+                        .args(&case[1..])
+                        .output()
+                        .unwrap();
+                    let got = agent(p, locale, &[&["batch"], &case[..]].concat());
+                    assert!(
+                        got.status.code() == want.status.code()
+                            && got.stdout == want.stdout
+                            && got.stderr == want.stderr,
+                        "{locale} {case:?}\n{:?}\n{:?}",
+                        text(&got),
+                        text(&want)
+                    );
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_batch_shows_the_function_around_a_hit() {
+    let dir = project();
+    let p = dir.path();
+    let block = ["grep", "--block", "-nF"];
+    for locale in LOCALES {
+        for rest in [
+            &["def second", "a b/c d.py"][..],
+            &["first(", "a b/c d.py", "f1.txt"],
+            &["zzz", "a b/c d.py"],
+            &["def", "gone", "a b/c d.py"],
+            &["def", "zero"],
+            &["def", "a b"],
+            &["def", "empty"],
+            &["def"],
+        ] {
+            let alone = agent(p, locale, &[&block, rest].concat());
+            let got = agent(p, locale, &[&["batch"], &block[..], rest].concat());
+            assert_eq!(text(&got), text(&alone), "{locale} {rest:?}");
+        }
+        let line = "batch wc -l f1.txt ::: grep --block -n FAIL1 f2.txt :: head -n 2 :: cut -c1-9";
+        let all = format!("{line} ::: grep --block zzz f1.txt ::: tail -n 1 f1.txt");
+        let (code, out, err) = text(&agent(p, locale, &all.split(' ').collect::<Vec<_>>()));
+        assert_eq!(out, "       1 f1.txt\nf2.txt-1-\nf2.txt:2:\nstaged\n");
+        assert_eq!(code, Some(1));
+        assert_eq!(err, "jutils: batch stage 3 (grep) returned non-zero\n");
+    }
+}
+
+/// The same answers after `::`, where the text comes from memory or from a program.
+#[test]
+fn refused_filters_match_the_shell_pipeline() {
+    let dir = project();
+    let mut sources = vec![
+        "cat f2.txt",
+        "cat zero",
+        "cat wrong",
+        "ls -laR src",
+        "ls gone",
+        "git grep -n line src",
+        "git grep zzz",
+        "awk {print($2)} f2.txt",
+        "diff f1.txt f2.txt",
+        "cat src",
+    ];
+    if Command::new("rg").arg("--version").output().is_ok() {
+        sources.push("rg -n --sort=path (line|x).*FAIL1 src f2.txt");
+    }
+    std::thread::scope(|scope| {
+        for (n, source) in sources.iter().enumerate() {
+            let root = dir.path();
+            scope.spawn(move || {
+                for filter in [
+                    "awk {print($1)}",
+                    "awk -F: {print($2),NR}",
+                    "awk END{print(NR)}",
+                    "sed -n /FAIL1\\b/p",
+                    "sed /FAIL/d",
+                    "wc -l",
+                ] {
+                    compare(root, &[source, filter], LOCALES[n % 2]);
+                    compare(root, &[source, filter, "tail -n 2"], LOCALES[(n + 1) % 2]);
+                }
+            });
+        }
+    });
+}
+
+/// A search for which only ripgrep has the answer, from a shell without Homebrew in its `PATH`.
+#[test]
+fn ripgrep_is_found_without_homebrew_in_the_path() {
+    let dir = project();
+    let p = dir.path();
+    let line = [
+        "batch",
+        "rg",
+        "-n",
+        "-g",
+        "*.py",
+        "def|class.*t",
+        "a b",
+        "::",
+        "head",
+        "-n",
+        "1",
+    ];
+    // Without ripgrep this program reads the folder itself.
+    let (code, out, err) = text(&agent(p, "C", &line));
+    assert_eq!(
+        (code, &out[..], &err[..]),
+        (Some(0), "a b/c d.py:4:def first(a):\n", "")
+    );
+    if ripgrep().is_none() {
+        return;
+    }
+    let alone = agent(p, "C", &["rg", "-rn", "first", "a b/c d.py"]);
+    assert_eq!(alone.stdout, b"def n(a):\n    return n(b)\n");
+    // The one in `PATH` comes first.
+    let bin = p.join("rg");
+    fs::write(&bin, "#!/bin/sh\necho own\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_jutils"))
+        .current_dir(p)
+        .env("PATH", p)
+        .args(["batch", "rg", "-rn", "first", "a b"])
+        .output()
+        .unwrap();
+    assert_eq!(r.stdout, b"own\n");
+}
+
+/// awk refuses these itself, after the files are known and before it runs.
+#[test]
+fn awk_in_a_batch_writes_nothing_and_starts_nothing() {
+    let dir = project();
+    let p = dir.path();
+    for program in [
+        "{print > \"out\"}",
+        "{print >> \"out\"}",
+        "{printf \"x\" > \"out\"}",
+        "{print $1, $2 > (\"o\" \"ut\")}",
+        "{print | \"touch out\"}",
+        "{printf(\"x\") | \"cat > out\"}",
+        "BEGIN {system(\"touch out\")}",
+        "function f(x) {return system(x)} BEGIN {f(\"touch out\")}",
+        "/a/ {print > \"/dev/stderr\"}",
+    ] {
+        for line in [
+            &["awk", program, "f1.txt"][..],
+            &["cat", "f1.txt", "::", "awk", program],
+            &["awk", "-F:", "-v", "a=b", program, "f1.txt", "::", "cat"],
+        ] {
+            let all = [&["batch"], line, &[":::", "cat", "f1.txt"]].concat();
+            let (code, out, err) = text(&agent(p, "C", &all));
+            assert_eq!((code, &out[..]), (Some(2), "staged\n"), "{line:?}");
+            assert!(err.contains("is unsafe"), "{line:?} {err}");
+            assert!(!p.join("out").exists(), "{line:?}");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_names_the_reason_and_what_works() {
+    let dir = project();
+    let p = dir.path();
+    let fifo = std::ffi::CString::new(p.join("pipe").to_str().unwrap()).unwrap();
+    // SAFETY: the name ends with a zero byte.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    for (line, reason) in [
+        (
+            "find . -delete",
+            "-delete, a batch only reads: list the names with -print, then run this command separately",
+        ),
+        (
+            "find . -name x -exec rm {} ;",
+            "-exec, a batch only reads: list the names with -print, then run this command separately",
+        ),
+        (
+            "tee x",
+            "tee, this form is not one of its reads, run this command separately",
+        ),
+        (
+            "cat f1.txt :: tee out",
+            "tee after ::, here work head, tail, cut, wc, sort, uniq, tr, nl, cat, rev, awk, sed, grep and rg",
+        ),
+        (
+            "/opt/homebrew/bin/git diff f1.txt",
+            "/opt/homebrew/bin/git, write git without its folder",
+        ),
+        (
+            "sed -i.bak p f1.txt",
+            "-i.bak, a batch writes no file, use jutils edit",
+        ),
+        (
+            "sed -n 1wout f1.txt",
+            "1wout, only addresses with p, d, q or = work here, such as /A/,/B/p",
+        ),
+        (
+            "cat f1.txt :: sed s/a/b/",
+            "s/a/b/ after ::, only addresses with p, d, q or = work here, such as /A/,/B/p",
+        ),
+        (
+            "sort -o out f1.txt",
+            "-o, a batch writes no file, redirect the output of a separate command",
+        ),
+        (
+            "uniq f1.txt out",
+            "out, a second name is an output file, redirect the output of a separate command",
+        ),
+        (
+            "rg -nE a|b src",
+            "-nE, -E of rg names an encoding, leave it out: rg knows such patterns anyway",
+        ),
+        ("rg -f f1.txt src", "-f, write each pattern with -e"),
+        ("grep -nf f1.txt f2.txt", "-nf, write each pattern with -e"),
+        (
+            "grep x -",
+            "-, a batch reads no standard input, name the file",
+        ),
+        (
+            "cat f1.txt :: grep x f2.txt",
+            "f2.txt after ::, a filter reads the text before ::, name no file",
+        ),
+        ("cat pipe", "pipe, it is neither a file nor a folder"),
+        ("sed -n 1p pipe", "pipe, it is neither a file nor a folder"),
+        (
+            "wc -l f1.txt /dev/stdin",
+            "/dev/stdin, it is neither a file nor a folder",
+        ),
+        (
+            "git push",
+            "push, only status, diff, log, show, rev-parse and grep work here",
+        ),
+        ("git grep -O x", "-O, run this command separately"),
+        ("git log --format=%G?", "%G?, run this command separately"),
+        (
+            "awk -f f1.txt f2.txt",
+            "-f, write the program as an argument",
+        ),
+        (
+            "awk {print(ENVIRON[1])} f2.txt",
+            "ENVIRON, pass the value with -v NAME=VALUE",
+        ),
+        (
+            "diff src src",
+            "src, only two files work here, run this command separately",
+        ),
+        (
+            "cat",
+            "a pattern or a file name is missing, a batch reads no standard input",
+        ),
+    ] {
+        // The stages beside it run as before.
+        let all = format!("batch head -n 1 f1.txt ::: {line} ::: cat f1.txt");
+        let (code, out, err) = text(&agent(p, "C", &all.split(' ').collect::<Vec<_>>()));
+        assert_eq!((code, &out[..]), (Some(2), "staged\nstaged\n"), "{line}");
+        let tool = line.split(' ').next().unwrap();
+        let want = format!("jutils: batch stage 2 ({tool}) unavailable: {reason}\n");
+        assert_eq!(err, want, "{line}");
+    }
+    assert!(!p.join("out").exists() && p.join("f1.txt").exists());
+}
+
+/// A reader that leaves ends the programs of a batch too.
+#[test]
+fn a_closed_pipe_ends_a_batch() {
+    use std::io::Read;
+    let dir = project();
+    for line in [
+        "awk {print} large ::: cat large",
+        "sed /zzz/d large ::: cat large",
+        "ls -R src ::: cat large :: awk {print}",
+        "git grep -n line ::: cat large :: sed /zzz/d",
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jutils"))
+            .current_dir(dir.path())
+            .arg("batch")
+            .args(line.split(' '))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        out.read_exact(&mut [0; 4]).unwrap();
+        drop(out);
+        let done =
+            wait_timeout::ChildExt::wait_timeout(&mut child, std::time::Duration::from_secs(20));
+        if done.unwrap().is_none() {
+            child.kill().unwrap();
+            panic!("{line} goes on without a reader");
+        }
     }
 }
 

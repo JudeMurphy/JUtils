@@ -230,8 +230,8 @@ fn run(
         .current_dir(at)
         .env_clear()
         .env("HOME", home)
-        // No ripgrep on this PATH, so every answer comes from JUtils.
-        .env("PATH", "/usr/bin:/bin")
+        // Without /usr/bin no ripgrep is looked up, so every answer comes from JUtils.
+        .env("PATH", "/bin")
         .stdin(input.map_or(Stdio::null(), |file| fs::File::open(file).unwrap().into()))
         .output()
         .unwrap()
@@ -1333,7 +1333,7 @@ fn pipes_in_place_of_rules_are_left_to_ripgrep() {
                 .args(["batch", "rg", "-l", "x"])
                 .current_dir(home.join("one"))
                 .env("HOME", &home)
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", "/bin")
                 .env_remove("RIPGREP_CONFIG_PATH")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1371,7 +1371,7 @@ fn a_search_for_the_exit_code_alone_needs_no_ripgrep() {
             .args(["rg", "-n", word, "t"])
             .current_dir(dir.path())
             .env("HOME", dir.path())
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", "/bin")
             .env_remove("RIPGREP_CONFIG_PATH")
             .env_remove("COMMAND_MODE")
             .stdin(Stdio::null())
@@ -1406,7 +1406,7 @@ fn a_rule_with_many_stars_takes_no_time() {
             .current_dir(dir.path())
             .env("HOME", dir.path())
             // Without ripgrep a refusal is red too.
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", "/bin")
             .env_remove("RIPGREP_CONFIG_PATH")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

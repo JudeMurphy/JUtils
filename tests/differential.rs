@@ -362,6 +362,40 @@ fn same(args: &[&str], got: Output, want: Output) {
         panic!("mismatch on {args:?}");
     }
 }
+/// The `PATH` has no `/usr/bin`, so no ripgrep is looked up either.
+fn without_rg(c: &Case, args: &[&str]) -> Output {
+    run(c.command(&c.bin).args(args).env("PATH", "/bin"))
+}
+/// The batch leaves this to the program of macOS and passes its answer on. That it has no answer of
+/// its own shows where no program can start.
+fn delegates(c: &Case, args: &[&str]) {
+    let args = [&["batch"], args].concat();
+    let mut alone = c.command(&c.bin);
+    // SAFETY: setrlimit may be called between fork and exec.
+    unsafe {
+        alone.args(&args).pre_exec(|| {
+            let one = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            match libc::setrlimit(libc::RLIMIT_NPROC, &one) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let alone = run(&mut alone);
+    let err = String::from_utf8_lossy(&alone.stderr);
+    assert!(
+        err.contains("Resource temporarily unavailable"),
+        "{args:?} {err}"
+    );
+    assert!(
+        !alone.status.success() && alone.stdout.is_empty(),
+        "{args:?}"
+    );
+    same(&args, c.j(&args), c.invoke(&args[1..], true, false));
+}
 /// A batch that goes on after `stage` missed, names it and returns 1.
 fn expect_miss(result: Output, stage: &str, bytes: &[u8]) {
     let err = String::from_utf8_lossy(&result.stderr);
@@ -475,7 +509,7 @@ fn ripgrep_answers_files_and_folders_without_ripgrep() {
     }
     for bytes in [b"a\nlater\0".as_slice(), b"\xfe\xffab", b"\xff\xfeab"] {
         c.put(bytes);
-        expect(c.j(&["batch", "rg", "-nF", "a", "in"]), 2, b"");
+        expect(without_rg(&c, &["batch", "rg", "-nF", "a", "in"]), 2, b"");
     }
     c.put(b"\xef\xbb\xbfa");
     expect(c.j(&["batch", "rg", "-nF", "a", "in"]), 0, b"1:a\n");
@@ -490,7 +524,7 @@ fn ripgrep_answers_files_and_folders_without_ripgrep() {
         &["--pre=cat", "a", "."],
         &["-z", "a", "."],
     ] {
-        expect(c.j(&[&["batch", "rg"], args].concat()), 2, b"");
+        expect(without_rg(&c, &[&["batch", "rg"], args].concat()), 2, b"");
     }
     expect(c.j(&["batch", "rg", "-n", "a.*", "in"]), 0, b"1:a\n");
     expect(c.j(&["batch", "rg", "a", "in", "in"]), 0, b"in:a\nin:a\n");
@@ -822,7 +856,7 @@ fn record_boundaries() {
         if matches!(cmd[0], "grep" | "sed") && cmd.get(1) != Some(&"s/hit/found/g") {
             c.fast_on_file(cmd);
         } else {
-            expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+            delegates(&c, &[cmd, &["in"]].concat());
         }
     }
 }
@@ -930,11 +964,13 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
     for tail in [b"\xff".as_slice(), b"\xf0\x9f", b"\0"] {
         c.put([&data[..], tail].concat());
         for stage in stages {
-            // The native stage takes no sed or awk program.
-            if stage[0] == "grep" {
+            // `s` can write a file, so sed gets no script with it.
+            if stage[1] == "s/hit/found/g" {
+                expect(c.j(&[&["batch"], stage, &["in"]].concat()), 2, b"");
+            } else if stage[0] == "grep" {
                 c.fast_on_file(stage);
             } else {
-                expect(c.j(&[&["batch"], stage, &["in"]].concat()), 2, b"");
+                delegates(&c, &[stage, &["in"]].concat());
             }
         }
     }
@@ -950,7 +986,8 @@ fn batch_counts_and_substitution_validate_the_whole_file_and_locale() {
         .env("LANG", "en_US.UTF-8");
     expect(run(&mut cmd), 0, b"2\n");
     for locale in ["en_US.ISO8859-1", "unknown.UTF-8"] {
-        expect(run(cmd.env("LC_CTYPE", locale)), 2, b"");
+        // awk of macOS answers.
+        expect(run(cmd.env("LC_CTYPE", locale)), 0, b"2\n");
     }
     expect(run(cmd.env("LC_ALL", "en_US.UTF-8")), 0, b"2\n");
 }
@@ -1186,7 +1223,7 @@ fn automatic_fast_paths() {
     );
     // Broken text is refused, not cut at a guess.
     c.put(b"\xe9t\xe9\n");
-    expect(c.j(&["batch", "cut", "-c", "1", "in"]), 2, b"");
+    delegates(&c, &["cut", "-c", "1", "in"]);
 }
 
 #[cfg(target_os = "macos")]
@@ -1350,6 +1387,7 @@ fn batch() {
         "{err}"
     );
     c.fast_on_file(&["grep", "-c", "a.*"]);
+    c.fast_on_file(&["awk", "-F", "[: ]", "{print $2}"]);
     let literal = "a file; echo literal";
     fs::write(c.dir.path().join(literal), payload).unwrap();
     expect(
@@ -1364,7 +1402,7 @@ fn batch() {
         &["sed", "-i", "", "s/a/z/", "in"],
         &["sed", "s/./z/g", "in"],
         &["sed", "s/a/&&/g", "in"],
-        &["awk", "-F", "[: ]", "{print $2}", "in"],
+        &["awk", "-f", "in", "in"],
         &["batch", "cat", "in"],
     ] {
         expect(
@@ -1525,7 +1563,7 @@ fn sort_runs() {
     expect(c.j(&["batch", "sort", "in"]), 0, &bytes);
     bytes.push(b'\n');
     c.put(bytes);
-    expect(c.j(&["batch", "sort", "in"]), 2, b"");
+    delegates(&c, &["sort", "in"]);
 }
 #[test]
 fn grouped_and_interleaved_rows() {
@@ -1553,13 +1591,13 @@ fn grouped_and_interleaved_rows() {
     c.compare(&["sort", "-u", "in"]);
     data.push(0);
     c.put(&data);
-    expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
-    expect(c.j(&["batch", "awk", "!seen[$0]++", "in"]), 2, b"");
+    delegates(&c, &["sort", "-u", "in"]);
+    delegates(&c, &["awk", "!seen[$0]++", "in"]);
     let many = (0..262_145)
         .map(|i| format!("name{i}\n"))
         .collect::<String>();
     c.put(many);
-    expect(c.j(&["batch", "awk", "!seen[$0]++", "in"]), 2, b"");
+    delegates(&c, &["awk", "!seen[$0]++", "in"]);
 
     // The same key crosses several read windows. Only distinct bytes count
     // toward the key budget, even with a missing final newline.
@@ -1578,9 +1616,9 @@ fn grouped_and_interleaved_rows() {
     }
     large.push('\0');
     c.put(large);
-    expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
+    delegates(&c, &["sort", "-u", "in"]);
     c.put(vec![b'x'; (16 << 20) + 1]);
-    expect(c.j(&["batch", "awk", "!seen[$0]++", "in"]), 2, b"");
+    delegates(&c, &["awk", "!seen[$0]++", "in"]);
 }
 
 #[test]
@@ -1614,7 +1652,7 @@ fn repeated_lists_keep_changes_across_blocks() {
     data.push(0);
     c.put(data);
     for tool in [["sort", "-u"], ["awk", "!seen[$0]++"]] {
-        expect(c.j(&["batch", tool[0], tool[1], "in"]), 2, b"");
+        delegates(&c, &[tool[0], tool[1], "in"]);
     }
 }
 
@@ -1654,7 +1692,7 @@ fn record_lengths_match_awk() {
     blocks.push(0);
     c.put(blocks);
     for p in PROGRAMS {
-        expect(c.j(&["batch", "awk", p, "in"]), 2, b"");
+        delegates(&c, &["awk", p, "in"]);
         c.on_file(&["awk", p]);
     }
     c.put(b"aa:bbb\nc:d\n");
@@ -1668,7 +1706,7 @@ fn record_lengths_match_awk() {
         "length>2 {print NR} END {print NR}",
         "length>2;",
     ] {
-        expect(c.j(&["batch", "awk", p, "in"]), 2, b"");
+        delegates(&c, &["awk", p, "in"]);
         c.on_file(&["awk", p]);
     }
 }
@@ -1699,14 +1737,14 @@ fn default_field_totals_match_awk() {
     // The fast path must still be able to delegate before writing any result.
     data.extend_from_slice(b"x\0y z");
     c.put(data);
-    expect(c.j(&["batch", "awk", SUM, "in"]), 2, b"");
+    delegates(&c, &["awk", SUM, "in"]);
     c.on_file(&["awk", SUM]);
     c.put(b"a:b c\n");
     for cmd in [
         &["awk", "-F:", SUM][..],
         &["awk", "{n+=NF} END {print n+1}"],
     ] {
-        expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+        delegates(&c, &[cmd, &["in"]].concat());
         c.on_file(cmd);
     }
 }
@@ -1739,7 +1777,7 @@ fn matched_fields_and_locations() {
         r#"$1=="tag" {print $99, NR}"#,
         r#"$2=="tag" {print NR; exit}"#,
     ] {
-        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        delegates(&c, &["awk", program, "in"]);
         c.on_file(&["awk", program]);
     }
     let mut data = b"skip\n".repeat(26_214);
@@ -1767,7 +1805,7 @@ fn matched_fields_and_locations() {
         if cmd[0] == "grep" || cmd == ["sed", "-n", "$p"] {
             c.fast_on_file(cmd)
         } else {
-            expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+            delegates(&c, &[cmd, &["in"]].concat());
         }
     }
 }
@@ -1795,7 +1833,7 @@ fn anchors_and_excerpts() {
         "NR==1 {exit}",
         "NR<=1+1",
     ] {
-        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        delegates(&c, &["awk", program, "in"]);
         c.on_file(&["awk", program]);
     }
     c.on_file(&["grep", "-F", "^foo$"]);
@@ -1830,7 +1868,7 @@ fn anchors_and_excerpts() {
         if cmd[0] == "grep" || cmd == ["sed", "-n", "$p"] {
             c.fast_on_file(cmd)
         } else {
-            expect(c.j(&[&["batch"], cmd, &["in"]].concat()), 2, b"");
+            delegates(&c, &[cmd, &["in"]].concat());
         }
     }
 }
@@ -1865,7 +1903,7 @@ fn sparse_awk_filters() {
         "/needle/ {print $2}",
         "/needle/ {n++} END {print n+0}",
     ] {
-        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        delegates(&c, &["awk", program, "in"]);
     }
     c.put(b"needle\n");
     for program in [
@@ -1875,7 +1913,7 @@ fn sparse_awk_filters() {
         "/needle/ {print $2} END {print NR}",
         "/needle/ {n++} END {print n}",
     ] {
-        expect(c.j(&["batch", "awk", program, "in"]), 2, b"");
+        delegates(&c, &["awk", program, "in"]);
         c.on_file(&["awk", program]);
     }
     // The complete matching rows exceed 32 MiB. They stream after the check.
@@ -1930,7 +1968,7 @@ fn counts_stream_across_files_larger_than_the_text_limit() {
         if matches!(cmd[0], "grep" | "sed") && cmd.get(1) != Some(&"s/hit/found/g") {
             c.fast_on_file(cmd);
         } else {
-            expect(c.j(&[&["batch"][..], cmd, &["in"]].concat()), 2, b"");
+            delegates(&c, &[cmd, &["in"]].concat());
         }
     }
 }
@@ -1955,15 +1993,11 @@ fn text_limit() {
             if size <= 32 << 20 {
                 expect(result, 0, b"1\n");
             } else {
-                if args[0] == "awk" {
-                    expect(result, 2, b"");
-                } else {
-                    same(
-                        args,
-                        result,
-                        c.invoke(&[args, &["in"]].concat(), true, false),
-                    );
-                }
+                same(
+                    args,
+                    result,
+                    c.invoke(&[args, &["in"]].concat(), true, false),
+                );
             }
         }
         c.compare(&["grep", "-Fc", "a", "in"]);
@@ -2739,7 +2773,7 @@ fn sort_delegates_unterminated_block_boundary() {
     bytes.push(b'z');
     c.put(bytes);
     c.compare(&["sort", "-r", "in"]);
-    expect(c.j(&["batch", "sort", "-u", "in"]), 2, b"");
+    delegates(&c, &["sort", "-u", "in"]);
 }
 
 #[test]

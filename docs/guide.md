@@ -305,7 +305,17 @@ In `batch`, the commands run one after another and share one output buffer. Each
 
 Batch accepts recursive grep, also in forms that macOS grep has to answer. `grep` takes its options before or after the pattern, and `stat -f FORMAT` works too. `find` takes several folders and the tests that only read, such as `-not`, `-path`, `-prune`, `-mtime` and `-size`. It refuses `-exec`, `-delete` and `-fprint`.
 
-Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An unsupported form or an unavailable input is named on stderr and gives status 2, and later commands still run. An empty stage refuses the whole batch with status 2. Use separate invocations for GNU tools, broader BSD flags or operations that require separate approvals.
+These start the program of macOS when JUtils has no answer of its own, with the same bytes, messages and exit code:
+
+- `sed` with addresses and `p`, `d`, `q` or `=`, also in braces and with `-E`. Other commands such as `s`, `w` and `r` are refused.
+- `awk [-F SEPARATOR] [-v NAME=VALUE] PROGRAM FILE`, also after `::`. It runs with `-safe`, so awk itself refuses `system`, pipes and output files. `getline`, `ENVIRON` and `-f` are refused.
+- `ls -R`, `diff` of two files, and `sort`, `cut`, `uniq`, `nl` and `rev` with files.
+- `git grep`, and `grep --block` with the same answer as alone. Both also take filters.
+- ripgrep for its rarer options. Without one in `PATH` the one of Homebrew is used, as long as `/usr/bin` is in `PATH`.
+
+A folder among the files of `wc`, `cat`, `head` or `grep` does not refuse the read: the tool says what it thinks of it and goes on. A pipe or device does.
+
+Batch accepts UTF-8 arguments, the read-only Rust forms above, and the `pipe` grammar below. An unsupported form or an unavailable input gives status 2, and later commands still run. The message names the option, script or name that is the reason and what to write instead, as in `batch stage 2 (find) unavailable: -delete, a batch only reads: …`. An empty stage refuses the whole batch with status 2. Use separate invocations for GNU tools, broader BSD flags or operations that require separate approvals.
 
 Read-only Git commands such as `git status`, `git log` and `git diff` also run in a batch. In an ordinary working tree `git status --short` and `git diff` start no Git there. Settings of the repository cannot start a program there. Like plain Git, `git diff` can refresh time stamps in `.git/index`. Uncommitted changes inside a submodule are left out of `status` and `diff` without a message. A changed file that needs a clean filter such as Git LFS is an error. Git is refused when the caller sets `GIT_CONFIG_PARAMETERS`. Use plain Git in those cases.
 

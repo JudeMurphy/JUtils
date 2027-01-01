@@ -89,7 +89,7 @@ const HELP: &str = "Usage: jutils [--gnu] TOOL [ARG ...]
        jutils replace FILE [--all] [--show] [--files OLD_FILE NEW_FILE ...]
        jutils batch TOOL [ARG ...] ::: TOOL [ARG ...] ...
        Batch supports multiple files for head tail grep wc ls cat and sed -n ranges,
-       rg, git [-C DIR] status|diff|log|show|rev-parse, and filters after :: such as
+       rg, git [-C DIR] status|diff|log|show|rev-parse|grep, and filters after :: such as
        jutils batch git log -9 --oneline :: cut -c1-80 ::: cat LOG :: rg '^FAIL' :: tail -n 8
        jutils pipe grep -aF TEXT FILE :: wc -l
        jutils pipe cat FILE :: grep -aF TEXT [:: wc -l]
@@ -157,6 +157,13 @@ fn search(form: &Form<'_>, args: &[&str], apple: bool) -> Option<ExitCode> {
 
 fn exec(program: &OsStr, args: &[impl AsRef<OsStr>]) -> ExitCode {
     execute(&mut command(program, args))
+}
+
+#[cfg(target_os = "macos")]
+fn rg(args: &[OsString]) -> ExitCode {
+    let found = folders::ripgrep();
+    let program = found.as_ref().map_or("rg".as_ref(), Command::get_program);
+    exec(program, args)
 }
 
 fn execute(command: &mut Command) -> ExitCode {
@@ -497,7 +504,11 @@ fn main() -> ExitCode {
             let args: Vec<_> = std::iter::once(threads.into())
                 .chain(args.iter().cloned())
                 .collect();
-            return exec("rg".as_ref(), &args);
+            return rg(&args);
+        }
+        #[cfg(target_os = "macos")]
+        if tool == "rg" {
+            return rg(&args);
         }
         exec(format!("{prefix}{tool}").as_ref(), &args)
     };
@@ -827,16 +838,14 @@ fn batch(args: &[&str], c: bool, out: &mut impl Write) -> ExitCode {
                     _ => None,
                 })
                 .or_else(|| native_read::run(tool, argv, out))
-                .or_else(|| match *tool {
-                    "git" | "rg" => stages::run(stage, c, out),
-                    _ => None,
-                })
+                .or_else(|| stages::run(stage, c, out))
         };
         let Some(status) = result else {
-            eprintln!(
-                "jutils: batch stage {} ({tool}) unavailable, run this command separately",
-                i + 1
-            );
+            #[cfg(target_os = "macos")]
+            let why = stages::refusal(stage);
+            #[cfg(not(target_os = "macos"))]
+            let why = "run this command separately";
+            eprintln!("jutils: batch stage {} ({tool}) unavailable: {why}", i + 1);
             first.get_or_insert(ExitCode::from(2));
             continue;
         };
