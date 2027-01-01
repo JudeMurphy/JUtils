@@ -1529,7 +1529,7 @@ fn private_ignore_rules_cannot_change_public_search_results() {
     fs::create_dir(root.join("src/build")).unwrap();
     fs::write(root.join("src/safe.py"), "MATCH\n").unwrap();
     fs::write(root.join("src/build/other"), "MATCH\n").unwrap();
-    // An escaped space normally delegates listing to Git, which omits tool-folder counts.
+    // An escaped space normally delegates listing to Git.
     for rule in ["# control\n", "a\\ b\n"] {
         fs::write(root.join("src/KeYs/.gitignore"), rule).unwrap();
         let out = cli(root)
@@ -1539,7 +1539,8 @@ fn private_ignore_rules_cannot_change_public_search_results() {
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(
             out.stdout,
-            b"src/safe.py:1:MATCH\nsrc:0:skipped (1 tool folder)\n"
+            b"src/safe.py:1:MATCH\nsrc/build/:0:skipped (tool folder)\n\
+            src:0:skipped (1 tool folder)\n"
         );
     }
 }
@@ -1600,11 +1601,69 @@ fn a_search_counts_what_it_leaves_out_and_takes_one_root() {
     };
     // The project itself ignores node_modules, private names stay unnamed.
     let r = run(&["search-many", "needle"]);
-    let want = "src/a.rs:1:needle\n.:0:skipped (1 built, 1 tool folder)\n";
+    let want = "src/a.rs:1:needle\nsrc/vendor/:0:skipped (tool folder)\n\
+        .:0:skipped (1 built, 1 tool folder)\n";
     assert_eq!(r, (Some(0), want.to_owned(), String::new()));
     let r = run(&["search-many", "--root", "src", "--root", "keys", "needle"]);
     assert_eq!((r.0, r.1.as_str()), (Some(2), ""));
     assert!(r.2.contains("usage") || r.2.contains("--root"), "{r:?}");
+}
+
+/// An empty answer looked complete, and `--root vendor` was an error.
+#[test]
+fn a_folder_such_as_vendor_is_named_and_can_be_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    for f in [
+        "src/a.rs",
+        "src/vendor/deep/b.rs",
+        "src/vendor/deep/build/c.rs",
+        "src/vendor/own.log.rs",
+        "only/:x/vendor/d.rs",
+        "node_modules/e.js",
+        "keys/out/f.rs",
+        "out/g.rs",
+    ] {
+        fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+        fs::write(p.join(f), "fn needle() {}\n").unwrap();
+    }
+    let run = |args: &[&str]| {
+        let r = cli(p).args(args).output().unwrap();
+        let text = |b| String::from_utf8(b).unwrap();
+        (r.status.code(), text(r.stdout), text(r.stderr))
+    };
+    let skipped = |root: &str| {
+        let r = run(&["understand", "--root", root, "needle"]);
+        let v: serde_json::Value = serde_json::from_str(&r.1).unwrap();
+        assert_eq!(v["truncated"], true);
+        v["index"]["skipped"].clone()
+    };
+    // Without and with a rule that only Git can read.
+    for rare in ["", "a/**/b\n"] {
+        let rules = format!("node_modules/\n/out/\n*.log.rs\n{rare}");
+        fs::write(p.join(".gitignore"), rules).unwrap();
+        // What the project ignores itself and private names stay unnamed.
+        let want = serde_json::json!(["only/:x/vendor/", "src/vendor/"]);
+        assert_eq!(skipped("."), want, "{rare}");
+        let want = "src/a.rs:1:fn needle() {}\nonly/:x/vendor/:0:skipped (tool folder)\n\
+            src/vendor/:0:skipped (tool folder)\n.:0:skipped (2 tool folder)\n";
+        assert_eq!(run(&["search-many", "needle"]).1, want, "{rare}");
+
+        for root in ["src/vendor", "src/vendor/deep"] {
+            let want = serde_json::json!(["src/vendor/deep/build/"]);
+            assert_eq!(skipped(root), want, "{rare}");
+            let want = format!(
+                "src/vendor/deep/b.rs:1:fn needle() {{}}\n\
+                src/vendor/deep/build/:0:skipped (tool folder)\n{root}:0:skipped (1 tool folder)\n"
+            );
+            let r = run(&["search-many", "--root", root, "needle"]);
+            assert_eq!(r, (Some(0), want, String::new()), "{rare}");
+        }
+        // The rules of the project count for a named root too.
+        let r = run(&["search-many", "--root", "out", "needle"]);
+        assert_eq!((r.0, r.1.as_str()), (Some(2), ""), "{rare}");
+        assert!(r.2.contains("ignored by Git"), "{r:?}");
+    }
 }
 
 #[test]

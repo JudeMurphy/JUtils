@@ -6,7 +6,10 @@ mod ignored;
 use super::*;
 use crate::crowd::{SMALL, THREADS, Turns};
 use serde_json::json;
-use std::{process::Command, sync::Arc};
+use std::{
+    process::{Command, Stdio},
+    sync::Arc,
+};
 
 const MAX_FILE: u64 = 2 << 20;
 // /usr/bin/git only looks up one of these, which takes longer than the listing.
@@ -15,7 +18,9 @@ const GITS: [&str; 2] = [
     "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
 ];
 pub(crate) use crate::files::privacy::private;
-/// Folder names that are never read.
+/// Why a folder of `left_out` is not read.
+const TOOL: &str = "tool folder";
+/// Folder names that are only read when the root names them.
 fn left_out() -> Vec<&'static str> {
     EXCLUDED
         .iter()
@@ -36,54 +41,92 @@ fn left_out() -> Vec<&'static str> {
         .collect()
 }
 
-/// The files below `root`, seen from the folder `base`.
-fn listed(base: &str, root: &str) -> io::Result<Vec<u8>> {
+/// The files below `root`, seen from the folder `base`, and the folders that only `names`
+/// leaves out.
+fn listed(base: &str, root: &str, names: &[&str]) -> io::Result<(Vec<u8>, Vec<String>)> {
     let scratch = tempfile::tempdir()?;
     for d in ["objects", "refs"] {
         std::fs::create_dir(scratch.path().join(d))?;
     }
     std::fs::write(scratch.path().join("HEAD"), "ref: refs/heads/main\n")?;
     let program = GITS.into_iter().find(|p| Path::new(p).is_file());
-    let mut git = Command::new(program.unwrap_or("/usr/bin/git"));
-    git.env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["--no-optional-locks", "--literal-pathspecs", "--git-dir"])
-        .arg(scratch.path())
-        .args([
-            "--work-tree",
-            ".",
-            "ls-files",
-            "--others",
-            "-z",
-            "--exclude-per-directory=.gitignore",
-        ]);
-    for d in left_out() {
-        git.arg(format!("--exclude={d}/"));
+    let git = |args: &[&str]| {
+        let mut git = Command::new(program.unwrap_or("/usr/bin/git"));
+        git.env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["--no-optional-locks", "--git-dir"])
+            .arg(scratch.path())
+            .args(["--work-tree", "."])
+            .args(args)
+            .current_dir(base);
+        git
+    };
+    let list = |args: &[&str]| {
+        let mut git = git(&["--literal-pathspecs", "ls-files", "--others", "-z"]);
+        git.args(args).arg("--exclude-per-directory=.gitignore");
+        for d in names {
+            git.arg(format!("--exclude={d}/"));
+        }
+        // Git opens neither of these, so one without the right to read it is no error.
+        crate::session_git::exclude_private(&mut git);
+        git.args(["--", root]);
+        git
+    };
+    let failed = || io::Error::other("cannot enumerate project files");
+    // Git names what it leaves out in a listing of its own. Both run at the same time.
+    let cut = list(&["--ignored", "--directory"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let files = list(&[]).output();
+    let cut = cut.wait_with_output()?;
+    let files = files?;
+    for output in [&files, &cut] {
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(failed());
+        }
     }
-    crate::session_git::exclude_private(&mut git);
-    let output = git.current_dir(base).arg("--").arg(root).output()?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err(io::Error::other("cannot enumerate project files"));
+    let folder = |raw: &[u8]| {
+        let path = std::str::from_utf8(raw).ok()?.strip_suffix('/')?;
+        let name = path.rsplit('/').next()?;
+        names.contains(&name).then(|| path.to_owned())
+    };
+    let mut cut: Vec<_> = cut.stdout.split(|&b| b == 0).filter_map(folder).collect();
+    if !cut.is_empty() {
+        // What the project ignores itself is no news. The step in front keeps `:` an ordinary sign.
+        let asked = scratch.path().join("asked");
+        let all: String = cut.iter().map(|path| format!("./{path}\0")).collect();
+        std::fs::write(&asked, all)?;
+        let output = git(&["check-ignore", "--no-index", "-z", "--stdin"])
+            .stdin(std::fs::File::open(asked)?)
+            .output()?;
+        // 1 means that it ignores none of them.
+        if !matches!(output.status.code(), Some(0 | 1)) || !output.stderr.is_empty() {
+            return Err(failed());
+        }
+        let own: std::collections::HashSet<_> = output.stdout.split(|&b| b == 0).collect();
+        cut.retain(|path| !own.contains(format!("./{path}").as_bytes()));
     }
-    Ok(output.stdout)
+    Ok((files.stdout, cut))
 }
 
 /// A repository below the current folder is listed from its own top. Seen from
 /// outside, Git names it as a single entry and nothing in it.
 pub(crate) fn split(root: &str) -> (&str, &str) {
     let ends = root.match_indices('/').map(|(i, _)| i).chain([root.len()]);
-    ends.filter(|&i| {
-        Path::new(&root[..i])
-            .join(".git")
-            .symlink_metadata()
-            .is_ok()
-    })
-    .last()
-    .filter(|_| root != ".")
-    .map_or((".", root), |i| {
-        (&root[..i], root.get(i + 1..).unwrap_or("."))
-    })
+    ends.rev()
+        .find(|&i| {
+            Path::new(&root[..i])
+                .join(".git")
+                .symlink_metadata()
+                .is_ok()
+        })
+        .filter(|_| root != ".")
+        .map_or((".", root), |i| {
+            (&root[..i], root.get(i + 1..).unwrap_or("."))
+        })
 }
 
 struct Listing {
@@ -185,14 +228,17 @@ fn paths(root: &str, source: bool, turns: &Turns, proof: &Proof) -> io::Result<L
     open(Path::new(root), true)?;
     let explicit = root.split('/').any(|p| EXCLUDED.contains(&p));
     let (base, below) = if explicit { (root, ".") } else { split(root) };
-    let (names, cut) = match ignored::files(base, below, &left_out(), turns, proof) {
+    // Who names such a folder as the root wants its files. The rules of the project still count.
+    let mut out = left_out();
+    out.retain(|name| !below.split('/').any(|part| part == *name));
+    let (names, cut) = match ignored::files(base, below, &out, turns, proof) {
         Some(got) => got,
-        // shortcut: Git does not say which folders `left_out` took, count them when asked for.
         None => {
             proof.end();
             // Others can have the turn while Git works.
             turns.pause();
-            let names = listed(base, below)?
+            let (names, cut) = listed(base, below, &out)?;
+            let names = names
                 .split(|&b| b == 0)
                 .filter(|s| !s.is_empty())
                 .filter(|s| {
@@ -202,7 +248,7 @@ fn paths(root: &str, source: bool, turns: &Turns, proof: &Proof) -> io::Result<L
                 .map(|raw| std::str::from_utf8(raw).map(str::to_owned))
                 .collect::<Result<_, _>>()
                 .map_err(|_| io::Error::other("non-UTF8 project path"))?;
-            (names, Vec::new())
+            (names, cut)
         }
     };
     let mut paths = Vec::new();
@@ -213,7 +259,7 @@ fn paths(root: &str, source: bool, turns: &Turns, proof: &Proof) -> io::Result<L
     let mut skipped: Vec<_> = cut
         .into_iter()
         .filter(|p| !private(p))
-        .map(|p| (format!("{}/", full(p).display()), "tool folder"))
+        .map(|p| (format!("{}/", full(p).display()), TOOL))
         .collect();
     for p in names {
         if p.ends_with('/') {
@@ -357,9 +403,9 @@ mod tests {
         let private = dir.path().join("src/KeYs");
         let saved = private.metadata().unwrap().permissions();
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o0)).unwrap();
-        let result = listed(base, "src");
+        let result = listed(base, "src", &left_out());
         std::fs::set_permissions(&private, saved).unwrap();
-        assert_eq!(result.unwrap(), b"src/keys2/a\0");
+        assert_eq!(result.unwrap().0, b"src/keys2/a\0");
     }
 
     /// A folder with an own `.git`. In `target` no rule above the root would count.
@@ -731,14 +777,18 @@ mod tests {
                 .strip_prefix(dir.path())
                 .unwrap();
             let root = root.to_str().filter(|r| !r.is_empty()).unwrap_or(".");
-            let Some((mut got, _)) =
+            let Some((mut got, cut)) =
                 ignored::files(base, root, &left_out(), &Turns::new(), &Proof::new())
             else {
                 continue;
             };
             own += 1;
             got.sort();
-            let raw = String::from_utf8(listed(base, root).unwrap()).unwrap();
+            let (raw, mut same) = listed(base, root, &left_out()).unwrap();
+            same.retain(|path| !private(path));
+            same.sort();
+            assert_eq!(cut, same, "case {case} root {root}");
+            let raw = String::from_utf8(raw).unwrap();
             let mut want: Vec<_> = raw.split_terminator('\0').collect();
             want.sort();
             assert_eq!(
@@ -940,6 +990,12 @@ pub(super) fn many(
         weight,
         |i, found| show(&paths[i], found?),
     )?;
+    for (path, _) in (listing.skipped.iter())
+        .filter(|(_, reason)| *reason == TOOL)
+        .take(20)
+    {
+        writeln!(out, "{path}:0:skipped ({TOOL})")?;
+    }
     if !skipped.is_empty() {
         let counts: Vec<_> = skipped
             .iter()
@@ -993,7 +1049,7 @@ impl Index {
         let listing = self.listing(root, true, &turns)?;
         let paths = &listing.paths;
         let mut skipped: Vec<_> = (listing.skipped.iter())
-            .filter(|(_, reason)| *reason == "inner repository")
+            .filter(|(_, reason)| matches!(*reason, "inner repository" | TOOL))
             .map(|(path, _)| path.clone())
             .collect();
         let mut cache = self
