@@ -103,8 +103,7 @@ impl<'a> Ask<'a> {
             if ["-line-number", "-heading"].into_iter().any(starts) {
                 return None;
             }
-            let mut letters = word[1..].char_indices();
-            while let Some((at, letter)) = letters.next() {
+            for (at, letter) in word[1..].char_indices() {
                 match letter {
                     'n' => ask.numbered = true,
                     'i' => ask.fold = true,

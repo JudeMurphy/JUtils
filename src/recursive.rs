@@ -600,9 +600,7 @@ impl Search<'_> {
         if n > most && parted.is_some() && !self.list && self.destination.is_none() {
             let start = buf.len().min(BINARY);
             let start = file.as_ref()?.read_at(&mut buf[..start], 0).ok()?;
-            if memchr(0, &buf[..start]).is_none() {
-                return None;
-            }
+            memchr(0, &buf[..start])?;
         }
         let context = request.before + request.after > 0 && !self.list;
         if context && n > limit {
@@ -1540,7 +1538,7 @@ fn a_shell_gets_the_lines_of_macos_grep_until_it_has_enough() {
     for file in [".ssh/f", "t/.env", "closed"] {
         fs::write(home.join(file), "secret\n").unwrap();
     }
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0);
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o0);
     fs::set_permissions(home.join("closed"), closed).unwrap();
     // More than a shell reads.
     for i in 0..SHELL / crate::folders::FILE_COST {

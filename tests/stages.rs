@@ -693,7 +693,7 @@ fn rg_large_tail_reads_through_eof_while_head_and_unusual_paths_keep_pipe_status
     let mut log = fs::File::create(root.join("log")).unwrap();
     let mut block = b"foo\n".repeat(1 << 18);
     // All sparse hits start on a 128 KiB read boundary.
-    for part in block.chunks_exact_mut(256 << 10) {
+    for part in block.as_chunks_mut::<{ 256 << 10 }>().0 {
         part[..3].copy_from_slice(b"bar");
     }
     for _ in 0..65 {

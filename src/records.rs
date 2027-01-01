@@ -354,7 +354,7 @@ pub(crate) fn run_retaining_grep(
                 if len.is_multiple_of(4096) {
                     let mut end = [0];
                     f.read_exact_at(&mut end, len.checked_sub(1)?).ok()?;
-                    if end != [b'\n'] {
+                    if end != *b"\n" {
                         return None;
                     }
                 }

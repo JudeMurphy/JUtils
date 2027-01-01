@@ -192,10 +192,10 @@ fn grep_or_native(
         if let Some(result) = recursive::run(args, out, None, false) {
             return Ok(result);
         }
-    } else if tree::recursive(args) {
-        if let Some(result) = recursive::run(args, out, None, true) {
-            return Ok(result);
-        }
+    } else if tree::recursive(args)
+        && let Some(result) = recursive::run(args, out, None, true)
+    {
+        return Ok(result);
     }
     let mut original = None;
     if let Some(result) =

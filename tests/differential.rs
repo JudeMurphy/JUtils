@@ -1549,7 +1549,7 @@ fn grouped_and_interleaved_rows() {
         );
     }
     // Nothing but one short block, repeated beyond the size for several threads.
-    c.put(&b"src/b\nsrc/a\n\nsrc/b\n".repeat(120_000));
+    c.put(b"src/b\nsrc/a\n\nsrc/b\n".repeat(120_000));
     c.compare(&["sort", "-u", "in"]);
     data.push(0);
     c.put(&data);
@@ -2117,7 +2117,7 @@ fn a_closed_pipe_ends_a_search_before_it_comes_to_the_last_folders() {
     child.wait().unwrap();
     let all = format!("tree/{}/a:hit\n", first.file_name().unwrap().display()).repeat(2000);
     let part = fs::read_to_string(&place).unwrap();
-    assert!(all.starts_with(&part) && part.len() % 4096 == 0, "{}", part.len());
+    assert!(all.starts_with(&part) && part.len().is_multiple_of(4096), "{}", part.len());
 }
 
 /// `head` had left after its lines, and the next ones ended the search with 141. macOS grep keeps

@@ -20,7 +20,7 @@ fn title(line: &[u8]) -> Option<&[u8]> {
 }
 
 /// Without lines around a change Git leaves out the end that both texts have in common, in blocks.
-fn trimmed<'a>([old, new]: [&'a [u8]; 2]) -> [&'a [u8]; 2] {
+fn trimmed([old, new]: [&[u8]; 2]) -> [&[u8]; 2] {
     const BLOCK: usize = 1024;
     let mut blocks = old.rchunks_exact(BLOCK).zip(new.rchunks_exact(BLOCK));
     let same = BLOCK * blocks.by_ref().take_while(|(old, new)| old == new).count();

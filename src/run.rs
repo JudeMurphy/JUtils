@@ -159,9 +159,9 @@ fn run(args: &[OsString], out: &mut impl Write) -> io::Result<u8> {
         text.push_str(&format!("log incomplete: {e}\n"));
     }
     // The command has finished. A reader that left early must not change its status.
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{text}exit {code}{why}, {took:.1} s, {size} bytes in log\n"
+        "{text}exit {code}{why}, {took:.1} s, {size} bytes in log"
     )
     .and_then(|()| out.flush());
     Ok(code)

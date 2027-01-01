@@ -461,7 +461,10 @@ fn folder_searches_answer_like_ripgrep() {
             );
             let input = match files.len() {
                 0 => None,
-                n => Some(files[pick.below(n)].as_path()).filter(|_| pick.below(7) == 0),
+                n => {
+                    let file = files[pick.below(n)].as_path();
+                    (pick.below(7) == 0).then_some(file)
+                }
             };
             let paths = if input.is_some() {
                 0

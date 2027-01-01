@@ -110,9 +110,7 @@ fn operands<'a>(tool: &str, args: &[&'a str]) -> Option<Parsed<'a>> {
             "ls" if flags
                 .chars()
                 .all(|c| "1AaBbcCdeFfGghiklmnopqrsSTtUuwx@%".contains(c)) =>
-            {
-                ()
-            }
+            {}
             "sed" if word == "-n" => {
                 let mut script = false;
                 loop {

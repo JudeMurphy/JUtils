@@ -1261,7 +1261,7 @@ fn a_search_in_tracked_files_has_the_lines_of_git() {
         place.write("late.txt", "foo\n");
         fs::remove_file(repo.join("late.txt")).unwrap();
         place.write("late.txt", "foo\n");
-        fs::set_permissions(repo.join("late.txt"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(repo.join("late.txt"), fs::Permissions::from_mode(0o0)).unwrap();
         left("grep -n foo");
     };
     std::thread::scope(|scope| {

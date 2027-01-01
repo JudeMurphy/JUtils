@@ -656,6 +656,7 @@ struct Count {
     unclear: bool,
 }
 
+#[allow(clippy::large_enum_variant)] // There is one at a time.
 enum Finder<'a> {
     Text(memchr::memmem::Finder<'a>),
     Lines(Pattern),
@@ -1027,7 +1028,7 @@ pub(crate) fn narrow(form: &Form<'_>, program: &OsStr) -> Option<Option<Command>
         rewind(list);
         return match ids[..] {
             [] => Some(None),
-            _ => Some(Some(call(&options, &ids))).filter(|_| ids.len() <= NAMES),
+            _ => (ids.len() <= NAMES).then(|| Some(call(&options, &ids))),
         };
     };
     let len = style.length(&repo)?;

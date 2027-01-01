@@ -1739,7 +1739,7 @@ pub(crate) mod tests {
                 vec![Part::Folder(0), Part::Files(vec![usize::MAX])],
                 &turns,
                 |id: usize| {
-                    (0..if id % every == 0 { 20 } else { 0 }).for_each(|_| thread::yield_now());
+                    (0..if id.is_multiple_of(every) { 20 } else { 0 }).for_each(|_| thread::yield_now());
                     list(&tree[id])
                 },
                 |&file, _| {
