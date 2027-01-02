@@ -147,6 +147,14 @@ pub(crate) fn words<'a>(args: &[&'a str]) -> Option<Words<'a>> {
     let (mut short, mut long, mut plain) = (Vec::new(), Vec::new(), Vec::new());
     let mut rest = args.iter().copied();
     while let Some(word) = rest.next() {
+        // With POSIXLY_CORRECT even "--" and long options after an operand are filenames.
+        if !plain.is_empty()
+            && word.starts_with('-')
+            && word != "-"
+            && std::env::var_os("POSIXLY_CORRECT").is_some()
+        {
+            return None;
+        }
         if word == "--" {
             plain.extend(rest);
             break;
@@ -154,9 +162,6 @@ pub(crate) fn words<'a>(args: &[&'a str]) -> Option<Words<'a>> {
         if word.starts_with("--") {
             long.push(word);
         } else if let Some(flags) = word.strip_prefix('-').filter(|f| !f.is_empty()) {
-            if !plain.is_empty() && std::env::var_os("POSIXLY_CORRECT").is_some() {
-                return None;
-            }
             for (i, c) in flags.char_indices() {
                 if VALUED.contains(c) {
                     let value = &flags[i + 1..];

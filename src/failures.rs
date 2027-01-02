@@ -3,12 +3,11 @@ use crate::{files, index::project::private};
 use std::{collections::BTreeSet, io};
 
 fn clean(bytes: &mut [u8]) -> std::borrow::Cow<'_, str> {
-    if bytes.iter().all(|&b| b >= 32) {
+    let Some(mut i) = bytes.iter().position(|&b| b < 32) else {
         return String::from_utf8_lossy(bytes);
-    }
+    };
     // Compact in the reader's buffer. Only invalid UTF-8 needs an owned line.
-    let mut kept = 0;
-    let mut i = 0;
+    let mut kept = i;
     while i < bytes.len() {
         let c = bytes[i];
         i += 1;
@@ -66,6 +65,10 @@ const DEATHS: [&str; 11] = [
 fn died(line: &str) -> bool {
     // The text after the word, which must end there.
     let death = |s: &str| {
+        let first = s.as_bytes().first()?.to_ascii_lowercase();
+        if !DEATHS.iter().any(|w| w.as_bytes()[0] == first) {
+            return None;
+        }
         DEATHS
             .iter()
             .filter_map(|w| {
@@ -79,7 +82,10 @@ fn died(line: &str) -> bool {
         return death(rest).is_some();
     }
     let number = |s: &str| s.parse::<u32>().is_ok();
-    if let Some((_, rest)) = line.split_once(": line ") {
+    // Reject ordinary output before constructing a substring searcher.
+    if line.contains(": line ")
+        && let Some((_, rest)) = line.split_once(": line ")
+    {
         return rest.split_once(": ").is_some_and(|(at, rest)| {
             rest.trim_start().split_once(' ').is_some_and(|(pid, end)| {
                 number(at) && number(pid) && death(end.trim_start()).is_some()
@@ -94,14 +100,16 @@ fn died(line: &str) -> bool {
 /// Python writes this at the start of a line, behind a progress sign, or behind
 /// the file name when the first test of a file dies.
 fn python_died(line: &str) -> bool {
-    line.split_once("Fatal Python error: ")
-        .is_some_and(|(before, _)| {
-            before.is_empty()
-                || before.ends_with(['.', 's', 'x', 'X', 'F', 'E'])
-                || before
-                    .strip_suffix(' ')
-                    .is_some_and(|name| name.contains(".py") && !name.contains(' '))
-        })
+    line.contains("Fatal")
+        && line
+            .split_once("Fatal Python error: ")
+            .is_some_and(|(before, _)| {
+                before.is_empty()
+                    || before.ends_with(['.', 's', 'x', 'X', 'F', 'E'])
+                    || before
+                        .strip_suffix(' ')
+                        .is_some_and(|name| name.contains(".py") && !name.contains(' '))
+            })
 }
 /// `!!!!! KeyboardInterrupt !!!!!` and the other reasons why pytest stops early.
 fn pytest_stopped(s: &str) -> bool {
@@ -147,11 +155,12 @@ impl Report {
         }
     }
     fn line(&mut self, line: &str) {
-        let s = line.trim();
+        // The reader already trimmed the end before dispatch.
+        let s = line.trim_start();
         if s.is_empty() {
             return;
         }
-        let indent = line.len() - line.trim_start().len();
+        let indent = line.len() - s.len();
         if self
             .output
             .is_some_and(|(format, outer)| format == "jest" && indent <= outer)
@@ -183,14 +192,19 @@ impl Report {
             self.capture("pytest", 1);
             return;
         }
-        if s.contains("Captured log")
-            || s.contains("Captured stdout")
-            || s.contains("Captured stderr")
+        if s.contains("Captured ")
+            && (s.contains("Captured log")
+                || s.contains("Captured stdout")
+                || s.contains("Captured stderr"))
         {
             self.block = None;
             return;
         }
-        let stripped = s.trim_matches('=').trim();
+        let stripped = if s.starts_with('=') || s.ends_with('=') {
+            s.trim_matches('=').trim()
+        } else {
+            s
+        };
         let mut header = false;
         let mut summary = false;
         if s.starts_with("===") {
@@ -267,12 +281,14 @@ impl Report {
             self.block = None;
             self.formats.insert("pytest");
             return;
-        } else if counted(
-            s.trim_start_matches("collecting ... ")
-                .strip_prefix("collected ")
-                .unwrap_or(""),
-            "item",
-        ) {
+        } else if s.starts_with("collect")
+            && counted(
+                s.trim_start_matches("collecting ... ")
+                    .strip_prefix("collected ")
+                    .unwrap_or(""),
+                "item",
+            )
+        {
             self.release();
             self.capture("pytest", 0);
             self.formats.insert("pytest");
@@ -289,7 +305,8 @@ impl Report {
             self.heading = line.to_owned();
             self.block = None;
             return;
-        } else if (stripped.contains(" in ") || s.starts_with('='))
+        } else if stripped.starts_with(|c: char| c.is_ascii_digit())
+            && (stripped.contains(" in ") || s.starts_with('='))
             && [
                 " failed",
                 " passed",
@@ -300,7 +317,6 @@ impl Report {
             ]
             .iter()
             .any(|w| stripped.contains(w))
-            && stripped.starts_with(|c: char| c.is_ascii_digit())
         {
             summary = true;
             if self.formats.contains("playwright") && !self.formats.contains("pytest") {
@@ -324,17 +340,18 @@ impl Report {
             self.block = None;
             self.formats.insert("playwright");
             return;
-        } else if [
-            "failed",
-            "passed",
-            "skipped",
-            "flaky",
-            "did not run",
-            "interrupted",
-            "timed out",
-        ]
-        .iter()
-        .any(|w| counted(s, w))
+        } else if starts_number(s)
+            && [
+                "failed",
+                "passed",
+                "skipped",
+                "flaky",
+                "did not run",
+                "interrupted",
+                "timed out",
+            ]
+            .iter()
+            .any(|w| counted(s, w))
         {
             summary = true;
             "playwright"
@@ -347,7 +364,7 @@ impl Report {
         } else if s.starts_with("test result: ") || s.starts_with("error: test failed") {
             summary = true;
             "cargo"
-        } else if s.contains(" > ") && s.ends_with(" FAILED") {
+        } else if s.ends_with(" FAILED") && s.contains(" > ") {
             header = true;
             "gradle"
         } else if s.starts_with("BUILD FAILED")
@@ -369,9 +386,6 @@ impl Report {
             || s.starts_with("Captured ")
             || s.starts_with("---")
             || s.starts_with("===")
-            || s.starts_with("console.")
-            || s.contains("Captured stdout")
-            || s.contains("Captured stderr")
         {
             self.block = None;
             return;

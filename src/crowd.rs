@@ -1073,8 +1073,8 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
             }
         }
         let mut give_all = || {
+            let mut now = all.lock().unwrap();
             loop {
-                let mut now = all.lock().unwrap();
                 if !now.ready() {
                     drop(now);
                     give(None)?;
@@ -1089,14 +1089,17 @@ pub(crate) fn stream<F: Send, T: Send, R: Send, E>(
                 let Some((i, size, answer)) = now.queue.slots[head % WINDOW].take() else {
                     return ControlFlow::Continue(());
                 };
+                // A pipe can block the writer. Leave the empty slot at the head
+                // until delivery so readers cannot skip misses past the window.
+                drop(now);
+                give(Some(answer))?;
+                now = all.lock().unwrap();
                 now.queue.held -= size;
                 now.queue.head = i + 1;
                 now.queue.skip();
                 if now.room() {
                     space.notify_all();
                 }
-                drop(now);
-                give(Some(answer))?;
             }
         };
         let _crash = OnCrash(stop);
@@ -1566,6 +1569,46 @@ pub(crate) mod tests {
             let rest = vec![Part::Folder(())];
             assert!(stream(rest, &turns, list, read, weight, give).is_continue());
         }
+    }
+
+    /// While the first match fills a pipe, even a whole window of misses must
+    /// not let a reader open a later file before the writer finishes.
+    #[test]
+    fn a_blocked_writer_holds_the_read_window() {
+        if thread::available_parallelism().map_or(true, |n| n.get() < 2) {
+            return;
+        }
+        let turns = nowhere();
+        let reads = AtomicUsize::new(0);
+        let writing = AtomicBool::new(false);
+        let read = |&file: &usize, _: &mut Vec<u8>| {
+            // Keep one reader active until the writer has taken its first answer.
+            if file == GROUP.end - 1 {
+                assert!(soon(|| writing.load(Ordering::Acquire)));
+            }
+            reads.fetch_add(1, Ordering::Relaxed);
+            file
+        };
+        let list = |()| List {
+            files: (0..WINDOW + 2).collect(),
+            folders: Vec::new(),
+        };
+        let weight = |file: &usize| usize::from(*file == 0 || *file > WINDOW);
+        let mut hits = Vec::new();
+        let give = |found: Option<(usize, usize)>| {
+            if let Some((file, _)) = found {
+                hits.push(file);
+                if file == 0 {
+                    writing.store(true, Ordering::Release);
+                    assert!(soon(|| reads.load(Ordering::Relaxed) >= WINDOW
+                        && turns.busy.load(Ordering::Relaxed) == 0));
+                    assert_eq!(reads.load(Ordering::Relaxed), WINDOW);
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        };
+        assert!(stream(vec![Part::Folder(())], &turns, list, read, weight, give).is_continue());
+        assert_eq!(hits, [0, WINDOW + 1]);
     }
 
     /// A search said nothing before it had listed every folder, and listed all of them for the

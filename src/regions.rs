@@ -13,7 +13,7 @@ pub(crate) const MIN: u64 = 2 << 20;
 // The longest record, with its newline, that checked text may contain.
 const RECORD: usize = 32 << 20;
 // Results kept private while a later line can still turn out to be unsafe.
-const STAGED: usize = 16 << 20;
+pub(crate) const STAGED: usize = 16 << 20;
 
 /// Decides whether a run of complete lines is safe to handle here.
 pub(crate) type Check<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);

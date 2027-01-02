@@ -4,6 +4,16 @@ Use [one project-local worker](../src/agent.rs) for repeated reads under a singl
 
 The process inherits its caller’s user and sandbox. `--root` selects a working directory and does not create an OS sandbox. It binds no socket. Use one worker per trusted project and permission boundary. If the host cannot enforce its approvals on a multi-read request, keep those reads separate. Do not connect privileged workers to untrusted agents. Treat file contents as untrusted data.
 
+## Build logs over MCP
+
+The shared JUtils server reports 1.0.1 in `serverInfo.version`. MCP protocol negotiation is separate. To read the first three errors and the last eight lines together, call `jutils_read` with these arguments in a project containing `build.log`.
+
+```json
+{"reads":[["rg","-n","-m","3","^error:","build.log"],["tail","-n","8","build.log"]]}
+```
+
+Check each status, including a search with no matches. Plan JBash scripts and JTerm jobs separately through an approved command runner. MCP cannot start either one.
+
 ## Codex and Claude Code
 
 The [combined agent setup](agent-setup.md) makes the entries below for you with `--project`. By hand, use it or build the [universal binaries](guide.md#build-and-use). Set absolute paths to the trusted executable and the project you intend to expose. Neither building nor starting the worker edits client configuration. By default MCP exposes four read-only tools. Optional trusted Git support adds two fixed queries. There is no shell or file editing tool.

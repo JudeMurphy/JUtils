@@ -1,6 +1,10 @@
 use crate::files::{Outcome, number, regular, scan_blocks};
 use crate::{collate::Collator, regions};
 use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem::Finder, memrchr};
+#[cfg(target_os = "macos")]
+pub(crate) use simdutf8::basic::from_utf8;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use std::str::from_utf8;
 use std::{
     env,
     fs::File,
@@ -92,14 +96,9 @@ pub(crate) fn run_retaining_grep(
             ],
         ) if !path.contains('=') => record_count(tool, &regular(path)?, Rows::All, out),
         ("sed", ["-n", "$=", path]) => record_count(tool, &regular(path)?, Rows::All, out),
-        ("sed", ["-n", "$p", path]) => last_record(regular(path)?, false, out),
-        (
-            "awk",
-            [
-                "END {print}" | "END{print}" | "END {print $0}" | "END{print $0}",
-                path,
-            ],
-        ) if !path.contains('=') => last_record(regular(path)?, true, out),
+        ("sed" | "awk", [opts @ .., path]) if prints_last(tool, opts, path) => {
+            last_record(regular(path)?, tool, !c, out)
+        }
         ("grep", ["-c", "^" | "$" | "", path]) if c && env::var_os("GREP_OPTIONS").is_none() => {
             record_count(tool, original.insert(regular(path)?), Rows::All, out)
         }
@@ -132,9 +131,11 @@ pub(crate) fn run_retaining_grep(
                 }
                 _ => None,
             };
-            let Some((flag, needle)) =
-                extended.or_else(|| grep_flag(options).map(|f| (f, *needle)))
-            else {
+            let Some((flag, needle)) = extended.or_else(|| {
+                grep_flag(options)
+                    .or_else(|| count_flags(options))
+                    .map(|flag| (flag, *needle))
+            }) else {
                 if snapshot.is_none() && (c || crate::EMBEDDED || utf8_locale()) {
                     return crate::alternatives::run(args, out, c, original, discard);
                 }
@@ -688,7 +689,7 @@ fn count_rows(tool: &str, f: &File, rows: Rows, utf8: bool, out: &mut impl Write
 fn stream_rows(tool: &str, f: impl Read, rows: Rows, utf8: bool, out: &mut impl Write) -> Outcome {
     let (mut lines, mut empty, mut partial) = (0, 0, false);
     let visit = |buf: &[u8]| {
-        if utf8 && std::str::from_utf8(buf).is_err() {
+        if utf8 && from_utf8(buf).is_err() {
             return Ok(false);
         }
         if matches!(rows, Rows::All) {
@@ -760,7 +761,7 @@ fn plain(rows: &[u8]) -> bool {
 }
 
 fn valid_utf8(rows: &[u8]) -> bool {
-    plain(rows) && std::str::from_utf8(rows).is_ok()
+    plain(rows) && from_utf8(rows).is_ok()
 }
 
 // The host tools reject or reinterpret NUL and malformed text.
@@ -972,16 +973,22 @@ pub(crate) fn cut_text(options: &[&str], text: &str, out: &mut impl Write) -> Ou
     let (first, last, open) = range;
     for row in text.split_inclusive('\n') {
         let line = row.strip_suffix('\n').unwrap_or(row);
-        let ends = std::iter::once(line.len());
-        let mut places = line.char_indices().map(|(at, _)| at).chain(ends);
-        let from = places.nth(first - 1).unwrap_or(line.len());
-        let to = places.nth(last - first);
-        let end = to.filter(|_| !open).unwrap_or(line.len());
+        let from = if first == 1 {
+            0
+        } else {
+            character_prefix(line, first - 1)
+        };
+        let end = if open {
+            line.len()
+        } else {
+            from + character_prefix(&line[from..], last - first + 1)
+        };
         if let Err(error) = out.write_all(&line.as_bytes()[from..end]) {
             return Some(Err(error));
         }
-        // As in `slice`.
-        if (row.len() > line.len() || to.is_some())
+        // Only a final, unterminated row can need a count. A clamped end offset
+        // alone cannot distinguish a short line from an exact fit.
+        if (row.len() > line.len() || end < line.len() || line.chars().count() >= last)
             && let Err(error) = out.write_all(b"\n")
         {
             return Some(Err(error));
@@ -1040,6 +1047,28 @@ fn cut(input: impl Read, sep: u8, field: usize, out: &mut impl Write) -> io::Res
         Ok(())
     })?;
     Ok(0)
+}
+
+// Use the same bounded counter for split and grouped flags. Only normalize
+// ordinary file searches here, leaving descriptor delegation's grammar alone.
+fn count_flags(options: &[&str]) -> Option<&'static str> {
+    let (mut count, mut fixed, mut invert) = (false, false, false);
+    for option in options {
+        for flag in option.strip_prefix('-').filter(|s| !s.is_empty())?.bytes() {
+            match flag {
+                b'c' if !count => count = true,
+                b'F' if !fixed => fixed = true,
+                b'v' if !invert => invert = true,
+                _ => return None,
+            }
+        }
+    }
+    match (count, fixed, invert) {
+        (true, true, true) => Some("-Fvc"),
+        (true, true, false) => Some("-Fc"),
+        (true, false, true) => Some("-vc"),
+        _ => None,
+    }
 }
 
 pub(crate) fn grep_flag<'a>(options: &[&'a str]) -> Option<&'a str> {
@@ -1892,7 +1921,7 @@ impl Search {
     fn valid_text(&self, buf: &[u8], finder: &Finder<'_>) -> bool {
         // BSD grep may classify non-ASCII spaces according to the locale.
         !self.validate_utf8
-            || (std::str::from_utf8(buf).is_ok()
+            || (from_utf8(buf).is_ok()
                 && (!self.space
                     || finder
                         .find_iter(buf)
@@ -2118,6 +2147,9 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
             return run(tool, args, out, None, false);
         }
         ("sed", ["-n", "$="]) => None,
+        ("sed" | "awk", _) if prints_last(tool, opts, path) && verified_utf8_locale() => {
+            return last_record(regular(path)?, tool, true, out);
+        }
         ("awk", [.., program])
             if program.starts_with("{print $") && !path.contains('=') && verified_utf8_locale() =>
         {
@@ -2160,21 +2192,20 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
             if !verified_utf8_locale() {
                 return None;
             }
-            // Both callers check the text.
-            let cut = |rows: &[u8], mut out: &mut dyn Write| {
-                std::str::from_utf8(rows)
-                    .ok()
-                    .and_then(|rows| cut_text(opts, rows, &mut out))
-                    .unwrap_or_else(|| Err(io::ErrorKind::InvalidData.into()))
-            };
             let file = regular(path)?;
             if let Some(meta) = wide(&file) {
-                let work = |rows: &[u8], out: &mut Vec<u8>| cut(rows, out);
+                let work = |rows: &[u8], out: &mut Vec<u8>| {
+                    // A dense result may be streamed in a second pass. Check
+                    // the bytes actually being processed, even after validation.
+                    from_utf8(rows)
+                        .ok()
+                        .and_then(|rows| cut_text(opts, rows, out))
+                        .unwrap_or_else(|| Err(io::ErrorKind::InvalidData.into()))
+                };
                 return filter(&file, &meta, Some(&valid_utf8), work, out);
             }
             let data = text(file)?;
-            std::str::from_utf8(&data).ok()?;
-            return Some(cut(&data, out));
+            return cut_text(opts, from_utf8(&data).ok()?, out);
         }
         ("sed", [script]) => Some(substitution(script)?),
         _ => return None,
@@ -2189,7 +2220,7 @@ pub(crate) fn batch_text(tool: &str, args: &[&str], out: &mut impl Write) -> Out
             return filter(&file, &meta, Some(&valid_utf8), work, out);
         }
         let data = text(file)?;
-        std::str::from_utf8(&data).ok()?;
+        from_utf8(&data).ok()?;
         return Some(substitute(&data, from, to, out));
     }
     let rows = if opts == ["-c", "."] {
@@ -2422,19 +2453,67 @@ fn number_lines(data: &[u8], first: u64, all: bool, out: &mut impl Write) -> io:
     Ok(0)
 }
 
-fn last_record(f: File, awk: bool, out: &mut impl Write) -> Outcome {
+#[cfg(target_os = "macos")]
+#[test]
+fn utf8_records_check_split_characters_before_printing() {
+    let mut out = Vec::new();
+    assert!(last_record(File::open(".").unwrap(), "sed", true, &mut out).is_none());
+    assert!(out.is_empty());
+    if !verified_utf8_locale() {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new_in(".").unwrap();
+    let name = file.path().file_name().unwrap().to_str().unwrap();
+    let mut data = vec![b'x'; 131_071];
+    data.extend_from_slice("é\nlast".as_bytes());
+    for (tool, args, want) in [
+        ("sed", &["-n", "$p", name][..], "last"),
+        ("awk", &["END {print $0}", name], "last\n"),
+        ("awk", &["END {print NR}", name], "2\n"),
+        ("sed", &["-n", "$=", name], "2\n"),
+        ("sed", &["-n", "/last/p", name], "last"),
+    ] {
+        std::fs::write(name, &data).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(batch_text(tool, args, &mut out).unwrap().unwrap(), 0);
+        assert_eq!(out, want.as_bytes());
+        out.clear();
+        let mut invalid = data.clone();
+        invalid[131_072] = 0xff;
+        std::fs::write(name, &invalid).unwrap();
+        assert!(batch_text(tool, args, &mut out).is_none());
+        assert!(out.is_empty());
+    }
+}
+
+fn prints_last(tool: &str, opts: &[&str], path: &str) -> bool {
+    match (tool, opts) {
+        ("sed", ["-n", "$p"]) => true,
+        ("awk", ["END {print}" | "END{print}" | "END {print $0}" | "END{print $0}"]) => {
+            !path.contains('=')
+        }
+        _ => false,
+    }
+}
+
+fn last_record(f: File, tool: &str, utf8: bool, out: &mut impl Write) -> Outcome {
     let mut last = Vec::new();
     match scan_chunks(f, true, |buf| {
+        // scan_chunks rejoins complete records, including a scalar split by a read.
+        if utf8 && from_utf8(buf).is_err() {
+            return Ok(false);
+        }
         let start = memrchr(b'\n', body(buf)).map_or(0, |i| i + 1);
         last.clear();
         last.extend_from_slice(&buf[start..]);
         Ok(true)
     }) {
         Ok(false) => None,
+        Err(_) if utf8 => None,
         Err(e) => Some(Err(e)),
         Ok(true) => {
             // sed preserves the terminator. AWK prints ORS even on empty input.
-            if awk && !last.ends_with(b"\n") {
+            if tool == "awk" && !last.ends_with(b"\n") {
                 last.push(b'\n');
             }
             Some(out.write_all(&last).map(|_| 0))
@@ -2669,12 +2748,71 @@ mod tests {
     }
 
     #[test]
+    fn cut_counts_characters_at_block_boundaries_and_unterminated_eof() {
+        let line = "a".repeat(63) + &"😀βe\u{301}字".repeat(24);
+        let len = line.chars().count();
+        for first in [1, 63, 64, 65, 128, len, len + 1] {
+            for last in [Some(first), Some(len.max(first)), Some(len + 1), None] {
+                let end = last.map(|n| n.to_string()).unwrap_or_default();
+                let option = format!("-c{first}-{end}");
+                let selection: String = line
+                    .chars()
+                    .skip(first - 1)
+                    .take(last.unwrap_or(len + 1) + 1 - first)
+                    .collect();
+                let newline = if len >= last.unwrap_or(first) {
+                    "\n"
+                } else {
+                    ""
+                };
+                let mut out = Vec::new();
+                cut_text(&[&option], &format!("{line}\n{line}"), &mut out)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    out,
+                    format!("{selection}\n{selection}{newline}").as_bytes(),
+                    "{option}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cut_with_separate_delimiter_and_attached_field_stays_in_process() {
         let mut out = Vec::new();
         let input = b"1 two 3\nno-separator\n4  6\n7 eight";
         let code = cut_input(&["-d", " ", "-f2"], &input[..], &mut out);
         assert_eq!(code.unwrap().unwrap(), 0);
         assert_eq!(out, b"two\nno-separator\n\neight\n");
+    }
+
+    #[test]
+    fn grep_count_handles_split_and_grouped_flags_without_fallback() {
+        let rows = b"x[1]\nx1\n\nx[1]";
+        for (args, expected) in [
+            (&["-c", "-F", "x[1]", "input"][..], b"2\n"),
+            (&["-c", "-v", "x1", "input"], b"3\n"),
+            (&["-cvF", "[", "input"], b"2\n"),
+            (&["-F", "-vc", "[", "input"], b"2\n"),
+            (&["-v", "-F", "-c", "1", "input"], b"1\n"),
+            (&["-cFv", "z", "input"], b"4\n"),
+            (&["-c", "-F", "absent", "input"], b"0\n"),
+        ] {
+            let mut out = Vec::new();
+            let code = run("grep", args, &mut out, Some(rows), true);
+            assert_eq!(code.unwrap().unwrap(), u8::from(expected == b"0\n"));
+            assert_eq!(&out, expected, "{args:?}");
+        }
+        for flags in [
+            &["-c", "-F", "-"][..],
+            &["-c", "-f"],
+            &["-c", "-c", "-F"],
+            &["-Fc", "--"],
+            &["-cF", "v"],
+        ] {
+            assert_eq!(count_flags(flags), None);
+        }
     }
 
     #[test]

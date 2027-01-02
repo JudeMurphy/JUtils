@@ -338,28 +338,39 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     let (mut file, meta) = regular_info(path)?;
     let mut active = 0;
     let mut edits = events.into_iter().peekable();
-    let mut advance = |line| {
+    let mut line = 1;
+    // Consume up to the next change in multiplicity. A partial last row keeps its number.
+    let mut span = |rows: &[u8]| {
         while let Some((_, delta)) = edits.next_if(|&(at, _)| at == line) {
             active += delta;
         }
-        edits.peek().map(|&(next, _)| (active, next))
+        let &(next, _) = edits.peek()?;
+        let mut bytes = 0;
+        // Bound lookahead even when the shell supplies a whole file.
+        for block in rows.chunks(BLOCK) {
+            let first = line;
+            bytes += line_range(block, &mut line, first, next - 1).len();
+            if line == next {
+                break;
+            }
+        }
+        Some((bytes, active))
     };
     // Small and shell-embedded reads already fit in one bounded snapshot.
     if crate::EMBEDDED || meta.len() <= BLOCK as u64 {
         let data = records::read_text(&mut file)?;
-        for (i, row) in records::split(&data).enumerate() {
-            let Some((copies, _)) = advance(i + 1) else {
+        let mut rows = data.as_slice();
+        while !rows.is_empty() {
+            let Some((n, copies)) = span(rows) else {
                 break;
             };
-            for _ in 0..copies {
-                if let Err(e) = out.write_all(row) {
-                    return Some(Err(e));
-                }
+            if let Err(e) = write_copies(&rows[..n], copies, out) {
+                return Some(Err(e));
             }
+            rows = &rows[n..];
         }
         return Some(Ok(0));
     }
-    let mut line = 1;
     let mut selected = Vec::new();
     let mut spans = Vec::new();
     // Store each selected byte once, even for overlapping ranges. A split
@@ -369,21 +380,13 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     let valid = records::checked_blocks((&file).take(meta.len()), true, |rows| {
         #[cfg(target_os = "macos")]
         advance_io(rows.len());
-        let Some((copies, next)) = advance(line) else {
-            return Ok(true);
-        };
-        if copies == 0 && next - line >= 128 {
-            let after = line + vector::newlines(rows) as usize;
-            // Bytes after the last LF already belong to line "after".
-            if after < next || (after == next && rows.ends_with(b"\n")) {
-                line = after;
-                return Ok(true);
-            }
-        }
-        for row in records::split(rows) {
-            let Some((copies, _)) = advance(line) else {
+        let mut rows = rows;
+        while !rows.is_empty() {
+            let Some((n, copies)) = span(rows) else {
                 break;
             };
+            let row = &rows[..n];
+            rows = &rows[n..];
             if copies > 0 {
                 if selected.len() + row.len() > records::MAX_TEXT as usize
                     || selected.try_reserve(row.len()).is_err()
@@ -395,7 +398,6 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
                 }
                 selected.extend_from_slice(row);
             }
-            line += usize::from(row.ends_with(b"\n"));
         }
         Ok(true)
     })
@@ -407,17 +409,20 @@ fn ranges(mut scripts: &[&str], path: &str, out: &mut impl Write) -> Outcome {
     for pair in spans.windows(2) {
         let (start, copies) = pair[0];
         let bytes = &selected[start..pair[1].0];
-        let result = if copies == 1 {
-            out.write_all(bytes)
-        } else {
-            records::split(bytes)
-                .try_for_each(|row| (0..copies).try_for_each(|_| out.write_all(row)))
-        };
-        if let Err(e) = result {
+        if let Err(e) = write_copies(bytes, copies, out) {
             return Some(Err(e));
         }
     }
     Some(Ok(0))
+}
+
+fn write_copies(bytes: &[u8], copies: i32, out: &mut impl Write) -> io::Result<()> {
+    match copies {
+        0 => Ok(()),
+        1 => out.write_all(bytes),
+        _ => records::split(bytes)
+            .try_for_each(|row| (0..copies).try_for_each(|_| out.write_all(row))),
+    }
 }
 
 // A cached read can take just as long as a cold one under contention.
@@ -1334,7 +1339,7 @@ pub(crate) fn line_range<'a>(
         return &[];
     }
     if end - *line >= 128 {
-        let after = *line + memchr_iter(b'\n', buf).count();
+        let after = *line + vector::newlines(buf) as usize;
         if after < start || (*line >= start && after <= end) {
             *line = after;
             return if after < start { &[] } else { buf };

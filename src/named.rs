@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// The tools read larger files as fast as this process does.
+/// Largest file held in memory as a whole. Larger files can use independent regions.
 const FILE_LIMIT: u64 = 2 << 20;
 /// With `-o` a longer file is read in pieces, and what was found is out before the next one, as from
 /// macOS grep. That one can take minutes for the text around a word.
@@ -46,9 +46,19 @@ impl Output {
 
     /// The chosen lines of one file with the lines around them.
     pub(crate) fn file(&mut self, name: Option<&[u8]>, rows: &[u8], chosen: &[(usize, usize)]) {
+        self.file_after(name, rows, chosen, 0);
+    }
+
+    fn file_after(
+        &mut self,
+        name: Option<&[u8]>,
+        rows: &[u8],
+        chosen: &[(usize, usize)],
+        mut number: usize,
+    ) {
         let end = |at: usize| memchr(b'\n', &rows[at..]).map_or(rows.len(), |i| at + i);
         // The first line that is not printed yet, and how many lines are before it.
-        let (mut next, mut number) = (0, 0);
+        let mut next = 0;
         for (i, &(start, stop)) in chosen.iter().enumerate() {
             let mut from = start;
             for _ in 0..self.before {
@@ -85,6 +95,28 @@ impl Output {
                 next = stop + 1;
             }
         }
+    }
+
+    /// Split only between disjoint context groups. Keep enough complete lines for a
+    /// possible match in the next read. At least one omitted line guarantees that a
+    /// later group needs the same separator it would get in a whole-file search.
+    fn context_prefix(&self, rows: &[u8], hits: &[(usize, usize)]) -> Option<(usize, usize)> {
+        let mut end = rows.len();
+        for n in (0..=hits.len()).rev() {
+            if end < rows.len() / 2 {
+                break;
+            }
+            let start = if n == 0 { 0 } else { hits[n - 1].1 + 1 };
+            let gap = &rows[start..end];
+            if memchr_iter(b'\n', gap).count() > self.before + self.after {
+                let cut = memchr_iter(b'\n', gap).rev().nth(self.before)?;
+                return Some((start + cut + 1, n));
+            }
+            if n > 0 {
+                end = hits[n - 1].0;
+            }
+        }
+        None
     }
 
     /// With `-o` the matches in the chosen lines. None when they are not sure or too many: with a
@@ -145,6 +177,37 @@ pub(crate) fn choose(
     chosen
 }
 
+// A count needs neither line starts nor an allocation per selected range.
+// Jump to the next line after each hit, even if this one has many matches.
+fn count(find: impl Fn(&[u8]) -> Option<usize>, rows: &[u8], invert: bool) -> usize {
+    let (mut at, mut hits) = (0, 0);
+    while at < rows.len()
+        && let Some(i) = find(&rows[at..])
+    {
+        hits += 1;
+        let hit = at + i;
+        at = memchr(b'\n', &rows[hit..]).map_or(rows.len(), |n| hit + n + 1);
+    }
+    if invert {
+        crate::records::records_in_chunk(rows) as usize - hits
+    } else {
+        hits
+    }
+}
+
+#[test]
+fn grep_count_matches_selection_without_materializing_rows() {
+    for rows in [b"".as_slice(), b"\n\n", b"xx\ny\nxx\nx", b"x\n\ny\nz\n"] {
+        for needle in [b'x', b'y', b'z'] {
+            let find = |rows: &[u8]| memchr(needle, rows);
+            for invert in [false, true] {
+                let picked = choose(&find, rows, invert, usize::MAX);
+                assert_eq!(count(find, rows, invert), picked.len());
+            }
+        }
+    }
+}
+
 /// A search in files or in the text before a pipe. With `utf8` grep reads characters.
 struct Ask<'a> {
     matcher: Matcher<'a>,
@@ -154,6 +217,8 @@ struct Ask<'a> {
     list: bool,
     count: bool,
     quiet: bool,
+    /// Maximum number of matching lines for a single named file.
+    maximum: Option<usize>,
     /// What `-H` or `-h` asks for.
     names: Option<bool>,
     output: Output,
@@ -171,7 +236,7 @@ impl<'a> Ask<'a> {
         let given = |c| short.iter().any(|&(flag, _)| flag == c);
         if short
             .iter()
-            .any(|&(c, _)| !"nlciIvHFxeABChEGasqo".contains(c))
+            .any(|&(c, _)| !"nlciIvHFxeABChEGasqom".contains(c))
             || given('o') && short.iter().any(|(c, _)| "vxABC".contains(*c))
             || long.iter().any(|&word| word != "--color=never")
             || given('l') && given('c')
@@ -200,6 +265,26 @@ impl<'a> Ask<'a> {
         if patterns.iter().map(|p| p.len()).sum::<usize>() > 4096 {
             return None;
         }
+        let maximum = if given('m') {
+            // Never consume extra bytes from stdin or change where a pipe stops.
+            // Leave multiple files, context and conflicting modes to macOS.
+            if crate::SESSION
+                || crate::EMBEDDED
+                || paths.len() != 1
+                || paths[0] == "-"
+                || short.iter().any(|&(c, _)| "olcqvABC".contains(c))
+            {
+                return None;
+            }
+            let mut limits = short.iter().filter(|(c, _)| *c == 'm');
+            let text = limits.next()?.1;
+            if limits.next().is_some() || text.starts_with('0') {
+                return None;
+            }
+            Some(files::number(text)?)
+        } else {
+            None
+        };
         let bounds = if given('x') {
             Bounds::Line
         } else if given('o') {
@@ -221,6 +306,7 @@ impl<'a> Ask<'a> {
             list: given('l'),
             count: given('c'),
             quiet: given('q'),
+            maximum,
             names: (given('H') || given('h')).then(|| given('H')),
             output: Output {
                 text: Vec::new(),
@@ -234,42 +320,232 @@ impl<'a> Ask<'a> {
         })
     }
 
+    fn report_count(&mut self, path: &str, named: bool, n: usize) -> Option<bool> {
+        if named {
+            write!(self.output.text, "{path}:").ok()?;
+        }
+        writeln!(self.output.text, "{n}").ok()?;
+        let sure = self.output.text.len() <= TOTAL_LIMIT && !self.matcher.failed();
+        sure.then_some(n != 0)
+    }
+
+    /// Counts depend only on complete lines. No output is committed until every
+    /// region validates, the matcher succeeds and the file is still unchanged.
+    fn large_count(&self, file: &File, meta: &Metadata) -> Option<usize> {
+        if crate::SESSION
+            || crate::EMBEDDED
+            || !self.count
+            || self.quiet
+            || self.matcher.parted().is_some()
+            || meta.len() > i32::MAX as u64
+        {
+            return None;
+        }
+        let valid = crate::records::text_check(!self.utf8);
+        let check = |rows: &[u8]| valid(rows) && (!self.utf8 || !self.matcher.doubtful(rows));
+        let work = |rows: &[u8], _, _: &mut Vec<u8>| {
+            let n = count(|rows| self.matcher.find(rows), rows, self.invert);
+            [n as u64, 0]
+        };
+        let [n, _] =
+            crate::regions::run(file, meta, Some(&check), false, work, &mut io::sink())?.ok()?;
+        Some(n as usize)
+    }
+
+    /// Read in order when we can stop at one match or a context window can
+    /// cross a read boundary. Keep output private until the final input check.
+    fn sequential(
+        &mut self,
+        mut file: &File,
+        meta: &Metadata,
+        name: Option<&[u8]>,
+    ) -> Option<bool> {
+        let valid = crate::records::text_check(!self.utf8);
+        let mut rows = Vec::new();
+        let mut left = meta.len() as usize;
+        let mut number = 0;
+        let mut found = false;
+        let one = self.quiet || self.list;
+        let mut remaining = self.maximum.unwrap_or(usize::MAX);
+        let limited = self.maximum.is_some();
+        let mut chunk = if one || limited { 64 << 10 } else { 512 << 10 };
+        while left > 0 {
+            let read = left.min(chunk);
+            chunk = 512 << 10;
+            if rows.len() + read > FILE_LIMIT as usize
+                || (&mut file).take(read as u64).read_to_end(&mut rows).ok()? != read
+            {
+                return None;
+            }
+            left -= read;
+            let end = if left == 0 {
+                rows.len()
+            } else if let Some(i) = memrchr(b'\n', &rows) {
+                i + 1
+            } else {
+                continue;
+            };
+            let complete = &rows[..end];
+            if !valid(complete) || self.utf8 && self.matcher.doubtful(complete) {
+                return None;
+            }
+            // BSD grep probes the first 32 KiB for binary data, including
+            // any unfinished line, even when this search stops early.
+            if (one || limited) && memchr(0, &rows[end..]).is_some() {
+                return None;
+            }
+            if one {
+                if self.matcher.find(complete).is_some() {
+                    found = true;
+                    break;
+                }
+                rows.drain(..end);
+                continue;
+            }
+            const LIMIT: usize = 1 << 16;
+            let hits = choose(
+                &|data| self.matcher.find(data),
+                complete,
+                false,
+                LIMIT.min(remaining),
+            );
+            if hits.len() == LIMIT || self.matcher.failed() {
+                return None;
+            }
+            let (cut, n) = if limited || left == 0 {
+                (end, hits.len())
+            } else {
+                self.output.context_prefix(complete, &hits)?
+            };
+            let prefix = &rows[..cut];
+            if n > 0 {
+                // Each source byte is printed at most once. Include room for names,
+                // numbers, group separators and a possible missing final newline.
+                let lines = 1 + self.output.before + self.output.after;
+                let extra = name.map_or(0, |path| path.len() + 1)
+                    + if self.output.numbered { 11 } else { 0 };
+                if self.output.text.len() + cut + 1 + n * (3 + lines * extra) > TOTAL_LIMIT {
+                    return None;
+                }
+                self.output.file_after(name, prefix, &hits[..n], number);
+                found = true;
+                if limited {
+                    remaining -= n;
+                    if remaining == 0 {
+                        break;
+                    }
+                    // A full block must reach a reader before another long scan.
+                    if left > 0 && blocks(self.output.text.len(), block()) > 0 {
+                        return None;
+                    }
+                }
+            }
+            if left > 0 && self.output.numbered {
+                number += memchr_iter(b'\n', prefix).count();
+            }
+            rows.drain(..cut);
+        }
+        (!self.matcher.failed() && crate::diff::unchanged(file, meta)).then_some(found)
+    }
+
+    /// Only complete matching lines can be rendered independently. Keep the result private
+    /// until every region validates, including any earlier files in this invocation.
+    fn large_lines(&mut self, file: &File, meta: &Metadata, name: Option<&[u8]>) -> Option<bool> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let numbered = self.output.numbered;
+        if crate::SESSION
+            || crate::EMBEDDED
+            || self.invert
+            || self.matcher.parted().is_some()
+            // Bound the read before a pipe gets its first bytes.
+            || meta.len() > 64 << 20
+        {
+            return None;
+        }
+        if self.quiet || self.list || self.output.before != 0 || self.output.after != 0 {
+            return self.sequential(file, meta, name);
+        }
+        let matcher = &self.matcher;
+        let valid = crate::records::text_check(!self.utf8);
+        let check = |rows: &[u8]| valid(rows) && (!self.utf8 || !matcher.doubtful(rows));
+        // Bound both the hit offsets and the expansion from names and line numbers.
+        // Staying below STAGED prevents the region reader from switching to streaming.
+        let capacity = (TOTAL_LIMIT - self.output.text.len()).min(crate::regions::STAGED);
+        let used = AtomicUsize::new(0);
+        let overhead = name.map_or(0, |n| n.len() + 1) + if numbered { 11 } else { 0 };
+        let work = |rows: &[u8], before, buf: &mut Vec<u8>| {
+            const LIMIT: usize = 1 << 16;
+            let hits = choose(&|data| matcher.find(data), rows, false, LIMIT);
+            let need = hits
+                .iter()
+                .map(|&(a, b)| b - a + 1 + overhead)
+                .sum::<usize>();
+            if hits.len() == LIMIT || used.fetch_add(need, Relaxed) + need > capacity {
+                return [0, 1];
+            }
+            let mut part = Output {
+                text: std::mem::take(buf),
+                numbered,
+                before: 0,
+                after: 0,
+            };
+            part.file_after(name, rows, &hits, before as usize);
+            *buf = part.text;
+            [hits.len() as u64, 0]
+        };
+        let [hits, declined] = crate::regions::run(
+            file,
+            meta,
+            Some(&check),
+            numbered,
+            work,
+            &mut self.output.text,
+        )?
+        .ok()?;
+        (declined == 0 && !matcher.failed()).then_some(hits > 0)
+    }
+
+    fn report_file(&mut self, path: &str, found: bool) -> Option<()> {
+        if found && self.list && !self.quiet {
+            writeln!(self.output.text, "{path}").ok()?;
+        }
+        (self.output.text.len() <= TOTAL_LIMIT).then_some(())
+    }
+
     /// Whether it chose a line. None for text that the tool itself has to read.
     fn search(&mut self, path: &str, named: bool, rows: &[u8]) -> Option<bool> {
         if memchr(0, rows).is_some()
             || self.utf8
                 && self.matcher.parted().is_none()
                 && !rows.is_ascii()
-                && (self.matcher.doubtful(rows) || std::str::from_utf8(rows).is_err())
+                && (self.matcher.doubtful(rows) || crate::records::from_utf8(rows).is_err())
         {
             return None;
         }
-        let limit = if self.list || self.quiet {
-            1
-        } else {
-            usize::MAX
-        };
         let find = |rows: &[u8]| self.matcher.find(rows);
-        let chosen = choose(&find, rows, self.invert, limit);
-        let name = named.then_some(path);
-        if self.quiet {
-        } else if self.list {
-            if !chosen.is_empty() {
-                writeln!(self.output.text, "{path}").ok()?;
-            }
-        } else if self.count {
-            if let Some(name) = name {
-                write!(self.output.text, "{name}:").ok()?;
-            }
-            writeln!(self.output.text, "{}", chosen.len()).ok()?;
-        } else if let Some(lines) = self.matcher.parted() {
-            let name = name.map(str::as_bytes);
-            (self.output).parts(name, rows, &chosen, lines, self.passed)?;
-        } else {
-            self.output.file(name.map(str::as_bytes), rows, &chosen);
+        if self.count && !self.quiet {
+            let n = count(find, rows, self.invert);
+            return self.report_count(path, named, n);
         }
+        let found = {
+            let limit = if self.list || self.quiet {
+                1
+            } else {
+                usize::MAX
+            };
+            let chosen = choose(&find, rows, self.invert, limit);
+            let name = named.then_some(path.as_bytes());
+            if self.quiet || self.list {
+                self.report_file(path, !chosen.is_empty())?;
+            } else if let Some(lines) = self.matcher.parted() {
+                self.output.parts(name, rows, &chosen, lines, self.passed)?;
+            } else {
+                self.output.file(name, rows, &chosen);
+            }
+            !chosen.is_empty()
+        };
         let sure = self.output.text.len() <= TOTAL_LIMIT && !self.matcher.failed();
-        sure.then_some(!chosen.is_empty())
+        sure.then_some(found)
     }
 
     /// The same for the text of a large file, whose reader can leave early.
@@ -332,6 +608,7 @@ impl<'a> Ask<'a> {
         &mut self,
         path: &Path,
         name: (&str, bool),
+        stage: bool,
         target: &Metadata,
         out: &mut impl Write,
     ) -> Option<io::Result<bool>> {
@@ -339,6 +616,14 @@ impl<'a> Ask<'a> {
         let (mut file, meta) = files::sized(path.to_str()?, FILE_LIMIT)?;
         if (meta.dev(), meta.ino()) == (target.dev(), target.ino()) {
             return None;
+        }
+        if self.maximum.is_some() {
+            if meta.len() > PARTED {
+                return None;
+            }
+            return self
+                .sequential(&file, &meta, named.then_some(name.as_bytes()))
+                .map(Ok);
         }
         let parted = self.matcher.parted().filter(|_| !self.count);
         // Nobody can leave a worker before the end, and there macOS grep is as fast for the others.
@@ -351,7 +636,16 @@ impl<'a> Ask<'a> {
             return self.pieces(name, named, file, out);
         }
         if meta.len() > FILE_LIMIT {
-            return None;
+            if self.count {
+                let n = self.large_count(&file, &meta)?;
+                return self.report_count(name, named, n).map(Ok);
+            }
+            if !stage || !self.quiet && !self.list && crate::recursive::is_dev_null(target) {
+                return None;
+            }
+            let found = self.large_lines(&file, &meta, named.then_some(name.as_bytes()))?;
+            self.report_file(name, found)?;
+            return Some(Ok(found));
         }
         let mut rows = Vec::with_capacity(meta.len() as usize + 1);
         (&mut file)
@@ -419,11 +713,16 @@ pub(crate) fn within(
     let target = io::stdout().as_fd().try_clone_to_owned().ok()?;
     let target = File::from(target).metadata().ok()?;
     let names = ask.names.unwrap_or(paths.len() > 1);
+    // A multi-file quiet search can stop before opening another file. A long
+    // list can reach a pipe before the last file. Keep these with macOS grep.
+    let stage = paths.len() == 1
+        || !ask.quiet
+            && (!ask.list || paths.iter().map(|path| path.len() + 1).sum::<usize>() <= block());
     let mut found = false;
     for (i, &path) in paths.iter().enumerate() {
         let start = ask.written + ask.output.text.len() as u64;
         let known = !path.is_empty() && !path.starts_with(['-', '+']);
-        let file = || ask.file(&cwd.join(path), (path, names), &target, out);
+        let file = || ask.file(&cwd.join(path), (path, names), stage, &target, out);
         match known.then(file).flatten() {
             Some(Ok(hit)) => found |= hit,
             Some(Err(e)) => return Some(Err(e)),
@@ -442,6 +741,168 @@ pub(crate) fn within(
         }
     }
     Some(out.write_all(&ask.output.text).map(|()| u8::from(!found)))
+}
+
+#[test]
+fn a_match_limit_counts_complete_lines_and_stops_at_the_last_hit() {
+    if crate::SESSION || crate::EMBEDDED {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let mut rows = b"log:\n".to_vec();
+    rows.extend_from_slice(&b"normal message.\n".repeat(160000));
+    // The first match crosses the second read. Two hits in it still count once.
+    let at = 5 + 36863 * 16;
+    rows[at..at + 15].copy_from_slice(b"error and error");
+    rows[at + 16..at + 31].copy_from_slice(b"error is second");
+    rows[at + 32..at + 47].copy_from_slice(b"error is third!");
+    rows.push(0xff);
+    std::fs::write(path, &rows).unwrap();
+    let mut out = Vec::new();
+    for options in [&["-nEm2"][..], &["-nE", "-m", "2"]] {
+        let args = [options, &["error", path]].concat();
+        let status = run(Path::new(""), &args, true, &mut out).unwrap().unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(out, b"36865:error and error\n36866:error is second\n");
+        out.clear();
+    }
+    for args in [
+        &["-m4", "error", path][..],
+        &["-m2", "error", "-"],
+        &["-m2", "error", path, path],
+        &["-m2", "-C1", "error", path],
+        &["-m0", "error", path],
+    ] {
+        assert!(run(Path::new(""), args, true, &mut out).is_none());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn quiet_and_list_find_a_whole_line_across_reads() {
+    if crate::SESSION || crate::EMBEDDED {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let mut rows = vec![b'x'; (64 << 10) - 5];
+    rows.extend_from_slice(b"\nerror: E0412\n");
+    rows.extend_from_slice("module 東京\n".repeat(180000).as_bytes());
+    let run =
+        |flags, needle, out: &mut Vec<u8>| run(Path::new(""), &[flags, needle, path], true, out);
+    std::fs::write(path, &rows).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+        run("-qE", "^error: E[0-9]{4}", &mut out).unwrap().unwrap(),
+        0
+    );
+    assert_eq!(run("-l", "missing", &mut out).unwrap().unwrap(), 1);
+    assert!(out.is_empty());
+    assert_eq!(run("-l", "^error", &mut out).unwrap().unwrap(), 0);
+    assert_eq!(out, format!("{path}\n").as_bytes());
+    out.clear();
+    let mut list = vec!["-l", "^error"];
+    list.extend(std::iter::repeat_n(path, block() / (path.len() + 1) + 2));
+    assert!(self::run(Path::new(""), &list, true, &mut out).is_none());
+    assert!(out.is_empty());
+    rows.push(0xff);
+    std::fs::write(path, &rows).unwrap();
+    assert!(run("-l", "missing", &mut out).is_none());
+    // The first match ends before the first read, but the unfinished line
+    // still belongs to the binary probe.
+    rows[..8].copy_from_slice(b"hit\nabc\0");
+    rows[(64 << 10) - 5] = b'x';
+    std::fs::write(path, &rows).unwrap();
+    assert!(run("-Il", "^hit", &mut out).is_none());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn large_context_keeps_groups_whole_across_reads() {
+    if crate::SESSION || crate::EMBEDDED {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut rows = b"normal message.\n".repeat(180000);
+    for i in [0, 32766, 32767, 32768, 32773, 32779, 65535, 65537, 131072] {
+        rows[i * 16..i * 16 + 5].copy_from_slice(b"error");
+    }
+    rows.extend_from_slice(b"error: final");
+    for flags in ["-nEC2", "-nEB4", "-EA5"] {
+        let args = [flags, "^error", "log"];
+        let mut whole = Ask::new(&args, true).unwrap();
+        assert!(whole.search("log", true, &rows).unwrap());
+        std::fs::write(file.path(), &rows).unwrap();
+        let mut split = Ask::new(&args, true).unwrap();
+        let input = File::open(file.path()).unwrap();
+        let meta = input.metadata().unwrap();
+        assert!(split.large_lines(&input, &meta, Some(b"log")).unwrap());
+        assert_eq!(split.output.text, whole.output.text);
+    }
+}
+
+#[test]
+fn region_matches_number_whole_lines_and_hold_back_bad_text() {
+    if crate::SESSION || crate::EMBEDDED {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path();
+    let mut data = vec![b'x'; (256 << 10) - 5];
+    data.extend_from_slice(b"\nerror: E0412\n");
+    data.extend_from_slice("module 東京\n".repeat(180000).as_bytes());
+    data.extend_from_slice(b"error: E0001");
+    let args = ["-nE", "^error: E[0-9]{4}", path.to_str().unwrap()];
+    let run = |data: &[u8]| {
+        std::fs::write(path, data).unwrap();
+        let mut ask = Ask::new(&args, true).unwrap();
+        let meta = file.as_file().metadata().unwrap();
+        let found = ask.large_lines(file.as_file(), &meta, Some(b"log"))?;
+        Some((found, ask.output.text))
+    };
+    let (found, output) = run(&data).unwrap();
+    assert!(found);
+    assert_eq!(output, b"log:2:error: E0412\nlog:180003:error: E0001\n");
+    for byte in [0xff, 0] {
+        data.push(byte);
+        assert!(run(&data).is_none());
+        data.pop();
+    }
+}
+
+#[test]
+fn large_count_spans_boundaries_and_defers_bad_text() {
+    if crate::SESSION || crate::EMBEDDED {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    // The first diagnostic crosses a 256 KiB region boundary.
+    let mut data = vec![b'x'; (256 << 10) - 5];
+    data.extend_from_slice(b"\nerror: E0412\n");
+    data.extend_from_slice(&"module 東京\n".repeat(180000).into_bytes());
+    data.extend_from_slice(b"error: E0001");
+    std::fs::write(path, &data).unwrap();
+    let grep = |flag, query, out: &mut Vec<u8>| run(Path::new(""), &[flag, query, path], true, out);
+    for (flag, query, want) in [
+        ("-cE", "^error: E[0-9]{4}", "2\n"),
+        ("-cvF", "error:", "180001\n"),
+        ("-cF", "missing", "0\n"),
+    ] {
+        let mut out = Vec::new();
+        let status = grep(flag, query, &mut out).unwrap().unwrap();
+        assert_eq!(status, u8::from(want == "0\n"));
+        assert_eq!(out, want.as_bytes());
+    }
+    for byte in [0xff, 0] {
+        data.push(byte);
+        std::fs::write(path, &data).unwrap();
+        let mut out = Vec::new();
+        assert!(grep("-cF", "error:", &mut out).is_none());
+        assert!(out.is_empty());
+        data.pop();
+    }
 }
 
 /// The first line of a 53 MB log came after a second, where macOS grep has it at once.

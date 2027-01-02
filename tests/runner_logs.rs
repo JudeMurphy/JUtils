@@ -116,3 +116,37 @@ fn colored_pass_ends_the_block_without_hiding_runner_diagnostics() {
          +2 passed\ntest result: ... ok\n",
     );
 }
+
+#[test]
+fn controls_after_text_preserve_diagnostics_and_indentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("build.log");
+    std::fs::write(
+        &log,
+        "   Compiling project v1\nerror:\x1b[31m broken\x1b[0m\n  at\tmain.rs:1  \n\
+         x.sh: line 10: 123 Killed: 9 cmd\nfile.py Fatal Python error: Aborted\n",
+    )
+    .unwrap();
+    assert_eq!(
+        jcore::failures::command(log.to_str().unwrap()).unwrap(),
+        "error: broken\n  at\tmain.rs:1\nx.sh: line 10: 123 Killed: 9 cmd\n\
+         file.py Fatal Python error: Aborted\nincomplete results: check runner exit status\n"
+    );
+}
+
+#[test]
+fn repeated_pytest_collection_keeps_runner_output_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("build.log");
+    std::fs::write(
+        &path,
+        "collecting ... collecting ... collected 2 items\nerror: held for pytest\n\
+         ===== 2 passed in 0.1s =====\n1 test completed\nx.sh: line 9: 321 Killed: 9\n",
+    )
+    .unwrap();
+    assert_eq!(
+        jcore::failures::command(path.to_str().unwrap()).unwrap(),
+        "x.sh: line 9: 321 Killed: 9\nincomplete results: check runner exit status\n\
+         ===== 2 passed in 0.1s =====\n1 test completed\n"
+    );
+}

@@ -205,15 +205,21 @@ pub(crate) fn run(args: &[&str], utf8: bool, rows: &[u8], out: &mut impl Write) 
                 let lines =
                     crate::lines::Lines::new(&[&pattern], syntax, false, Bounds::Open, utf8)?;
                 let matcher = Matcher::Lines(lines);
-                if utf8 && !rows.is_ascii() && matcher.doubtful(rows) {
+                if utf8 && matcher.doubtful(rows) {
                     return None;
                 }
                 Place::Text(Text(matcher, None))
             }
         })
     };
-    if utf8 && !rows.is_ascii() && std::str::from_utf8(rows).is_err() {
+    if utf8 && crate::records::from_utf8(rows).is_err() {
         return None;
+    }
+    if matches!(all.as_slice(), [(Place::Last, None)]) {
+        return Some(
+            out.write_all(crate::files::tail_of(&["-1"], rows)?)
+                .map(|()| 0),
+        );
     }
     // Each with the line where its range began.
     let mut all: Vec<_> = all
@@ -272,7 +278,16 @@ pub(crate) fn run(args: &[&str], utf8: bool, rows: &[u8], out: &mut impl Write) 
                 printed.extend_from_slice(&rows[line.start..end]);
             }
         }
-        line.start = end;
+        // A lone pattern already knows the next selected line. Only absolute
+        // end addresses need to count the lines between disjoint ranges.
+        line.start = match all.as_slice() {
+            [(Place::Text(Text(_, Some(next))), to, None)]
+                if !matches!(to, Some(Place::Line(_))) =>
+            {
+                end.max(*next)
+            }
+            _ => end,
+        };
     }
     Some(out.write_all(&printed).map(|()| 0))
 }

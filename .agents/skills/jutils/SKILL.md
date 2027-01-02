@@ -1,6 +1,8 @@
 ---
 name: jutils
 description: Fast file search, reads, Git state, test runs and symbol lookup on macOS. Use it before grep, rg, cat, sed, find, git status, diff or log, before piping a test run into tail, and for several edits at once. Also use it when asked to install, set up, update, check or remove JUtils, JBash or JTerm, in any wording.
+metadata:
+  version: "1.0.1"
 ---
 
 # JUtils
@@ -8,6 +10,12 @@ description: Fast file search, reads, Git state, test runs and symbol lookup on 
 **Ask for everything you already know you need in one call.** A call costs an agent far more than the reading in it.
 
 Commands are in `~/.local/bin`. Write the full path when `jutils` is not found. The project's own instructions, test runner, interpreter and approvals come first. Every form prints what the original program prints, so use its usual options. What JUtils does not know goes to the original program, or a batch names the stage that it left out.
+
+For a saved build log, send the following arguments to `jutils_read` in one MCP call. Check each result's status. For CLI-only triage use `jutils grep -nE -m 3 '^error:' build.log`. Use JBash for approved scripts and JTerm for independent jobs outside MCP.
+
+```json
+{"reads":[["rg","-n","-m","3","^error:","build.log"],["tail","-n","8","build.log"]]}
+```
 
 | You want to | Use | Instead of |
 | --- | --- | --- |

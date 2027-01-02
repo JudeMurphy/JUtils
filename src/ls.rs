@@ -758,7 +758,7 @@ mod tests {
         let path = CString::new(root.as_os_str().as_bytes()).unwrap();
         for option in ["-la", "-at"] {
             let flags = Flags::read(&[option]).unwrap().0;
-            let list = List::folder(&path, &flags).unwrap();
+            let list = List::bulk(&path, &flags).unwrap();
             assert_eq!(list.names.len(), 600 + 12);
             let values = |s: &libc::stat| {
                 let rest = (s.st_mode, s.st_nlink, s.st_uid, s.st_gid, s.st_blocks);
@@ -769,11 +769,13 @@ mod tests {
                 let file = join(path.to_bytes(), list.name(i)).unwrap();
                 let usual = look(libc::AT_FDCWD, &file).unwrap();
                 assert_eq!(values(&list.stats[i]), values(&usual), "{file:?}");
-                assert!(!list.bare[i] || mark(&file) == b' ', "{file:?}");
+                // macOS can add com.apple.provenance to every new file.
+                if list.name(i).len() == 200 {
+                    assert_eq!(list.bare[i], flags.long && mark(&file) == b' ', "{file:?}");
+                } else {
+                    assert!(!list.bare[i] || mark(&file) == b' ', "{file:?}");
+                }
             }
-            // Only the one question knows this, and only on APFS.
-            let bare = list.bare.iter().filter(|&&bare| bare).count();
-            assert_eq!(bare >= 600, flags.long);
         }
         let long = ["-la", &at("")];
         let (answer, mac) = both(&long);

@@ -726,6 +726,7 @@ fn concurrent_projects_keep_identical_requests_isolated() {
 #[test]
 fn the_skill_names_the_tools_that_the_server_offers() {
     let tmp = fixture();
+    fs::write(tmp.path().join("build.log"), "error: missing type\n").unwrap();
     fs::create_dir(tmp.path().join("src")).unwrap();
     fs::write(tmp.path().join("src/main.rs"), "fn main() {\n}\n").unwrap();
     let short = include_str!("../.agents/skills/jutils/SKILL.md");
@@ -741,7 +742,13 @@ fn the_skill_names_the_tools_that_the_server_offers() {
         let mut c = Client::new(tmp.path(), flags);
         let init = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}});
         let hello = c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":init}));
+        assert_eq!(
+            hello["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         let instructions = hello["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("JBash") && instructions.contains("JTerm"));
+        assert!(instructions.contains("separate approval"));
         c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         let list = c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();

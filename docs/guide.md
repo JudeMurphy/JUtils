@@ -2,6 +2,10 @@
 
 Run commands from the repository root unless a section says otherwise.
 
+## JUtils 1.0.1
+
+Use `jutils grep -nE -m 3 '^error:' build.log` to print the first three matching lines with their line numbers. Each matching line counts once. Unsupported combinations use the system tool. For a saved log over MCP use the [worker example](worker.md#build-logs-over-mcp). MCP reads use their own argument forms and limits.
+
 ## Agent sessions
 
 On a new Mac, follow the [agent setup guide](agent-setup.md) to install the matching tools and verify JCore, skills and MCP.

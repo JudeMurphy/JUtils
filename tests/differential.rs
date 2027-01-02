@@ -2620,6 +2620,29 @@ fn sed_does_not_skip_the_unterminated_last_line_after_a_large_gap() {
 }
 
 #[test]
+fn sed_sparse_ranges_keep_absolute_and_relative_addresses() {
+    let mut c = Case::new();
+    let mut data = "ok\n".repeat(65536);
+    data.push_str("error\na\nb\nerror\nend\n");
+    data.push_str(&"ok\n".repeat(65536));
+    data.push_str("error\nlast");
+    c.put(data);
+    for locale in ["C", "en_US.UTF-8"] {
+        c.locale = locale;
+        for script in [
+            "/^error/,+2p",
+            "/^error/,65538p",
+            "/^error/,/end/p",
+            "/^error/p;2p",
+            "65535,65540p;65536,65539p;131078p",
+            "$p",
+        ] {
+            c.on_file(&["sed", "-n", script]);
+        }
+    }
+}
+
+#[test]
 fn sed_overlapping_ranges_emit_in_input_order() {
     let mut c = Case::new();
     for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
@@ -2820,6 +2843,21 @@ fn date_closed_stdout_stops_errexit() {
     let expected = invoke(OsStr::new("/bin/date"), &[]);
     assert_eq!(expected.status.code(), Some(1));
     same(&["date"], invoke(c.bin.as_os_str(), &["date"]), expected);
+}
+
+#[test]
+fn grep_posix_treats_options_after_the_pattern_as_filenames() {
+    let c = Case::new();
+    fs::write(&c.file, "building module\n".repeat(140_000)).unwrap();
+    fs::write(c.dir.path().join("--color=never"), "error: here\n").unwrap();
+    for args in [
+        ["-cE", "^error:", "--", "in"],
+        ["-cE", "^error:", "in", "--color=never"],
+    ] {
+        let invoke = |cmd: &mut Command| run(cmd.env("POSIXLY_CORRECT", "1").args(args));
+        let want = invoke(&mut c.command("/usr/bin/grep"));
+        same(&args, invoke(c.command(&c.bin).arg("grep")), want);
+    }
 }
 
 #[test]
