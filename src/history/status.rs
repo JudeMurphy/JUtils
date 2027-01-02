@@ -649,6 +649,45 @@ pub(super) fn personal(vars: &Variables) -> Option<PathBuf> {
     })
 }
 
+/// Only the validated, sorted, unquoted stage-zero names in a plain index.
+/// Leave pathspec magic, subdirectory prefixes and other index formats to Git.
+fn tracked(caller: Caller<'_>, folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let (end, args) = match args {
+        ["-z", rest @ ..] => (0, rest),
+        _ => (b'\n', args),
+    };
+    let suffix = match args.strip_prefix(&["--"]).unwrap_or(args) {
+        [] => "",
+        [pattern] => {
+            let ext = pattern.strip_prefix("*.")?;
+            if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            &pattern[1..]
+        }
+        _ => return None,
+    };
+    let call = Call::new(caller, folder)?;
+    if call.folder != call.repo.tree || call.output.is_some() {
+        return None;
+    }
+    let data = local(&call.repo.own.join("index"))??;
+    let entries = Entries::read(&data)?;
+    let mut out = Vec::new();
+    for row in 0..entries.len() {
+        let path = entries.entry(row).path();
+        // A literal directory named like the glob also selects its children.
+        if !suffix.is_empty() && path.starts_with('*') {
+            return None;
+        }
+        if path.ends_with(suffix) {
+            out.extend_from_slice(path.as_bytes());
+            out.push(end);
+        }
+    }
+    Some(out)
+}
+
 /// `selected` is the program for a call that goes to Git.
 pub(crate) fn read(args: &[&str], selected: &mut Option<&'static str>) -> Option<Vec<u8>> {
     read_for(Caller::new()?, args, selected)
@@ -659,6 +698,13 @@ pub(crate) fn read_for(
     args: &[&str],
     selected: &mut Option<&'static str>,
 ) -> Option<Vec<u8>> {
+    match args {
+        ["ls-files", rest @ ..] => return tracked(caller, Path::new("."), rest),
+        ["-C", dir, "ls-files", rest @ ..] if !dir.is_empty() => {
+            return tracked(caller, Path::new(dir), rest);
+        }
+        _ => {}
+    }
     let Form {
         folder,
         mut locks,

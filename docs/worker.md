@@ -6,7 +6,11 @@ The process inherits its caller’s user and sandbox. `--root` selects a working
 
 ## Build logs over MCP
 
-The shared JUtils server reports 1.0.1 in `serverInfo.version`. MCP protocol negotiation is separate. To read the first three errors and the last eight lines together, call `jutils_read` with these arguments in a project containing `build.log`.
+The shared JUtils server reports 1.0.2 in `serverInfo.version`. MCP protocol negotiation is separate.
+
+Run `jutils git ls-files` and JBash scripts outside MCP with separate approval. For independent commands streamed through JTerm’s `jterm-jobs`, wait for a `done` event for each accepted ID and check its status.
+
+To read the first three errors and the last eight lines together, call `jutils_read` with these arguments in a project containing `build.log`.
 
 ```json
 {"reads":[["rg","-n","-m","3","^error:","build.log"],["tail","-n","8","build.log"]]}

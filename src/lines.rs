@@ -1366,6 +1366,22 @@ impl Lines {
         texts.is_none_or(|texts| fold && !data.is_ascii() || texts.is_match(data))
     }
 
+    /// An inverted search often rejects many lines by their first few bytes.
+    /// The caller checked the chunk for valid text already. Try the table
+    /// directly before finding literals and validating each line again.
+    pub(crate) fn find_inverted(&self, data: &[u8]) -> Option<usize> {
+        if !self.only_ascii && !self.parted {
+            let prefix = &data[..data.len().min(16)];
+            // The end of the probe is not necessarily the end of a line.
+            if let Some(hit) = self.scan(prefix)
+                && hit < prefix.len()
+            {
+                return Some(hit);
+            }
+        }
+        self.find(data)
+    }
+
     /// A place inside or at the end of the first matching line. `data` starts with a line.
     pub(crate) fn find(&self, data: &[u8]) -> Option<usize> {
         let mut at = 0;
@@ -1453,6 +1469,21 @@ impl Lines {
             }
             let open = data.last().is_some_and(|&b| b != b'\n');
             return (open && self.end[usize::from(state)]).then_some(data.len());
+        }
+    }
+}
+
+#[test]
+fn inverted_prefix_probe_respects_real_line_boundaries() {
+    let pattern = "^(info|warning):|done$";
+    let lines = Lines::like_grep(&[pattern], Syntax::Extended, false, Bounds::Open, false).unwrap();
+    assert!(!lines.only_ascii && !lines.parted);
+    // At 12 leading bytes, "done" ends exactly at the probe boundary.
+    for suffix in ["", "\n", "X", "X\nwarning: next", "\ninfo: ok", "東京"] {
+        for n in 0..=18 {
+            let rows = format!("{}done{suffix}", "x".repeat(n));
+            let data = rows.as_bytes();
+            assert_eq!(lines.find_inverted(data), lines.find(data), "{rows:?}");
         }
     }
 }

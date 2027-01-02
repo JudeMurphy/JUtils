@@ -895,7 +895,12 @@ pub(crate) fn cut_bytes(options: &[&str], input: &[u8], out: &mut impl Write) ->
     if let Some(range) = columns(options) {
         return Some(slice(range, input, out).map(|_| 0));
     }
-    cut_input(options, input, out)
+    if crate::SESSION && input.len() > MAX_TEXT as usize {
+        // Preserve the streaming worker's limit on a single record.
+        return cut_input(options, input, out);
+    }
+    let (sep, field) = field_spec(options)?;
+    Some(cut_fields(input, sep, field, out).map(|_| 0))
 }
 
 fn field_spec(options: &[&str]) -> Option<(u8, usize)> {
@@ -964,7 +969,7 @@ pub(crate) fn cut_text(options: &[&str], text: &str, out: &mut impl Write) -> Ou
     let range = match options {
         ["-c", range] => range,
         [arg] if arg.starts_with("-c") => &arg[2..],
-        _ => return cut_input(options, text.as_bytes(), out),
+        _ => return cut_bytes(options, text.as_bytes(), out),
     };
     let range = places(range)?;
     if text.is_ascii() {
@@ -1019,34 +1024,38 @@ fn slice(
 }
 
 fn column(line: &[u8], sep: u8, field: usize) -> Option<&[u8]> {
-    let mut delimiters = memchr_iter(sep, line).peekable();
-    delimiters.peek()?;
-    let start = if field == 1 {
-        0
-    } else {
-        delimiters.nth(field - 2).map_or(line.len(), |i| i + 1)
-    };
-    let end = delimiters.next().unwrap_or(line.len());
-    Some(&line[start..end])
+    let first = memchr(sep, line)?;
+    if field == 1 {
+        return Some(&line[..first]);
+    }
+    let mut rest = &line[first + 1..];
+    for _ in 2..field {
+        let Some(i) = memchr(sep, rest) else {
+            return Some(&[]);
+        };
+        rest = &rest[i + 1..];
+    }
+    Some(&rest[..memchr(sep, rest).unwrap_or(rest.len())])
 }
 
 fn cut(input: impl Read, sep: u8, field: usize, out: &mut impl Write) -> io::Result<u8> {
-    chunks(input, |buf| {
-        if memchr(sep, buf).is_none() {
-            return out.write_all(buf);
-        }
-        for row in split(buf) {
-            let line = body(row);
-            let Some(value) = column(line, sep, field) else {
-                out.write_all(row)?;
-                continue;
-            };
-            out.write_all(value)?;
-            out.write_all(b"\n")?;
-        }
-        Ok(())
-    })?;
+    chunks(input, |buf| cut_fields(buf, sep, field, out))?;
     Ok(0)
+}
+
+fn cut_fields(buf: &[u8], sep: u8, field: usize, out: &mut impl Write) -> io::Result<()> {
+    if memchr(sep, buf).is_none() {
+        return out.write_all(buf);
+    }
+    for row in split(buf) {
+        let Some(value) = column(body(row), sep, field) else {
+            out.write_all(row)?;
+            continue;
+        };
+        out.write_all(value)?;
+        out.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 // Use the same bounded counter for split and grouped flags. Only normalize
@@ -2742,6 +2751,15 @@ mod tests {
         }
 
         let row = "x".repeat(128 * 1024 + 1);
+        let fields = format!("{row}:value");
+        let mut out = Check(&fields.as_bytes()[..row.len()], Vec::new());
+        assert_eq!(
+            cut_text(&["-d:", "-f1"], &fields, &mut out)
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(out.1, format!("{row}\n").as_bytes());
         let mut out = Check(&row.as_bytes()[..200], Vec::new());
         assert_eq!(cut_text(&["-c1-200"], &row, &mut out).unwrap().unwrap(), 0);
         assert_eq!(out.1, format!("{}\n", &row[..200]).as_bytes());

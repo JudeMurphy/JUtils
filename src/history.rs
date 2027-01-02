@@ -928,7 +928,13 @@ impl Variables {
                 || key.starts_with(b"GIT_AUTHOR_")
                 || key.starts_with(b"GIT_COMMITTER_")
         };
-        self.0.iter().all(|(key, _)| known(key))
+        self.0.iter().all(|(key, value)| {
+            known(key)
+                || !crate::SESSION
+                    && !crate::EMBEDDED
+                    && key == "GIT_CONFIG_NOSYSTEM"
+                    && value == "1"
+        })
     }
 }
 
@@ -1011,7 +1017,12 @@ impl Repository {
             return None;
         }
         let home = Path::new(vars.get("HOME").filter(|home| !home.is_empty())?);
+        // Validate the executable even when Git skips the system config.
+        // System attributes still apply independently of this setting.
         let mut files = system(program, vars)?;
+        if vars.get("GIT_CONFIG_NOSYSTEM") == Some(OsStr::new("1")) {
+            files.clear();
+        }
         match vars.get("GIT_CONFIG_GLOBAL") {
             Some(file) => files.push(file.into()),
             None => {
@@ -1952,4 +1963,42 @@ fn a_pack_is_opened_once() {
     assert_eq!(objects.read(&ids[0]).unwrap().0, COMMIT);
     fs::remove_dir_all(folder).unwrap();
     assert_eq!(objects.read(&ids[1]).unwrap().0, COMMIT);
+}
+
+#[test]
+fn no_system_config_still_checks_git_and_the_other_config_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for folder in [".git/objects", ".git/refs", "Cellar/git/2.0/bin", "etc"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let program = home.join("Cellar/git/2.0/bin/git");
+    fs::write(&program, "").unwrap();
+    fs::write(home.join("git"), "").unwrap();
+    fs::write(home.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let unsupported = "[include]\npath = other\n";
+    fs::write(home.join("etc/gitconfig"), unsupported).unwrap();
+    let mut vars = Variables(vec![("HOME".into(), home.into())]);
+    assert!(Repository::open(home, &program, &vars, true).is_none());
+    for value in ["", "0", "true", "01", "yes", "bad"] {
+        vars.0.push(("GIT_CONFIG_NOSYSTEM".into(), value.into()));
+        assert!(!vars.usual());
+        vars.0.pop();
+    }
+    vars.0.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+    if crate::SESSION || crate::EMBEDDED {
+        assert!(!vars.usual());
+        return;
+    }
+    assert!(vars.usual());
+    assert!(Repository::open(home, &program, &vars, true).is_some());
+    assert!(Repository::open(home, &home.join("git"), &vars, true).is_none());
+    for path in [".gitconfig", ".git/config"] {
+        fs::write(home.join(path), unsupported).unwrap();
+        assert!(Repository::open(home, &program, &vars, true).is_none());
+        fs::remove_file(home.join(path)).unwrap();
+    }
+    vars.0
+        .push(("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()));
+    assert!(!vars.usual());
 }

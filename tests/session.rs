@@ -747,7 +747,9 @@ fn the_skill_names_the_tools_that_the_server_offers() {
             env!("CARGO_PKG_VERSION")
         );
         let instructions = hello["result"]["instructions"].as_str().unwrap();
-        assert!(instructions.contains("JBash") && instructions.contains("JTerm"));
+        for hint in ["JBash", "jutils git ls-files", "JTerm jterm-jobs", "done event"] {
+            assert!(instructions.contains(hint), "missing guidance for {hint}");
+        }
         assert!(instructions.contains("separate approval"));
         c.write(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         let list = c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));

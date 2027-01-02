@@ -2,10 +2,12 @@
 name: jutils
 description: Fast file search, reads, Git state, test runs and symbol lookup on macOS. Use it before grep, rg, cat, sed, find, git status, diff or log, before piping a test run into tail, and for several edits at once. Also use it when asked to install, set up, update, check or remove JUtils, JBash or JTerm, in any wording.
 metadata:
-  version: "1.0.1"
+  version: "1.0.2"
 ---
 
 # JUtils
+
+To list tracked Rust files from the repository root, run `jutils git ls-files '*.rs'` as a separately approved command. Keep the pattern quoted. Use `jutils_read` over MCP to inspect the files you select.
 
 **Ask for everything you already know you need in one call.** A call costs an agent far more than the reading in it.
 

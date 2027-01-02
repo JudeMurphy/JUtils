@@ -2,7 +2,9 @@
 
 Run commands from the repository root unless a section says otherwise.
 
-## JUtils 1.0.1
+## JUtils 1.0.2
+
+To list tracked Rust files from the repository root, run `jutils git ls-files '*.rs'` as a separately approved command. Keep the pattern quoted. Use `jutils_read` over MCP to inspect the files you select.
 
 Use `jutils grep -nE -m 3 '^error:' build.log` to print the first three matching lines with their line numbers. Each matching line counts once. Unsupported combinations use the system tool. For a saved log over MCP use the [worker example](worker.md#build-logs-over-mcp). MCP reads use their own argument forms and limits.
 

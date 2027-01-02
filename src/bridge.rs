@@ -91,15 +91,7 @@ fn large_reads(reply: &serde_json::Value) -> Option<Vec<u8>> {
             Some(value) => ("out", value.as_str()?),
             None => ("out_hex", row.get("out_hex")?.as_str()?),
         };
-        // Short strings and escape-heavy data are faster with serde_json.
-        // This sample affects only the choice of encoder, never correctness.
-        if text.len() < 512
-            || text.as_bytes()[..256]
-                .iter()
-                .filter(|&&b| b < 32 || matches!(b, b'"' | b'\\'))
-                .count()
-                >= 32
-        {
+        if text.len() < 512 {
             return None;
         }
         Some((key, text, status))
@@ -129,8 +121,71 @@ fn large_reads(reply: &serde_json::Value) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-// Same escape scan as JTerm's job writer. The formatter still decides how
-// each control character, quote or backslash is represented on the wire.
+// Keep this short-escape encoder in sync with JTerm Tools/Jobs.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn dense_prefix(frame: &mut Vec<u8>, bytes: &[u8]) -> usize {
+    use std::arch::aarch64::*;
+    // Each bit selects the backslash before the corresponding byte.
+    static SHUFFLE: [[u8; 16]; 256] = {
+        let mut table = [[0; 16]; 256];
+        let mut mask = 0;
+        while mask < 256 {
+            let mut n = 0;
+            let mut i = 0;
+            while i < 8 {
+                if mask >> i & 1 != 0 {
+                    table[mask][n] = 2 * i;
+                    n += 1;
+                }
+                table[mask][n] = 2 * i + 1;
+                n += 1;
+                i += 1;
+            }
+            mask += 1;
+        }
+        table
+    };
+    let mut used = 0;
+    // Each half block emits 8..16 bytes. A full-width store always fits
+    // in the worst-case space for the remaining input.
+    // Allow for wider IDs and offsets on later frames in the same buffer.
+    frame.reserve((bytes.len() * 2).saturating_add(128usize.saturating_sub(frame.len())));
+    let mut end = frame.len();
+    // SAFETY: NEON is standard on Apple Silicon. Each load has 16 valid
+    // bytes and both shuffle indices are eight-bit masks. The stores
+    // initialize every byte through end before updating the Vec length.
+    unsafe {
+        let weights = vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        let codes = vld1q_u8(b"\0\0\0\0\0\0\0\0btn\0fr\0\0".as_ptr());
+        let slash = vdupq_n_u8(b'\\');
+        for block in bytes.chunks_exact(16) {
+            let v = vld1q_u8(block.as_ptr());
+            let control = vcltq_u8(v, vdupq_n_u8(32));
+            let mapped = vbslq_u8(control, vqtbl1q_u8(codes, v), v);
+            // Leave six-byte escapes to the general path.
+            if vminvq_u8(mapped) == 0 {
+                break;
+            }
+            let special = vorrq_u8(
+                control,
+                vorrq_u8(vceqq_u8(v, slash), vceqq_u8(v, vdupq_n_u8(b'"'))),
+            );
+            let bits = vandq_u8(special, weights);
+            for (mask, pairs) in [
+                (vaddv_u8(vget_low_u8(bits)), vzip1q_u8(slash, mapped)),
+                (vaddv_u8(vget_high_u8(bits)), vzip2q_u8(slash, mapped)),
+            ] {
+                let indices = vld1q_u8(SHUFFLE[mask as usize].as_ptr());
+                vst1q_u8(frame.as_mut_ptr().add(end), vqtbl1q_u8(pairs, indices));
+                end += 8 + mask.count_ones() as usize;
+            }
+            used += 16;
+        }
+        frame.set_len(end);
+    }
+    used
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn quoted(frame: &mut Vec<u8>, text: &str) -> std::io::Result<()> {
     if text.len() >= 16 {
@@ -138,8 +193,18 @@ fn quoted(frame: &mut Vec<u8>, text: &str) -> std::io::Result<()> {
         use std::arch::aarch64::*;
         frame.push(b'"');
         let bytes = text.as_bytes();
-        let mut start = 0;
-        for i in (0..bytes.len()).step_by(16) {
+        let mut start = if bytes
+            .iter()
+            .take(32)
+            .filter(|&&b| b < 32 || matches!(b, b'"' | b'\\'))
+            .count()
+            >= 5
+        {
+            dense_prefix(frame, bytes)
+        } else {
+            0
+        };
+        for i in (start..bytes.len()).step_by(16) {
             // Overlap the final block and ignore escapes already emitted.
             let base = i.min(bytes.len() - 16);
             let block = &bytes[base..];
@@ -163,7 +228,20 @@ fn quoted(frame: &mut Vec<u8>, text: &str) -> std::io::Result<()> {
                 if at < start {
                     continue;
                 }
-                frame.extend_from_slice(&bytes[start..at]);
+                if at != start {
+                    if at - start < 16 && start <= bytes.len() - 16 {
+                        let end = frame.len() + (at - start);
+                        frame.extend_from_slice(&bytes[start..start + 16]);
+                        frame.truncate(end);
+                    } else {
+                        frame.extend_from_slice(&bytes[start..at]);
+                    }
+                }
+                if bytes[at] == 0 {
+                    frame.extend_from_slice(br"\u0000");
+                    start = at + 1;
+                    continue;
+                }
                 let escape = match bytes[at] {
                     b'"' => CharEscape::Quote,
                     b'\\' => CharEscape::ReverseSolidus,
@@ -211,6 +289,27 @@ mod tests {
 
     #[test]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn dense_replies_match_serde_json() {
+        for mask in 0..256 {
+            let mut text = "\n".repeat(512);
+            for i in 0..32 {
+                text.push(if mask & (1 << (i % 8)) == 0 {
+                    'x'
+                } else {
+                    ['\n', '"', '\\', '\r', '\t', '\x08', '\x0c'][i % 7]
+                });
+            }
+            text.push_str("東京\0tail\x01\n");
+            let reply = json!({"id":42,"results":[{"out":text,"status":0}]});
+            assert_eq!(
+                large_reads(&reply).unwrap(),
+                serde_json::to_vec(&reply).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn large_read_frames_match_serde_json() {
         for tail in 0..16 {
             let mut text = "x".repeat(512 + tail);
@@ -235,10 +334,8 @@ mod tests {
                 );
             }
         }
-        for text in ["x".repeat(511), "\n".repeat(900)] {
-            let reply = json!({"id":null,"results":[{"out":text,"status":0}]});
-            assert!(large_reads(&reply).is_none());
-        }
+        let reply = json!({"id":null,"results":[{"out":"x".repeat(511),"status":0}]});
+        assert!(large_reads(&reply).is_none());
     }
 
     #[test]

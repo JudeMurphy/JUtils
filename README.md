@@ -8,11 +8,11 @@ Every Mac comes with small commands for searching, reading and counting files, s
 
 [Try it](#try-it) · [Install](#install) · [Connect your AI agent](#connect-your-ai-agent) · [All benchmarks](bench/results.md)
 
-## What’s new in 1.0.1
+## What’s new in 1.0.2
 
-Find the first three numbered compiler errors with `jutils grep -nE -m 3 '^error:' build.log`. For supported single files, scanning stops after the requested match. On an Apple M4, finding three diagnostics in a 160,000-line log took 2.93 ms, down from 19.21 ms across 32 alternating pairs. Native grep still led when the first line matched.
+JUtils now streams large files during supported literal directory searches. On an Apple M4, searching a source tree containing a 64 MiB log used 4.94 MB of peak resident memory, down from 72.45 MB before this change. Long lines and large results can still use substantial memory.
 
-Check `jutils --version` and `jutils-agent --version`. The [read-only MCP server](docs/worker.md#codex-and-claude-code) is shared with JBash and JTerm. It reports its version during initialization.
+Check `jutils --version` and `jutils-agent --version`. The [read-only MCP server](docs/worker.md#codex-and-claude-code) is shared with JBash and JTerm. Check `serverInfo.version` for `1.0.2` during initialization.
 
 ## Why use it?
 

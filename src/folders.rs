@@ -1028,13 +1028,55 @@ impl<'a> Search<'a> {
         let rows = if let Some(rows) = &known {
             &rows[..]
         } else {
-            let turn = self.turns.take();
+            let mut turn = self.turns.take();
             let mut file = folder.file(name)?;
             if self.is_target(&file)? {
                 return Some(());
             }
             let stamp = held.and_then(|held| held.stamp(&path, &file));
-            let size = read(&mut file, buffer)?;
+            let (mut size, more) = first_piece(&mut file, buffer)?;
+            if let Some(meta) = more {
+                if held.is_none()
+                    && meta.len() >= crate::regions::MIN
+                    && meta.is_file()
+                    && !self.ask.invert
+                    && !self.ask.list
+                    && !self.ask.only
+                    && self.match_limit == usize::MAX
+                    && self.before() + self.after() == 0
+                    && let Some(matcher @ Matcher::Text(finder, _)) = &self.judge.as_ref()?.matcher
+                    && (!self.ask.count || finder.needle().len() > 1)
+                    && !buffer.starts_with(b"\xff\xfe")
+                    && !buffer.starts_with(b"\xfe\xff")
+                {
+                    // File opens take turns under load. Don't hold a turn through a long scan.
+                    drop(turn.take());
+                    let shown = [&folder.shown[..], name.to_bytes()].concat();
+                    let name = self.names.then_some(shown.as_slice());
+                    let mut input = (&buffer[..size]).chain((&file).take(meta.len() - size as u64));
+                    if let Some(text) = stream_lines(
+                        &mut input,
+                        matcher,
+                        name,
+                        self.ask.number,
+                        self.ask.count,
+                        &self.wide,
+                    )? {
+                        if input.get_ref().1.limit() != 0 || !crate::diff::unchanged(&file, &meta) {
+                            return None;
+                        }
+                        self.turns.note(meta.len() as usize);
+                        self.spend(meta.len() as usize)?;
+                        if !text.is_empty() {
+                            self.keep(folder.root, shown, text, found)?;
+                        }
+                        return Some(());
+                    }
+                    // Reuse the binary warning and original read limits on a late NUL.
+                    file.seek(std::io::SeekFrom::Start(size as u64)).ok()?;
+                }
+                size = read_rest(&mut file, buffer, size)?;
+            }
             #[cfg(test)]
             meanwhile(held, &path);
             drop(file);
@@ -1327,9 +1369,81 @@ fn has_long_row(rows: &[u8]) -> bool {
     false
 }
 
+/// Stream complete lines for unbounded literal searches without context.
+/// Discard tentative output on a late NUL and let the buffered reader decide.
+fn stream_lines(
+    input: impl Read,
+    matcher: &Matcher,
+    name: Option<&[u8]>,
+    numbered: bool,
+    count: bool,
+    wide: &AtomicBool,
+) -> Option<Option<Vec<u8>>> {
+    let mut long = false;
+    let mut hits = 0;
+    let mut out = Output {
+        text: Vec::new(),
+        numbered,
+        before: 0,
+        after: 0,
+    };
+    let mut first = true;
+    let mut before = 0;
+    let valid = crate::records::scan_chunks(input, false, |mut rows| {
+        if first {
+            first = false;
+            rows = rows.strip_prefix(b"\xef\xbb\xbf").unwrap_or(rows);
+        }
+        if memchr(0, rows).is_some() {
+            return Ok(false);
+        }
+        long |= has_long_row(rows);
+        if count {
+            hits += crate::named::count(|rows| matcher.find(rows), rows, false);
+            return Ok(true);
+        }
+        let chosen = choose(&|rows| matcher.find(rows), rows, false, usize::MAX);
+        out.file_after(name, rows, &chosen, before);
+        if numbered {
+            before += crate::files::vector::newlines(rows) as usize;
+        }
+        Ok(out.text.len() <= TOTAL_LIMIT)
+    })
+    .ok()?;
+    if valid && long {
+        wide.store(true, Ordering::Relaxed);
+    }
+    if hits > 0 {
+        writeln!(out.text, "{hits}").ok()?;
+    }
+    Some(valid.then_some(out.text))
+}
+
+fn first_piece(
+    file: &mut File,
+    buffer: &mut Vec<u8>,
+) -> Option<(usize, Option<std::fs::Metadata>)> {
+    if buffer.len() < PIECE {
+        buffer.resize(PIECE, 0);
+    }
+    let size = file.read(&mut buffer[..PIECE]).ok()?;
+    if size < PIECE || memchr(0, &buffer[..size]).is_some() {
+        return Some((size, None));
+    }
+    let meta = file.metadata().ok()?;
+    (meta.len() <= FILE_LIMIT as u64).then_some((size, Some(meta)))
+}
+
 /// Reads a file, or its start with the first NUL. ripgrep does not go on behind that either.
 fn read(file: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
-    let mut size = 0;
+    let (size, more) = first_piece(file, buffer)?;
+    if more.is_none() {
+        return Some(size);
+    }
+    read_rest(file, buffer, size)
+}
+
+fn read_rest(file: &mut File, buffer: &mut Vec<u8>, mut size: usize) -> Option<usize> {
     loop {
         let most = (4 * size).clamp(PIECE, FILE_LIMIT + 1);
         if buffer.len() < most {
@@ -1342,7 +1456,7 @@ fn read(file: &mut File, buffer: &mut Vec<u8>) -> Option<usize> {
         if size < most || nul {
             return Some(size);
         }
-        if size > FILE_LIMIT || size == PIECE && file.metadata().ok()?.len() > FILE_LIMIT as u64 {
+        if size > FILE_LIMIT {
             return None;
         }
     }
@@ -2181,4 +2295,27 @@ fn a_crash_of_one_thread_ends_the_search() {
     assert!(crate::crowd::tests::crashes(move || {
         let _ = run(&["-n", "fn", &path], true, None, &mut Vec::new());
     }));
+}
+
+#[test]
+fn streamed_literal_keeps_numbers_across_pieces_and_retries_binary() {
+    let matcher = Matcher::Text(memchr::memmem::Finder::new(b"needle"), false);
+    let wide = AtomicBool::new(false);
+    let mut data = b"\xef\xbb\xbfneedle\nother\n".to_vec();
+    data.resize(PIECE - 2, b'x');
+    data.extend_from_slice(b"needle\n");
+    data.extend(b"line\n".repeat(65536));
+    data.extend_from_slice(b"needle");
+    let scan = |data: &[u8], count| {
+        let input = (&data[..PIECE]).chain(&data[PIECE..]);
+        stream_lines(input, &matcher, Some(b"log"), true, count, &wide).unwrap()
+    };
+    let mut expected = b"log:1:needle\nlog:3:".to_vec();
+    expected.extend_from_slice(&data[16..PIECE + 4]);
+    expected.extend_from_slice(b"\nlog:65540:needle\n");
+    assert_eq!(scan(&data, false).unwrap(), expected);
+    assert_eq!(scan(&data, true).unwrap(), b"3\n");
+    data.push(0);
+    assert!(scan(&data, false).is_none());
+    assert!(scan(&data, true).is_none());
 }

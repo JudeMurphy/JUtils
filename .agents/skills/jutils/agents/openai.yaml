@@ -1,4 +1,4 @@
 interface:
-  display_name: "JUtils 1.0.1"
+  display_name: "JUtils 1.0.2"
   short_description: "Trace related symbols and batch read-only project queries"
   default_prompt: "Use $jutils to trace these functions together and identify which tests cover their callers."

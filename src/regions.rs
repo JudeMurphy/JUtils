@@ -12,6 +12,8 @@ use std::{
 pub(crate) const MIN: u64 = 2 << 20;
 // The longest record, with its newline, that checked text may contain.
 const RECORD: usize = 32 << 20;
+/// Read ahead for a line crossing the region boundary.
+const TAIL: usize = 4096;
 // Results kept private while a later line can still turn out to be unsafe.
 pub(crate) const STAGED: usize = 16 << 20;
 
@@ -20,7 +22,14 @@ pub(crate) type Check<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 /// Two totals added up over all regions, such as matches and words.
 pub(crate) type Totals = [u64; 2];
 
+#[derive(Clone, Copy, Default)]
+struct Prefix {
+    regions: usize,
+    lines: u64,
+}
+
 struct Region {
+    lines: u64,
     totals: Totals,
     bytes: Vec<u8>,
 }
@@ -46,7 +55,10 @@ fn rows<'a>(
 ) -> Option<&'a [u8]> {
     let from = at.saturating_sub(1);
     let mut len = (end - from) as usize;
-    fill(file, buf, 0, from, len)?;
+    // Most records finish within 4 KiB. Read that suffix along with
+    // the region, but only look for its first line start inside the region.
+    let extra = (size - end).min(TAIL as u64) as usize;
+    fill(file, buf, 0, from, len + extra)?;
     let start = if at == 0 {
         0
     } else {
@@ -56,10 +68,12 @@ fn rows<'a>(
             _ => return Some(&[]),
         }
     };
-    let mut step = 4096;
+    let mut step = TAIL;
     while buf[len - 1] != b'\n' && from + (len as u64) < size {
         let n = step.min((size - from) as usize - len);
-        fill(file, buf, len, from + len as u64, n)?;
+        if step != TAIL {
+            fill(file, buf, len, from + len as u64, n)?;
+        }
         if let Some(i) = memchr(b'\n', &buf[len..len + n]) {
             len += i + 1;
             break;
@@ -98,66 +112,65 @@ pub(crate) fn run(
     work: impl Fn(&[u8], u64, &mut Vec<u8>) -> Totals + Sync,
     out: &mut impl Write,
 ) -> Option<io::Result<Totals>> {
-    if check.is_none() {
-        return stream(file, meta.len(), numbered, &work, out);
-    }
-    let mut staged = Vec::new();
-    let mut size = 0;
-    let mut dense = false;
-    let mut totals = [0; 2];
-    let done = pass(file, meta.len(), check, numbered, &work, |region| {
-        add(&mut totals, region.totals);
-        size += region.bytes.len();
-        dense = size > STAGED;
-        if !region.bytes.is_empty() {
-            staged.push(region.bytes);
-        }
-        Ok((!dense).then(Vec::new))
-    });
-    match done {
-        Some(Err(e)) => return Some(Err(e)),
-        Some(Ok(())) if crate::diff::unchanged(file, meta) => {
-            for bytes in staged {
-                if let Err(e) = out.write_all(&bytes) {
-                    return Some(Err(e));
-                }
-            }
-            return Some(Ok(totals));
-        }
-        // Too much to hold back. Check the complete file first, then stream it.
-        _ if dense => (),
-        _ => return None,
-    }
-    drop(staged);
-    pass(
-        file,
-        meta.len(),
-        check,
-        false,
-        &|_: &[u8], _, _: &mut Vec<u8>| [0; 2],
-        |region| Ok(Some(region.bytes)),
-    )?
-    .ok()?;
-    if !crate::diff::unchanged(file, meta) {
-        return None;
-    }
-    stream(file, meta.len(), numbered, &work, out)
-}
-
-fn stream(
-    file: &File,
-    size: u64,
-    numbered: bool,
-    work: &(impl Fn(&[u8], u64, &mut Vec<u8>) -> Totals + Sync),
-    out: &mut impl Write,
-) -> Option<io::Result<Totals>> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let mut prefix = Prefix::default();
     let mut totals = [0; 2];
     let mut written = false;
-    let done = pass(file, size, None, numbered, work, |region| {
+    if check.is_some() {
+        let mut staged = Vec::new();
+        let mut room = STAGED;
+        // When the budget runs out, finish checking the same pass. A worker
+        // that misses this hint only computes a result we will discard.
+        let dense = AtomicBool::new(false);
+        let stage = |rows: &[u8], before, bytes: &mut Vec<u8>| {
+            if dense.load(Relaxed) {
+                [0; 2]
+            } else {
+                work(rows, before, bytes)
+            }
+        };
+        pass(
+            file,
+            meta.len(),
+            check,
+            numbered,
+            prefix,
+            &stage,
+            |region| {
+                if dense.load(Relaxed) || region.bytes.len() > room {
+                    dense.store(true, Relaxed);
+                    return Ok(region.bytes);
+                }
+                prefix.regions += 1;
+                prefix.lines += region.lines;
+                add(&mut totals, region.totals);
+                room -= region.bytes.len();
+                if !region.bytes.is_empty() {
+                    staged.push(region.bytes);
+                }
+                Ok(Vec::new())
+            },
+        )?
+        .ok()?;
+        if !crate::diff::unchanged(file, meta) {
+            return None;
+        }
+        written = !staged.is_empty();
+        for bytes in staged {
+            if let Err(e) = out.write_all(&bytes) {
+                return Some(Err(e));
+            }
+        }
+        if !dense.into_inner() {
+            return Some(Ok(totals));
+        }
+    }
+    // Preserve the original region boundaries and line numbers on resumption.
+    let done = pass(file, meta.len(), None, numbered, prefix, &work, |region| {
         add(&mut totals, region.totals);
         written |= !region.bytes.is_empty();
         out.write_all(&region.bytes)?;
-        Ok(Some(region.bytes))
+        Ok(region.bytes)
     });
     match done {
         None if written => Some(Err(io::Error::other("file changed while reading"))),
@@ -175,8 +188,9 @@ fn pass(
     size: u64,
     check: Option<Check>,
     numbered: bool,
+    prefix: Prefix,
     work: &(impl Fn(&[u8], u64, &mut Vec<u8>) -> Totals + Sync),
-    mut emit: impl FnMut(Region) -> io::Result<Option<Vec<u8>>>,
+    mut emit: impl FnMut(Region) -> io::Result<Vec<u8>>,
 ) -> Option<io::Result<()>> {
     #[derive(Default)]
     struct Count {
@@ -194,30 +208,36 @@ fn pass(
             let _ = counts.lock().map(|mut counts| counts.failed = true);
             counted.notify_all();
         });
-        let at = i as u64 * span;
+        let at = (prefix.regions + i) as u64 * span;
         let data = rows(file, buf, at, (at + span).min(size), size, check.is_some())
             .filter(|data| check.is_none_or(|valid| valid(data)));
         let mut before = 0;
+        let mut lines = 0;
         if numbered {
             // Regions are claimed in order, so the earlier ones are counted soon.
-            let own = data.map_or(0, |data| memchr_iter(b'\n', data).count() as u64);
+            lines = data.map_or(0, |data| memchr_iter(b'\n', data).count() as u64);
             let mut counts = counted
                 .wait_while(counts.lock().unwrap(), |c| c.regions < i && !c.failed)
                 .unwrap();
-            before = counts.lines;
-            counts.lines += own;
+            before = prefix.lines + counts.lines;
+            counts.lines += lines;
             counts.regions += 1;
             counts.failed |= data.is_none();
             counted.notify_all();
         }
         let mut bytes = spare.lock().unwrap().pop().unwrap_or_default();
         let totals = work(data?, before, &mut bytes);
-        Some(Region { totals, bytes })
+        Some(Region {
+            totals,
+            bytes,
+            lines,
+        })
     };
-    ordered(count, Vec::new, region, |result| {
-        let Some(mut bytes) = emit(result)? else {
-            return Ok(false);
-        };
+    // Noninitial regions also read the preceding byte. Reserve it even if
+    // a worker starts at zero, so its second region need not grow the buffer.
+    let buffer = || Vec::with_capacity(span as usize + 1 + TAIL);
+    ordered(count - prefix.regions, buffer, region, |result| {
+        let mut bytes = emit(result)?;
         bytes.clear();
         spare.lock().unwrap().push(bytes);
         Ok(true)
@@ -321,6 +341,29 @@ pub(crate) fn ordered<S, T: Send>(
 }
 
 #[test]
+fn read_ahead_belongs_only_to_the_line_crossing_a_split() {
+    let file = tempfile::tempfile().unwrap();
+    let span = 8192;
+    for tail in [0, 1, TAIL - 1, TAIL, TAIL + 1, 3 * TAIL, 3 * TAIL + 1] {
+        let mut text = vec![b'x'; span + tail - 1];
+        text.extend_from_slice(b"\nnext\n\nlast");
+        file.write_all_at(&text, 0).unwrap();
+        let size = text.len() as u64;
+        let mut buf = Vec::new();
+        let mut actual = Vec::new();
+        for at in (0..text.len()).step_by(span) {
+            let end = (at + span).min(text.len());
+            let got = rows(&file, &mut buf, at as u64, end as u64, size, true).unwrap();
+            if at == 0 {
+                assert_eq!(got.len(), span + tail);
+            }
+            actual.extend_from_slice(got);
+        }
+        assert_eq!(actual, text);
+    }
+}
+
+#[test]
 fn a_crash_while_reading_regions_ends_the_others() {
     use crate::crowd::tests::crashes;
     let items = |maker: bool| {
@@ -364,4 +407,39 @@ fn a_crash_while_reading_regions_ends_the_others() {
         );
     };
     assert!(crashes(items(true)) && crashes(items(false)) && crashes(numbered));
+}
+
+#[test]
+fn dense_results_validate_once_and_resume_numbering_after_the_prefix() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let file = tempfile::tempfile().unwrap();
+    let rows = b"abc\n".repeat((STAGED + (2 << 20) + 100) / 4);
+    file.write_all_at(&rows, 0).unwrap();
+    let meta = file.metadata().unwrap();
+    let checked = AtomicUsize::new(0);
+    let check = |part: &[u8]| {
+        checked.fetch_add(part.len(), Relaxed);
+        !part.contains(&0)
+    };
+    let work = |part: &[u8], before: u64, bytes: &mut Vec<u8>| {
+        for i in 0..part.len() / 4 {
+            bytes.extend_from_slice(&((before as u32) + i as u32).to_le_bytes());
+        }
+        [part.len() as u64, 1]
+    };
+    let mut out = Vec::new();
+    let totals = run(&file, &meta, Some(&check), true, work, &mut out)
+        .unwrap()
+        .unwrap();
+    assert_eq!(checked.load(Relaxed), rows.len());
+    assert_eq!(totals[0], rows.len() as u64);
+    assert_eq!(out.len(), rows.len());
+    for (i, bytes) in out.chunks_exact(4).enumerate() {
+        assert_eq!(bytes, (i as u32).to_le_bytes());
+    }
+    file.write_all_at(&[0], meta.len() - 2).unwrap();
+    let meta = file.metadata().unwrap();
+    out.clear();
+    assert!(run(&file, &meta, Some(&check), true, work, &mut out).is_none());
+    assert!(out.is_empty());
 }

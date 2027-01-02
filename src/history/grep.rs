@@ -269,17 +269,18 @@ impl<'a> Find<'a> {
         Some(Self::Lines(matcher, OnceLock::new()))
     }
 
-    /// Start and end of the first lines with a hit. None when only Git knows them.
-    fn lines(
+    /// Count and, when needed, byte ranges of matching lines. None delegates to Git.
+    fn select(
         &self,
         rows: &[u8],
         limit: usize,
         ask: &Ask,
         utf8: bool,
-    ) -> Option<Vec<(usize, usize)>> {
+    ) -> Option<(usize, Vec<(usize, usize)>)> {
         // Where the matches in such lines are only Git knows. With a limit nobody asks for that.
-        let sure =
-            |chosen: Vec<_>| (!ask.only || limit == 1 || chosen.is_empty()).then_some(chosen);
+        let sure = |chosen: Vec<_>| {
+            (!ask.only || limit == 1 || chosen.is_empty()).then_some((chosen.len(), chosen))
+        };
         let (matcher, exact) = match self {
             Self::Text(matcher, alike) => {
                 let there = |(sign, _): &(&str, _)| memmem::find(rows, sign.as_bytes()).is_some();
@@ -294,7 +295,7 @@ impl<'a> Find<'a> {
         };
         if let Some(exact) = exact {
             if matcher.absent(rows) {
-                return Some(Vec::new());
+                return Some((0, Vec::new()));
             }
             if memchr(0, rows).is_some() || utf8 && std::str::from_utf8(rows).is_err() {
                 let extended = ask.syntax == Syntax::Extended;
@@ -306,8 +307,13 @@ impl<'a> Find<'a> {
                 return sure(each(rows, limit, hit));
             }
         }
-        let chosen = choose(&|rows| matcher.find(rows), rows, false, limit);
-        (!matcher.failed()).then_some(chosen)
+        let find = |rows: &[u8]| matcher.find(rows);
+        if ask.show == Show::Counts {
+            let n = crate::named::count(find, rows, false);
+            return (!matcher.failed()).then_some((n, Vec::new()));
+        }
+        let chosen = choose(&find, rows, false, limit);
+        (!matcher.failed()).then_some((chosen.len(), chosen))
     }
 }
 
@@ -623,16 +629,16 @@ impl Search<'_> {
             Show::Counts => usize::MAX,
             _ => 1,
         };
-        let chosen = self.find.lines(rows, limit, ask, self.utf8)?;
-        if chosen.is_empty() {
+        let (count, chosen) = self.find.select(rows, limit, ask, self.utf8)?;
+        if count == 0 {
             return Some(None);
         }
         let name = self.name(row);
         match ask.show {
             Show::Nothing => {}
             Show::Names => writeln!(text, "{name}").ok()?,
-            Show::Counts if ask.names => writeln!(text, "{name}:{}", chosen.len()).ok()?,
-            Show::Counts => writeln!(text, "{}", chosen.len()).ok()?,
+            Show::Counts if ask.names => writeln!(text, "{name}:{count}").ok()?,
+            Show::Counts => writeln!(text, "{count}").ok()?,
             Show::Lines if binary => text = self.binary(&name)?,
             Show::Lines => {
                 let mut out = Output {
@@ -1026,4 +1032,17 @@ pub(crate) fn read(args: &[&str], enough: Option<usize>) -> Option<(u8, Vec<u8>)
     let between: &[u8] = if start.ask.context() { b"--\n" } else { b"" };
     let answer: Vec<_> = parts.into_iter().map(|part| part.1).collect();
     Some((u8::from(!found), answer.join(between)))
+}
+
+#[test]
+fn counts_skip_ranges_and_count_each_line_once() {
+    let rows = b"hit hit\n\nother\nhit";
+    for flags in ["-cF", "-cE"] {
+        let pattern = if flags == "-cF" { "hit" } else { "^hit" };
+        let ask = Ask::new(&[flags, pattern]).unwrap();
+        let find = Find::new(&ask, true).unwrap();
+        let (n, ranges) = find.select(rows, usize::MAX, &ask, true).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(ranges.capacity(), 0);
+    }
 }

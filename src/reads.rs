@@ -91,7 +91,9 @@ pub fn git(
     if difference::form(args).is_some() {
         return difference::read_for(caller, args, &mut None);
     }
-    let answer = if status::form(args).is_some() {
+    let answer = if status::form(args).is_some()
+        || matches!(args, ["ls-files", ..] | ["-C", _, "ls-files", ..])
+    {
         status::read_for(caller, args, &mut None)
     } else {
         history::answer_in(cwd, program, &caller.vars, args)
@@ -1009,6 +1011,9 @@ fn git_answers_for_the_folder_and_the_variables_of_the_shell() {
         &["rev-parse", "HEAD"],
         &["show", "HEAD:file"],
         &["status", "--short"],
+        &["ls-files"],
+        &["ls-files", "-z"],
+        &["ls-files", "--", "*.rs"],
         &["diff"],
         &["diff", "--stat", "HEAD"],
     ] {
